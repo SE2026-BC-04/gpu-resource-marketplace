@@ -134,6 +134,33 @@ class ProviderState:
     version: int
 
 
+@dataclass(frozen=True)
+class ProviderRecord:
+    """A Worker's one registration on a stream: the provider reference with the stored state."""
+
+    provider_ref: bytes
+    state: ProviderState
+
+
+@dataclass(frozen=True)
+class ClosedNoEventEvidence:
+    """Stored proof that the relay closed this registration's pending action with no event: read, never asserted.
+
+    Every field is read from the registration row and its ``chain_actions`` row in one transaction under the shared
+    stream fence; the caller supplies only what to look for. ``state`` is ``NOT_APPLICABLE`` and ``precondition_code``
+    is ``PROVIDER_VERSION_PASSED`` by construction. It carries no close block, hash or digest: the Manager has no read
+    of them, so it is not a ``FinalizedProof`` and cannot be turned into one.
+    """
+
+    row_id: UUID
+    stream: DeploymentKey
+    worker_id: UUID
+    kind: ProviderKind
+    action_id: bytes
+    action_digest: bytes
+    expected_version: int
+
+
 # The reference currentness read: a row only when the finalized state is current. Parameters are the exact stream, the
 # Worker, the provider reference, the quoted version and payee, and the freshness bound in seconds.
 CURRENT_READ = text(
@@ -165,6 +192,26 @@ _ROW = text(
     " pending_binding_version, pending_wallet FROM public.provider_registrations"
     " WHERE chain_id = :chain_id AND contract = :contract AND deployment_id = :deployment_id"
     " AND provider_ref = :provider_ref"
+)
+_ROW_FOR_WORKER = text(
+    "SELECT id, provider_ref, chain_version, chain_active, wallet, wallet_binding_id, wallet_binding_version, version,"
+    " pending_action_id, pending_kind, pending_action_digest, pending_expected_version, pending_binding_id,"
+    " pending_binding_version, pending_wallet FROM public.provider_registrations"
+    " WHERE chain_id = :chain_id AND contract = :contract AND deployment_id = :deployment_id"
+    " AND worker_id = :worker_id"
+)
+# The guard's own predicate of the no-event clear (``0025``), read-only, with the columns the Manager may read.
+_NO_EVENT_CLOSE = text(
+    "SELECT r.id, r.worker_id, r.pending_kind, r.pending_action_id, r.pending_action_digest,"
+    " r.pending_expected_version FROM public.provider_registrations AS r"
+    " JOIN public.chain_actions AS a ON a.chain_id = r.chain_id AND a.target_contract = r.contract"
+    " AND a.deployment_id = r.deployment_id AND a.action_id = r.pending_action_id"
+    " AND a.expected_digest = r.pending_action_digest AND a.kind = r.pending_kind || '_PROVIDER'"
+    " AND a.obligation_id = r.id"
+    " WHERE r.id = :id AND r.chain_id = :chain_id AND r.contract = :contract AND r.deployment_id = :deployment_id"
+    " AND r.pending_action_id = :action_id AND r.pending_action_digest = :action_digest"
+    " AND r.pending_kind <> 'REGISTER' AND a.state = 'NOT_APPLICABLE'"
+    " AND a.precondition_code = 'PROVIDER_VERSION_PASSED'"
 )
 _OBLIGATION = text(
     "SELECT id, worker_id, chain_id, contract, deployment_id, provider_ref, pending_action_id, pending_kind,"
@@ -242,6 +289,34 @@ class _Store:
             tx.execute(_SHARED_LOCK, {"name": _stream_name(stream)})
             row = tx.execute(_ROW, _key(stream, provider_ref)).first()
             return None if row is None else _state(row)
+
+        try:
+            return self._unit.read(body)
+        except DependencyUnavailable:
+            raise ProviderStoreUnavailable from None
+
+    def read_for_worker(self, stream: DeploymentKey, worker_id: UUID) -> ProviderRecord | None:
+        """The Worker's one registration on this stream, read under the shared stream fence; absent is ``None``.
+
+        ``uq_provider_registrations_worker`` allows at most one row per Worker and stream. Only the stored columns the
+        API and the Manager already read are selected, and the stream fence is taken as in :meth:`read`, so an in-doubt
+        writer is waited for.
+        """
+        if not isinstance(worker_id, UUID):
+            raise ProviderStoreUnavailable
+
+        def body(tx: Transaction) -> ProviderRecord | None:
+            tx.execute(_SHARED_LOCK, {"name": _stream_name(stream)})
+            row = tx.execute(
+                _ROW_FOR_WORKER,
+                {
+                    "chain_id": stream.chain_id,
+                    "contract": stream.contract,
+                    "deployment_id": stream.deployment_id,
+                    "worker_id": worker_id,
+                },
+            ).first()
+            return None if row is None else ProviderRecord(bytes(row.provider_ref), _state(row))
 
         try:
             return self._unit.read(body)
@@ -366,6 +441,58 @@ class PostgresProviderPreparationStore(_Store):
 
         return self._write(body, (PROVIDER_GUARD,))
 
+
+    def read_no_event_close(
+        self,
+        *,
+        row_id: UUID,
+        stream: DeploymentKey,
+        action_id: bytes,
+        action_digest: bytes,
+    ) -> ClosedNoEventEvidence | None:
+        """The stored evidence for the guarded no-event clear, or ``None`` when the relay has not closed it so.
+
+        One read under the shared stream fence of exactly the predicate the ``0025`` guard applies: the registration
+        is pending on this action, the kind is not a register, and the ``chain_actions`` row of the same stream, action
+        id, digest, kind and obligation is ``NOT_APPLICABLE`` with ``PROVIDER_VERSION_PASSED``. It is an early answer
+        only: the guard re-judges the clear itself (version, fence, quarantine), so a ``None`` here is final for this
+        read and a value never replaces the guard. Needs no grant beyond ``0025``. An unreadable store raises
+        :class:`ProviderStoreUnavailable`.
+        """
+        require_bytes(action_id, 32, "action_id", nonzero=True)
+        require_bytes(action_digest, 32, "action_digest", nonzero=True)
+        if not isinstance(row_id, UUID):
+            raise ProviderStoreUnavailable
+
+        def body(tx: Transaction) -> Any:
+            tx.execute(_SHARED_LOCK, {"name": _stream_name(stream)})
+            return tx.execute(
+                _NO_EVENT_CLOSE,
+                {
+                    "id": row_id,
+                    "chain_id": stream.chain_id,
+                    "contract": stream.contract,
+                    "deployment_id": stream.deployment_id,
+                    "action_id": bytes(action_id),
+                    "action_digest": bytes(action_digest),
+                },
+            ).first()
+
+        try:
+            row = self._unit.read(body)
+        except DependencyUnavailable:
+            raise ProviderStoreUnavailable from None
+        if row is None:
+            return None
+        return ClosedNoEventEvidence(
+            row.id,
+            stream,
+            row.worker_id,
+            ProviderKind(row.pending_kind),
+            bytes(row.pending_action_id),
+            bytes(row.pending_action_digest),
+            row.pending_expected_version,
+        )
 
     def verify_provider_obligation(
         self,
