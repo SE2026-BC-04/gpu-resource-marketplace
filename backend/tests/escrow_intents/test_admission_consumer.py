@@ -6,7 +6,6 @@ from threading import Barrier, Lock
 from uuid import UUID
 
 import pytest
-
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown
 from gpu_marketplace.escrow_intents.admission import AdmitOutcome, AdmitResult
 from gpu_marketplace.escrow_intents.admission_consumer import (

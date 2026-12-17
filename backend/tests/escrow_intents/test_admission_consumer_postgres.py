@@ -9,6 +9,9 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+from gpu_marketplace.escrow_intents.admission import AdmitOutcome, AdmitResult
+from gpu_marketplace.escrow_intents.admission_consumer import AdmissionConsumer
+from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from pytest import FixtureRequest
 from test_escrow_admission_postgres import (  # noqa: F401
     admission,
@@ -23,14 +26,11 @@ from test_escrow_admission_postgres import (  # noqa: F401
     rolled_out,
     script,
     seed_escrow,
+    shipped,
     store,
     terms,
     unit,
 )
-
-from gpu_marketplace.escrow_intents.admission import AdmitOutcome, AdmitResult
-from gpu_marketplace.escrow_intents.admission_consumer import AdmissionConsumer
-from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 
 
 def test_consumer_does_not_queue_a_funded_intent_before_finalized_bound(
