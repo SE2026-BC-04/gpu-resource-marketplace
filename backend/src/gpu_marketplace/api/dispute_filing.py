@@ -281,6 +281,14 @@ def _valid_reason(value: object) -> bool:
     return bool(normalized) and len(normalized) <= MAX_REASON_CHARACTERS
 
 
+def _timezone_aware(value: object) -> bool:
+    return (
+        isinstance(value, datetime)
+        and value.tzinfo is not None
+        and value.utcoffset() is not None
+    )
+
+
 def _is_filed_readback(record: object, outcome: Filed, reason: str) -> bool:
     if type(record) is not DisputeReadRecord:
         return False
@@ -292,10 +300,11 @@ def _is_filed_readback(record: object, outcome: Filed, reason: str) -> bool:
     ) or (
         record.status == "RESOLVED"
         and record.decision in {"UPHELD", "REJECTED"}
-        and isinstance(record.resolved_at, datetime)
+        and _timezone_aware(record.resolved_at)
     )
     return (
         state_is_consistent
+        and _timezone_aware(record.filed_at)
         and record.id == outcome.dispute_id
         and record.job_id == outcome.job_id
         and record.reason == reason

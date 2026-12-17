@@ -409,6 +409,44 @@ def test_inconsistent_state_readback_never_claims_success(
     assert len(filer.calls) == 1
     assert len(reader.calls) == 1
 
+@pytest.mark.parametrize(
+    ("status", "decision", "filed_at", "resolved_at"),
+    [
+        ("OPEN", None, datetime(2026, 12, 10, 10, 5), None),
+        ("RESOLVED", "UPHELD", FILED_AT, datetime(2026, 12, 10, 12, 0)),
+    ],
+)
+def test_naive_authoritative_timestamps_never_claim_success(
+    status: str,
+    decision: str | None,
+    filed_at: datetime,
+    resolved_at: datetime | None,
+) -> None:
+    reader = FakeReader(
+        record=DisputeReadRecord(
+            id=DISPUTE_ID,
+            job_id=JOB_ID,
+            status=status,  # type: ignore[arg-type]
+            decision=decision,  # type: ignore[arg-type]
+            reason=REASON,
+            filed_at=filed_at,
+            resolved_at=resolved_at,
+            decision_reason=None,
+        )
+    )
+    filer = FakeFiler()
+
+    with client_for(filer, reader) as client:
+        response = client.post(
+            f"/api/v1/jobs/{JOB_ID}/dispute", json={"reason": REASON}
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+    assert len(filer.calls) == 1
+    assert len(reader.calls) == 1
+
+
 def test_resolved_postcommit_readback_preserves_authoritative_state() -> None:
     resolved_at = datetime(2026, 12, 10, 12, 0, 0, 654321, tzinfo=UTC)
     reader = FakeReader(
