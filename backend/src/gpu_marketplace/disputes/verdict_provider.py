@@ -4,14 +4,20 @@ The caller asks OUTSIDE its domain locks (DEC-P3-BDIS-COMPARE-CALL-05, option A)
 rows come from a :class:`ProtectedEvidenceSource`. NO approved source exists: no runtime login may read
 ``simulation_references``, so this module is not yet a working provider.
 
-What leaves this module is the subject, the verdict, the category of the reference for a MISMATCH, and the pin of the
-evidence that was compared. No receipt or reference value, and no error of the source, is returned, raised or logged.
+What leaves this module is the subject, the verdict or refusal reason, the category of the reference for a MISMATCH, and
+the ``evidence_version`` of the evidence that was read. No receipt or reference value, and no error of the source, is
+returned, raised or logged.
+
+``evidence_version`` is opaque: callers only compare it for equality. ``None`` means that none was attested for the asked
+subject. The confirmation here ends before the caller takes its locks and is NOT the lock-time recheck of
+COMPARE-CALL-05.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Protocol
+from uuid import UUID
 
 from gpu_marketplace.disputes.comparison import ReceiptFields, ReferenceFields, category, compare_fields
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refusal, Refused
@@ -22,12 +28,12 @@ from gpu_marketplace.jobs.reputation_policy import ReputationCategory
 class EvidenceSnapshot:
     """One consistent read of an OPEN Dispute. ``subject`` is what the source holds, not what was asked for.
 
-    ``version`` is attested by the source and changes whenever the receipt or the reference changes. It is never derived
-    from a protected value.
+    ``evidence_version`` is attested by the source and changes whenever the receipt or the reference changes. It is never
+    derived from a protected value; the type cannot check that, so it is an obligation of the source.
     """
 
     subject: DisputeSubject
-    version: int
+    evidence_version: UUID = field(repr=False)  # not yet validated: may be anything
     receipt: ReceiptFields | None = field(repr=False)
     reference: ReferenceFields | None = field(repr=False)
 
@@ -37,17 +43,9 @@ class ProtectedEvidenceSource(Protocol):
         """``Refusal.SUBJECT_NOT_ELIGIBLE`` for an unknown or not OPEN Dispute."""
         ...
 
-    def current_version(self, subject: DisputeSubject) -> int | None:
+    def current_version(self, subject: DisputeSubject) -> UUID | None:
         """``None`` if the evidence is gone."""
         ...
-
-
-@dataclass(frozen=True, slots=True)
-class EvidencePin:
-    """Identity and version of the compared evidence, for the caller to revalidate under its locks."""
-
-    subject: DisputeSubject
-    version: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +55,14 @@ class PinnedVerdict:
     subject: DisputeSubject
     comparison: Comparison
     expected_category: ReputationCategory | None
-    evidence: EvidencePin
+    evidence_version: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedRefusal(Refused):
+    """A refusal is never a decision."""
+
+    evidence_version: UUID | None
 
 
 class ProtectedVerdictProvider:
@@ -66,29 +71,33 @@ class ProtectedVerdictProvider:
     def __init__(self, source: ProtectedEvidenceSource) -> None:
         self._source = source
 
-    def verdict(self, subject: DisputeSubject) -> PinnedVerdict | Refused:
+    def verdict(self, subject: DisputeSubject) -> PinnedVerdict | PinnedRefusal:
         try:
-            return self._compare(subject)
+            snapshot = self._source.read(subject)
+            if type(snapshot) is Refusal:
+                return PinnedRefusal(subject, snapshot, None)
+            if type(snapshot) is not EvidenceSnapshot:
+                return PinnedRefusal(subject, Refusal.CAPABILITY_UNAVAILABLE, None)
+            if snapshot.subject != subject:
+                return PinnedRefusal(subject, Refusal.IDENTITY_MISMATCH, None)
+            if type(snapshot.evidence_version) is not UUID:
+                return PinnedRefusal(subject, Refusal.REFERENCE_UNSUPPORTED, None)
         except Exception:  # noqa: BLE001 - an error of the source can carry protected values: keep nothing of it
-            return Refused(subject, Refusal.CAPABILITY_UNAVAILABLE)
+            return PinnedRefusal(subject, Refusal.CAPABILITY_UNAVAILABLE, None)
+        try:
+            return self._compare(subject, snapshot)
+        except Exception:  # noqa: BLE001 - as above
+            return PinnedRefusal(subject, Refusal.CAPABILITY_UNAVAILABLE, snapshot.evidence_version)
 
-    def _compare(self, subject: DisputeSubject) -> PinnedVerdict | Refused:
-        snapshot = self._source.read(subject)
-        if type(snapshot) is Refusal:
-            return Refused(subject, snapshot)
-        if type(snapshot) is not EvidenceSnapshot:
-            return Refused(subject, Refusal.CAPABILITY_UNAVAILABLE)
-        if snapshot.subject != subject:
-            return Refused(subject, Refusal.IDENTITY_MISMATCH)
-        if type(snapshot.version) is not int or snapshot.version < 0:
-            return Refused(subject, Refusal.EVIDENCE_UNAVAILABLE)
+    def _compare(self, subject: DisputeSubject, snapshot: EvidenceSnapshot) -> PinnedVerdict | PinnedRefusal:
+        version = snapshot.evidence_version
         compared = compare_fields(subject, snapshot.receipt, snapshot.reference)
         if isinstance(compared, Refused):
-            return compared
+            return PinnedRefusal(subject, compared.reason, version)
         current = self._source.current_version(subject)
-        if type(current) is not int or current != snapshot.version:
-            return Refused(subject, Refusal.EVIDENCE_UNAVAILABLE)
+        if type(current) is not UUID or current != version:
+            return PinnedRefusal(subject, Refusal.EVIDENCE_UNAVAILABLE, version)
         expected = None
         if compared.comparison is Comparison.MISMATCH:
             expected = category(snapshot.reference.expected_outcome, snapshot.reference.expected_failure_reason)
-        return PinnedVerdict(subject, compared.comparison, expected, EvidencePin(subject, snapshot.version))
+        return PinnedVerdict(subject, compared.comparison, expected, version)
