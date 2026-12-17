@@ -57,6 +57,9 @@ async function startOwnedAnvil({ spawnImpl = nodeSpawn, port = 0, startupTimeout
   });
   child.on("error", (error) => {
     state.failure = `process error: ${error?.message || "unknown"}`;
+    // A spawn error means there is no child endpoint to retain or stop.
+    state.exited = true;
+    state.exitCode = -1;
   });
   child.stdout.on("data", (chunk) => {
     stdout = (stdout + chunk.toString()).slice(-4000);
