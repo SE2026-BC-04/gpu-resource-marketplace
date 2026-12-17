@@ -116,6 +116,11 @@ jobs:
               echo "- Evidence class: Manual exact-SHA repetition evidence"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Isolate Docker client config for public image pulls
+        run: |
+          config_dir="$(mktemp -d "$RUNNER_TEMP/docker.XXXXXXXX")"
+          printf '{"auths":{}}\n' > "$config_dir/config.json"
+          echo "DOCKER_CONFIG=$config_dir" >> "$GITHUB_ENV"
       - uses: docker/setup-compose-action@54042514f505b273907334ae2b9cdbb9a0213c1a # v2.4.0
         with:
           version: v2.39.4
