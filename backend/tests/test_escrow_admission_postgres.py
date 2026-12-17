@@ -1,7 +1,7 @@
 """B-ADMIT admission and abort on real PostgreSQL. PROPOSED, written and not run.
 
 The adapters (``repositories/escrow_admission.py``) call two ``SECURITY DEFINER`` functions of the dedicated owner role
-``gpm_admission_owner`` and a decision guard: migration ``0025_b_admit_admission`` installs them (exact text:
+``gpm_admission_owner`` and a decision guard: migration ``0026_b_admit_admission`` installs them (exact text:
 ``common/admission_capability.py``). ``b_admit_candidate_sql.py`` holds only what the deployment (manifest pin) and the
 G4 activation (cutover marker, abort gate) would replace, applied by the owner connection as a test device. ``gpm_api_app`` admits, ``gpm_manager_app`` aborts, and neither holds a table grant on the decision columns.
 Anything that waits on B04B-P (#295), B-SETTLE (#290), B-CLEAN or the relay is a skipped placeholder that names its
@@ -22,7 +22,15 @@ from uuid import UUID, uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
-from b_admit_candidate_sql import ABORT_SIGNATURE, ADMIT_SIGNATURE, gate_body, marker_body, pin_body
+from b_admit_candidate_sql import (
+    ABORT_SIGNATURE,
+    ADMIT_SIGNATURE,
+    freshness_bound_body,
+    gate_body,
+    marker_body,
+    pin_body,
+    registry_pin_body,
+)
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError
@@ -71,6 +79,8 @@ from test_storage_repository_postgres import finished, finished_durable, rejecte
 CORRELATION = UUID(int=99)
 FUNDED_TOPIC = (0xF1).to_bytes(32, "big")  # stand-ins for the pinned topic0 of EscrowFunded and EscrowBound
 BOUND_TOPIC = (0xB0).to_bytes(32, "big")
+REGISTRY = DeploymentKey(31337, b"\x33" * 20, b"\xee" * 32)  # the GPURegistry stream of the manifest (not the JobEscrow's)
+REGISTERED_TOPIC = (0xA7).to_bytes(32, "big")
 ACTION_ID = b"\xa1" * 32  # the canonical identity and digest the BIND action of an intent carries
 ACTION_DIGEST = b"\xa2" * 32
 
@@ -82,7 +92,7 @@ class _ProvenRollback(PostgresUnitOfWork):
         return CommitRolledBack("40001", super().write(lambda tx: Abandon(work(tx)), report=report).value)
 
 
-REVISION = "0025_b_admit_admission"
+REVISION = "0026_b_admit_admission"
 
 
 @pytest.fixture
@@ -93,17 +103,36 @@ def database(owner: Engine, alembic_config: Config) -> Engine:  # noqa: F811
 
 
 @pytest.fixture
-def candidate(database: Engine) -> Engine:
-    """The migrated database with the two inert installations the deployment and the G4 revision would make."""
+def shipped(database: Engine) -> Engine:
+    """The migrated database with the installations the deployment and the G4 revision would make, and nothing else:
+    ``gpm_admission_owner`` holds exactly the privileges the revision grants (no ``workers (user_id)``)."""
     with database.begin() as connection:
         set_pin(connection, terms().deployment)
+        set_registry(connection, REGISTRY, "1 hour")
         connection.exec_driver_sql(gate_body(True))
     return database
+
+
+@pytest.fixture
+def candidate(shipped: Engine) -> Engine:
+    """``shipped`` plus the one test device that is NOT part of this revision: the request for ``SELECT (user_id)`` on
+    ``workers`` is separate (TV1, #292), so the admission success paths run with the grant the owner would hold if that
+    request is approved. Fixture authority only; ``shipped`` shows the revision without it."""
+    with shipped.begin() as connection:
+        connection.exec_driver_sql("GRANT SELECT (user_id) ON public.workers TO gpm_admission_owner")
+    return shipped
 
 
 def set_pin(connection: Connection, stream: DeploymentKey) -> None:
     """The deployment's installation of the manifest pin (fixture authority; the shipped body pins nothing)."""
     connection.exec_driver_sql(pin_body(stream.chain_id, stream.contract, stream.deployment_id, BOUND_TOPIC))
+
+
+def set_registry(connection: Connection, stream: DeploymentKey, bound: str | None) -> None:
+    """The deployment's installation of the registry pin and the owner-controlled freshness bound (fixture authority;
+    the shipped bodies pin nothing and approve no bound)."""
+    connection.exec_driver_sql(registry_pin_body(stream.chain_id, stream.contract, stream.deployment_id))
+    connection.exec_driver_sql(freshness_bound_body(bound))
 
 
 def build(unit: PostgresUnitOfWork) -> PostgresIntentAdmission:  # noqa: F811
@@ -174,7 +203,72 @@ def _intent_of(connection: Connection, escrow_id: bytes) -> UUID | None:
     ).scalar()
 
 
-def seed_escrow(
+def seed_provider(owner: Engine, value: QuoteTerms) -> None:
+    """What the Indexer would have projected for the intent's Worker: the finalized, active registration on the registry
+    stream, the Worker account's ACTIVE binding for the payee, a checkpoint at the registration block and the verified
+    observation of that very head. Rows are written by the owner with triggers off: fixture authority."""
+    with owner.begin() as connection:
+        connection.execute(text("SET LOCAL session_replication_role = replica"))
+        worker, account = connection.execute(
+            text(
+                "SELECT w.id, w.user_id FROM escrow_intents i JOIN gpu_listings l ON l.id = i.listing_id"
+                " JOIN workers w ON w.id = l.worker_id WHERE i.escrow_id = :escrow"
+            ),
+            {"escrow": value.escrow_id},
+        ).one()
+        binding = UUID(int=0x5EED)
+        connection.execute(
+            text(
+                "INSERT INTO wallet_bindings (id, user_id, chain_id, address, version)"
+                " VALUES (:id, :user, :chain, :address, 1)"
+            ),
+            {"id": binding, "user": account, "chain": REGISTRY.chain_id, "address": value.payee},
+        )
+        _chain_block(connection, REGISTRY, 20)
+        _chain_block(connection, REGISTRY, 21)
+        registered = _chain_event(connection, REGISTRY, 21, [REGISTERED_TOPIC, value.provider_ref])
+        connection.execute(
+            text(
+                "INSERT INTO indexer_checkpoints (chain_id, contract, deployment_id, deploy_block_number, block_number,"
+                " block_hash) VALUES (:chain, :contract, :deployment, 20, 21, :hash)"
+            ),
+            _key(REGISTRY) | {"hash": (21).to_bytes(32, "big")},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO provider_registrations (id, worker_id, chain_id, contract, deployment_id, provider_ref,"
+                " chain_version, chain_active, wallet, wallet_binding_id, wallet_binding_version, block_number, tx_hash,"
+                " log_index) VALUES (:id, :worker, :chain, :contract, :deployment, :ref, :version, true, :wallet,"
+                " :binding, 1, 21, :tx, 0)"
+            ),
+            _key(REGISTRY)
+            | {
+                "id": uuid4(),
+                "worker": worker,
+                "ref": value.provider_ref,
+                "version": value.provider_version,
+                "wallet": value.payee,
+                "binding": binding,
+                "tx": registered,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO indexer_stream_verifications (chain_id, contract, deployment_id, verified_block_number,"
+                " verified_block_hash, verified_generation) VALUES (:chain, :contract, :deployment, 21, :hash, 0)"
+            ),
+            _key(REGISTRY) | {"hash": (21).to_bytes(32, "big")},
+        )
+
+
+def seed_escrow(owner: Engine, value: QuoteTerms, *, provider: bool = True, **chain: object) -> None:  # noqa: F811
+    """The chain facts (``seed_chain``) and, unless ``provider`` is false, the registry facts of the Worker."""
+    seed_chain(owner, value, **chain)
+    if provider:
+        seed_provider(owner, value)
+
+
+def seed_chain(
     owner: Engine,
     value: QuoteTerms,
     *,
@@ -271,8 +365,11 @@ def seed_escrow(
             )
         if checkpoint:
             connection.execute(
-                text("UPDATE indexer_checkpoints SET block_number = :n, block_hash = :h"),
-                {"n": advanced, "h": advanced.to_bytes(32, "big")},
+                text(
+                    "UPDATE indexer_checkpoints SET block_number = :n, block_hash = :h WHERE chain_id = :chain"
+                    " AND contract = :contract AND deployment_id = :deployment"
+                ),
+                _key(stream) | {"n": advanced, "h": advanced.to_bytes(32, "big")},
             )
 
 
@@ -534,8 +631,17 @@ def test_ba10_only_a_finalized_matching_bound_row_admits(  # noqa: ANN001
     elif setup == "quarantined":
         seed_escrow(candidate, value)
         with candidate.begin() as connection:
-            connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'TEST_FAULT', generation = generation + 1"))
-    # else: no stream at all (blocks cannot exist without a checkpoint), so there is no checkpoint to read
+            # fixture authority: the checkpoint fence trigger of 0025 asks a real writer for the stream fence
+            connection.execute(text("SET LOCAL session_replication_role = replica"))
+            connection.execute(
+                text(
+                    "UPDATE indexer_checkpoints SET quarantine_reason = 'TEST_FAULT', generation = generation + 1"
+                    " WHERE contract = :contract"
+                ),
+                {"contract": value.deployment.contract},  # the JobEscrow stream; the registry stream stays healthy
+            )
+    else:  # no JobEscrow stream at all (blocks cannot exist without a checkpoint), so there is no checkpoint to read
+        seed_provider(candidate, value)  # the registry facts are fine: the refusal under test is the missing stream
 
     if isinstance(expected, AdmitResult):
         assert admit(admission, market, intent_id).result is expected
@@ -1183,13 +1289,12 @@ def test_the_admitted_pair_refuses_a_decision_without_a_job_or_without_a_bound_e
 
 _WAITING = {
     "BA-01": "the G4 activation revision of the cutover marker (serialization against in-flight inserts, restore): the inert pair is tested above",
-    "BA-07": "B04B-P #295: provider projection, registry stream fence and provider wallet lock (not in the function yet)",
     "BA-08": "the Worker hold writer fixtures of test_worker_security_hold_postgres, in a follow-up",
     "BA-17": "G3 candidate G-3: the Manager BIND path and its RLS policy",
     "BA-18": "the G4 activation revision: live activation, restore and readiness of the cutover value",
-    "BA-22": "B04B-P #285: the registry stream, and a quarantine writer for both streams",
+    "BA-22": "the production registry observation: an authenticated Indexer login proof (gpm_indexer_app) and a quarantine writer exercised under the real login; the registry fence and quarantine reads are tested below with fixtures",
     "BA-25": "Agent B relay seam (Q18) and B-SETTLE #290: first-attempt authorization and the refund obligation",
-    "BA-23b": "approved trusted freshness evidence of the checkpoint: no verification-time column exists, an Indexer-owner decision",
+    "BA-23b": "the approved production freshness bound (PENDING_PARAMS) and the authenticated observation proof; the bound mechanism is tested below with a test bound that never authorizes production",
     "BA-27": "B-CLEAN and the G3 candidate G-6: the admitted pin lifecycle and purge",
     "BA-29": "the Manager/Maintenance discovery job that calls the abort function (D-19 reconcile, Q20)",
 }
@@ -1203,7 +1308,8 @@ def test_placeholder(test_id: str) -> None:
 # --- the dedicated owner (DEC-P3-BADMIT-G3-02) ------------------------------------------------
 
 
-def test_the_readiness_probe_accepts_exactly_the_shipped_capability(candidate) -> None:  # noqa: ANN001
+def test_the_readiness_probe_accepts_exactly_the_shipped_capability(shipped) -> None:  # noqa: ANN001
+    candidate = shipped
     from gpu_marketplace.common.rollout_readiness import admission_problems
 
     with candidate.connect() as connection:
@@ -1226,7 +1332,8 @@ def test_the_owner_is_nologin_has_no_member_and_cannot_be_assumed_by_a_runtime_l
             connection.exec_driver_sql("SET ROLE gpm_admission_owner")
 
 
-def test_the_owner_privileges_are_exactly_the_derived_matrix(candidate) -> None:  # noqa: ANN001
+def test_the_owner_privileges_are_exactly_the_derived_matrix(shipped) -> None:  # noqa: ANN001
+    candidate = shipped
     from gpu_marketplace.common.admission_capability import OWNER_GRANTS
 
     expected = {(p, table, column) for p, table, columns in OWNER_GRANTS for column in columns}
@@ -1273,3 +1380,255 @@ def test_deferred_triggers_run_at_commit_under_the_login_that_commits(candidate,
     outcome = admit(admission, market, intent_id)
 
     assert outcome.result is AdmitResult.ADMITTED and outcome.job_id != legacy
+
+
+# --- BA-07, BA-22, BA-23b: the provider and payee fence and the registry stream evidence (DEC-P3-BADMIT-CLOSEOUT-05) ---
+
+
+def _provider_state(candidate: Engine, statement: str) -> None:  # noqa: F811
+    """Fixture authority: change what the Indexer or the account owner would have changed (triggers off)."""
+    with candidate.begin() as connection:
+        connection.execute(text("SET LOCAL session_replication_role = replica"))
+        for part in statement.split(";"):
+            connection.exec_driver_sql(part)
+
+
+_PROVIDER_REFUSALS = {
+    "no-registration": "DELETE FROM provider_registrations",
+    "deactivated": "UPDATE provider_registrations SET chain_active = false",
+    "pending": (
+        "UPDATE provider_registrations SET pending_action_id = decode(repeat('a3', 32), 'hex'), pending_kind = 'UPDATE',"
+        " pending_action_digest = decode(repeat('a4', 32), 'hex'), pending_expected_version = 1,"
+        " pending_binding_id = wallet_binding_id, pending_binding_version = 1, pending_wallet = wallet"
+    ),
+    "other-provider-ref": "UPDATE provider_registrations SET provider_ref = decode(repeat('08', 32), 'hex')",
+    "other-version": "UPDATE provider_registrations SET chain_version = 2",
+    "other-payee": "UPDATE provider_registrations SET wallet = decode(repeat('0a', 20), 'hex')",
+    "binding-revoked": "UPDATE wallet_bindings SET state = 'REVOKED', revoked_at = clock_timestamp() WHERE id = '"
+    + str(UUID(int=0x5EED))
+    + "'",
+    "binding-of-another-account": "UPDATE workers SET user_id = (SELECT u.id FROM users u WHERE u.id <> workers.user_id"
+    " LIMIT 1)",
+    "binding-version-moved": "UPDATE provider_registrations SET wallet_binding_version = 2",
+    "event-missing": "DELETE FROM chain_events WHERE contract = decode(repeat('33', 20), 'hex')",
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_PROVIDER_REFUSALS))
+def test_ba07_a_missing_or_mismatched_provider_registration_refuses(  # noqa: ANN001
+    candidate, store, admission, market, kind: str
+) -> None:
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+    _provider_state(candidate, _PROVIDER_REFUSALS[kind])
+
+    assert admit(admission, market, intent_id).result is AdmitResult.PROVIDER_STALE
+    _unchanged(candidate, intent_id)
+
+
+_EVIDENCE_REFUSALS = {
+    "quarantined": "UPDATE indexer_checkpoints SET quarantine_reason = 'REORG' WHERE contract = decode(repeat('33', 20),"
+    " 'hex')",
+    "checkpoint-below-the-registration": "UPDATE indexer_checkpoints SET block_number = 20, block_hash = decode("
+    "repeat('00', 31) || '14', 'hex') WHERE contract = decode(repeat('33', 20), 'hex')",
+    "no-observation": "DELETE FROM indexer_stream_verifications",
+    "observation-of-another-head": "UPDATE indexer_stream_verifications SET verified_block_number = 20,"
+    " verified_block_hash = decode(repeat('00', 31) || '14', 'hex')",
+    "observation-of-another-generation": "UPDATE indexer_stream_verifications SET verified_generation = 1",
+    "stale-observation": "UPDATE indexer_stream_verifications SET verified_at = clock_timestamp() - interval '2 hours'",
+    "observation-from-the-future": "UPDATE indexer_stream_verifications SET verified_at = clock_timestamp() + interval"
+    " '1 hour'",
+    "no-checkpoint": "DELETE FROM indexer_stream_verifications; DELETE FROM provider_registrations;"
+    " DELETE FROM indexer_checkpoints WHERE contract = decode(repeat('33', 20), 'hex')",
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_EVIDENCE_REFUSALS))
+def test_ba22_ba23b_missing_stale_or_unverified_registry_evidence_refuses(  # noqa: ANN001
+    candidate, store, admission, market, kind: str
+) -> None:
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+    _provider_state(candidate, _EVIDENCE_REFUSALS[kind])
+
+    assert admit(admission, market, intent_id).result is AdmitResult.PROVIDER_STALE
+    _unchanged(candidate, intent_id)
+
+
+@pytest.mark.parametrize("bound", [None, "0 seconds", "-1 hour"])
+def test_ba23b_an_absent_or_unapproved_freshness_bound_fails_closed(  # noqa: ANN001
+    candidate, store, admission, market, bound: str | None
+) -> None:
+    """The shipped bound is ``NULL``: a NEW funded admission fails closed even with fresh evidence in the table."""
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+    with candidate.begin() as connection:
+        connection.exec_driver_sql(freshness_bound_body(bound))
+
+    assert admit(admission, market, intent_id).result is AdmitResult.PROVIDER_STALE
+    _unchanged(candidate, intent_id)
+
+
+def test_ba23b_the_bound_is_not_a_caller_or_session_input(candidate, store, logins, market) -> None:  # noqa: ANN001
+    """A setting the caller controls changes nothing: the bound is the owner-controlled function's."""
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+    with candidate.begin() as connection:
+        connection.exec_driver_sql(freshness_bound_body(None))
+    engine = logins.track(create_engine(logins.url(API_LOGIN)))
+    with engine.begin() as connection:
+        for setting in ("gpm.registry_freshness_bound", "gpm.freshness_bound", "gpm.registry_freshness"):
+            connection.execute(text("SELECT set_config(:name, '1 year', false)"), {"name": setting})
+    assert _direct_admit(engine, intent_id, market[0], _worker_of(candidate)) == "PROVIDER_STALE"
+    _unchanged(candidate, intent_id)
+
+
+def test_ba07_an_unpinned_registry_stream_fails_closed(candidate, store, admission, market) -> None:  # noqa: ANN001
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+    with candidate.begin() as connection:  # the shipped, inert body of the registry pin: no row
+        connection.exec_driver_sql(
+            "CREATE OR REPLACE FUNCTION public.fn_registry_pin() RETURNS TABLE (p_chain bigint, p_contract bytea,"
+            " p_deployment bytea) LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp"
+            " AS $registry$ SELECT NULL::bigint, NULL::bytea, NULL::bytea WHERE false $registry$"
+        )
+
+    with pytest.raises(TrustedStateFailure):
+        admit(admission, market, intent_id)
+    _unchanged(candidate, intent_id)
+
+
+def test_ba07_a_registry_stream_equal_to_the_job_escrow_stream_fails_closed(candidate, store, admission, market) -> None:  # noqa: ANN001
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+    with candidate.begin() as connection:
+        set_registry(connection, terms().deployment, "1 hour")
+
+    with pytest.raises(TrustedStateFailure):
+        admit(admission, market, intent_id)
+    _unchanged(candidate, intent_id)
+
+
+def test_ba07_a_pending_registration_is_not_substituted_for_finalized_evidence(  # noqa: ANN001
+    candidate, store, admission, market
+) -> None:
+    """A registration that was only intended (no finalized projection) cannot admit, whatever the caller states."""
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms(), provider=False)
+    seed_provider(candidate, terms())
+    _provider_state(
+        candidate,
+        "UPDATE provider_registrations SET chain_version = 0, chain_active = false, wallet = NULL,"
+        " wallet_binding_id = NULL, wallet_binding_version = NULL, block_number = NULL, tx_hash = NULL, log_index = NULL,"
+        " pending_action_id = decode(repeat('a3', 32), 'hex'), pending_kind = 'REGISTER',"
+        " pending_action_digest = decode(repeat('a4', 32), 'hex'), pending_expected_version = 0,"
+        " pending_binding_id = (SELECT id FROM wallet_bindings WHERE id = '" + str(UUID(int=0x5EED)) + "'),"
+        " pending_binding_version = 1, pending_wallet = decode(repeat('05', 20), 'hex')",
+    )
+
+    assert admit(admission, market, intent_id).result is AdmitResult.PROVIDER_STALE
+    _unchanged(candidate, intent_id)
+
+
+def test_ba07_ba04_a_decided_replay_is_returned_before_any_provider_check(candidate, store, admission, market) -> None:  # noqa: ANN001
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+    first = admit(admission, market, intent_id)
+    _provider_state(candidate, "DELETE FROM indexer_stream_verifications; DELETE FROM provider_registrations")
+    with candidate.begin() as connection:
+        connection.exec_driver_sql(freshness_bound_body(None))
+
+    again = admit(admission, market, intent_id)
+
+    assert (again.result, again.job_id) == (AdmitResult.ALREADY_ADMITTED, first.job_id)
+    assert counts(candidate)["jobs"] == 1
+
+
+def test_ba07_abort_does_not_read_the_provider_evidence(candidate, store, aborter, market) -> None:  # noqa: ANN001
+    """The abort semantics are unchanged: deadline-only, and no registry state is consulted."""
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms(), provider=False, state=0)
+    expire(candidate, intent_id)
+
+    assert aborter.abort(intent_id=intent_id).result is AbortResult.ABORTED
+
+
+def test_ba07_the_owner_may_read_the_provider_evidence_and_write_nothing_of_it(candidate) -> None:  # noqa: ANN001
+    with candidate.connect() as connection:
+        rows = connection.execute(
+            text(
+                "SELECT t.relname, has_table_privilege('gpm_admission_owner', t.oid, 'SELECT') AS t_select,"
+                " has_table_privilege('gpm_admission_owner', t.oid, 'INSERT') AS t_insert,"
+                " has_table_privilege('gpm_admission_owner', t.oid, 'UPDATE') AS t_update,"
+                " has_table_privilege('gpm_admission_owner', t.oid, 'DELETE') AS t_delete,"
+                " bool_or(has_column_privilege('gpm_admission_owner', t.oid, a.attnum, 'INSERT')"
+                "         OR has_column_privilege('gpm_admission_owner', t.oid, a.attnum, 'UPDATE')) AS c_write,"
+                " bool_and(has_column_privilege('gpm_admission_owner', t.oid, a.attnum, 'SELECT')) AS c_all_select"
+                " FROM pg_class t JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped"
+                " WHERE t.relname IN ('provider_registrations', 'indexer_stream_verifications') GROUP BY t.oid, t.relname"
+            )
+        ).all()
+        pending_detail = connection.execute(
+            text(
+                "SELECT has_column_privilege('gpm_admission_owner', 'provider_registrations', c, 'SELECT')"
+                " FROM unnest(ARRAY['pending_kind', 'pending_action_digest', 'pending_expected_version',"
+                " 'pending_binding_id', 'pending_binding_version', 'pending_wallet', 'id', 'version']) AS c"
+            )
+        ).scalars().all()
+    assert {row.relname for row in rows} == {"provider_registrations", "indexer_stream_verifications"}
+    for row in rows:
+        assert (row.t_select, row.t_insert, row.t_update, row.t_delete, row.c_write) == (False, False, False, False, False)
+    assert not any(pending_detail)  # only the pending marker is read, never the pending action's detail
+
+
+def test_ba07_no_runtime_role_can_call_the_registry_inputs_or_widen_its_provider_access(candidate) -> None:  # noqa: ANN001
+    with candidate.connect() as connection:
+        callable_by = connection.execute(
+            text(
+                "SELECT r.rolname, p.sig FROM pg_roles r CROSS JOIN (VALUES ('public.fn_registry_pin()'),"
+                " ('public.fn_registry_freshness_bound()')) AS p(sig) WHERE r.rolname IN ('gpm_api_rw', 'gpm_manager_rw',"
+                " 'gpm_api_app', 'gpm_manager_app') AND has_function_privilege(r.oid, p.sig::regprocedure, 'EXECUTE')"
+            )
+        ).all()
+        owner_member_of = connection.execute(
+            text("SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid"
+                 " WHERE r.rolname = 'gpm_admission_owner'")
+        ).scalar_one()
+    assert callable_by == [] and owner_member_of == 0
+
+
+# --- the Worker account read: two callers, separately (TV1, #292) ---------------------------------
+
+
+def test_the_shipped_owner_cannot_read_the_worker_account_and_a_new_admission_fails_closed(  # noqa: ANN001
+    shipped, store, unit, market
+) -> None:
+    """Effective privilege and actual read result at the canonical query boundary, for ``gpm_admission_owner`` only."""
+    intent_id = funded_intent(store, market)
+    seed_escrow(shipped, terms())
+    with shipped.connect() as connection:
+        effective = connection.execute(
+            text("SELECT has_column_privilege('gpm_admission_owner', 'public.workers', 'user_id', 'SELECT')")
+        ).scalar_one()
+    with pytest.raises(DBAPIError, match="permission denied"), shipped.begin() as connection:
+        connection.exec_driver_sql("SET LOCAL ROLE gpm_admission_owner")  # the owner's own read of the exact column
+        connection.exec_driver_sql("SELECT user_id FROM public.workers")
+    assert effective is False
+
+    assert build(unit).admit(intent_id=intent_id, client_id=market[0], correlation_id=CORRELATION).result is (
+        AdmitResult.PROVIDER_STALE
+    )
+    _unchanged(shipped, intent_id)
+
+
+def test_the_api_identity_reads_the_worker_account_through_its_own_privilege(shipped, logins, market) -> None:  # noqa: ANN001
+    """The other caller: the API login (the identity of #282's trusted snapshot) holds ``workers`` ``SELECT`` already.
+    A ``SECURITY DEFINER`` body runs as the owner, so that privilege is not available to the admission function."""
+    with shipped.connect() as connection:
+        effective = connection.execute(
+            text("SELECT has_column_privilege('gpm_api_rw', 'public.workers', 'user_id', 'SELECT')")
+        ).scalar_one()
+    engine = logins.track(create_engine(logins.url(API_LOGIN)))
+    with engine.connect() as connection:
+        read = connection.execute(text("SELECT count(user_id) FROM public.workers")).scalar_one()
+    assert effective is True and read >= 1
