@@ -73,6 +73,7 @@ from simulator_runtime_smoke import (
 OVERLAYS = (
     "compose.simulator-e2e-test.yaml",
     "compose.r11-process-recovery-test.yaml",
+    "compose.r11-manager-trace-test.yaml",
 )
 SERVICES = {"api", "manager", "simulator", "postgres"}
 R11_SERVICES = SERVICES | {"simulator-secondary"}
@@ -2530,6 +2531,10 @@ class _R11Runtime:
             if timestamp.tzinfo is not None:
                 events.append((timestamp, event))
 
+        manager_failures = [
+            (when, event) for when, event in events
+            if event.get("event") == "r11_manager_operation_failed"
+        ]
         worker_failures = [
             (when, event) for when, event in events
             if event.get("event") == "bounded_executor_operation_failed"
@@ -2542,19 +2547,48 @@ class _R11Runtime:
             (when, event) for when, event in events
             if event.get("event") == "manager_supervisor_failed"
         ]
-        if len(worker_failures) != 1 or len(group_fatal) != 1 or len(supervisor_failed) != 1:
+        if (
+            len(manager_failures) != 1
+            or len(worker_failures) != 1
+            or len(group_fatal) != 1
+            or len(supervisor_failed) != 1
+        ):
             raise AssertionError("F08 Manager failure did not match an observed outage path")
+        manager_at, manager_operation = manager_failures[0]
         worker_at, worker = worker_failures[0]
         fatal_at, fatal = group_fatal[0]
         supervisor_at, supervisor = supervisor_failed[0]
+        manager_operation_id = manager_operation.get("manager_operation_id")
+        manager_lane = manager_operation.get("manager_lane")
         operation_id = worker.get("operation_id")
         group = fatal.get("manager_group")
         error_type = fatal.get("error_type")
         supervisor_identity = (supervisor.get("manager_group"), supervisor.get("error_type"))
+        expected_failure = {
+            "scheduler": ("scheduling_allocation", "ManagerResourceOwnershipError"),
+            "finalization_candidate": (
+                "inbox_verification_finalization_deadline", "DependencyUnavailable"
+            ),
+            "finalization_deadline": (
+                "inbox_verification_finalization_deadline", "DependencyUnavailable"
+            ),
+        }.get(manager_lane)
         if (
-            worker.get("exception_type") != "DependencyUnavailable"
+            type(manager_operation_id) is not int
+            or manager_operation_id <= 0
+            or manager_operation.get("instrumentation") != "r11_manager_trace_v1"
+            or type(manager_operation.get("exception_type")) is not str
+            or not manager_operation.get("exception_type")
+            or expected_failure != (group, error_type)
+            or (
+                manager_lane in {"finalization_candidate", "finalization_deadline"}
+                and manager_operation.get("exception_type") != "DependencyUnavailable"
+            )
+            or worker.get("exception_type") != "DependencyUnavailable"
             or type(operation_id) is not int
             or operation_id <= 0
+            or manager_at < outage_time
+            or manager_at > worker_at
             or worker_at < outage_time
             or worker_at > fatal_at
             or fatal_at > supervisor_at
@@ -2569,7 +2603,9 @@ class _R11Runtime:
 
         record.update(old_container=container_id, old_process=process, old_started_at=started_at,
                       old_exit_code=state["ExitCode"], group=group, error_type=error_type,
-                      failure_operation_id=operation_id,
+                      manager_operation_id=manager_operation_id,
+                      manager_operation_lane=manager_lane,
+                      executor_operation_id=operation_id,
                       failure_observed_at=worker_at.isoformat(),
                       outage_started_at=outage_time.isoformat())
         remaining = deadline - time.monotonic()

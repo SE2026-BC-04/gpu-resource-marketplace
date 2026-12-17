@@ -17,6 +17,10 @@ def recovery(monkeypatch):
     state = dict(Status="exited", Pid=0, ExitCode=1, StartedAt="original",
                  FinishedAt="2026-12-17T00:00:05+00:00", OOMKilled=False)
     events = [
+        dict(timestamp="2026-12-17T00:00:01.500000+00:00",
+             event="r11_manager_operation_failed", manager_operation_id=9,
+             instrumentation="r11_manager_trace_v1",
+             manager_lane="scheduler", exception_type="OperationalError"),
         dict(timestamp="2026-12-17T00:00:02+00:00",
              event="bounded_executor_operation_failed", operation_id=17,
              exception_type="DependencyUnavailable"),
@@ -61,7 +65,9 @@ def test_external_recovery_requires_fatal_exit_and_preserves_generation_evidence
     assert starts and starts[0][0] == "manager"
     assert record["old_exit_code"] == 1
     assert record["new_started_at"] == "replacement"
-    assert record["failure_operation_id"] == 17
+    assert record["manager_operation_id"] == 9
+    assert record["manager_operation_lane"] == "scheduler"
+    assert record["executor_operation_id"] == 17
     with pytest.raises(AssertionError):
         recover(runtime, record)
     assert len(starts) == 1
@@ -95,7 +101,7 @@ def test_external_recovery_requires_observed_original_process(recovery):
 
 def test_external_recovery_refuses_unrelated_fatal(recovery):
     runtime, state, events, starts = recovery
-    events[1]["error_type"] = "ValueError"
+    events[2]["error_type"] = "ValueError"
     with pytest.raises(AssertionError):
         recover(runtime, {})
     assert not starts
@@ -119,6 +125,8 @@ def test_external_recovery_requires_both_fatal_records(recovery):
 
 def test_external_recovery_accepts_observed_inbox_outage(recovery):
     runtime, state, events, starts = recovery
+    events[0].update(manager_lane="finalization_deadline",
+                     exception_type="DependencyUnavailable")
     for item in events[1:]:
         item.update(manager_group="inbox_verification_finalization_deadline",
                     error_type="DependencyUnavailable")
@@ -144,7 +152,15 @@ def test_external_recovery_requires_failure_before_fatal_sequence(recovery):
 
 def test_external_recovery_requires_one_identified_dependency_operation(recovery):
     runtime, state, events, starts = recovery
-    events[0]["operation_id"] = None
+    events[0]["manager_operation_id"] = None
+    with pytest.raises(AssertionError, match="correlated post-outage"):
+        recover(runtime, {})
+    assert not starts
+
+
+def test_external_recovery_requires_failure_lane_to_match_fatal_group(recovery):
+    runtime, state, events, starts = recovery
+    events[0]["manager_lane"] = "outbox"
     with pytest.raises(AssertionError, match="correlated post-outage"):
         recover(runtime, {})
     assert not starts
@@ -173,7 +189,8 @@ def test_external_recovery_does_not_restart_after_replacement_start_failure(reco
     record = {}
     with pytest.raises(subprocess.CalledProcessError):
         recover(runtime, record)
-    assert record["failure_operation_id"] == 17
+    assert record["manager_operation_id"] == 9
+    assert record["executor_operation_id"] == 17
     assert len(starts) == 1
     with pytest.raises(AssertionError, match="single-use"):
         recover(runtime, record)
