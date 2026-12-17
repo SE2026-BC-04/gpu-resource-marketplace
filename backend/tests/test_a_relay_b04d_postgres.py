@@ -1,11 +1,14 @@
 """Exercise the A-RELAY consumer over TV2's real PostgreSQL B04D store."""
 
+import asyncio
 from datetime import timedelta
 
 import pytest
 from gpu_marketplace.chain_relay import ports as p
 from gpu_marketplace.chain_relay.relay import Observation, Relay, transaction_hash
+from gpu_marketplace.chain_relay.runtime import create_relay_group_runner
 from test_a_relay import LANE, _sign_tx, _validation_context, vector_action
+from test_a_relay_runtime import _context, _continue
 from test_chain_relay_postgres import (  # noqa: F401 - re-export fixtures for pytest discovery
     RELAY_IDENTITY,
     database,
@@ -88,12 +91,31 @@ def test_live_attempt_restarts_over_b04d_and_rebroadcasts_persisted_bytes(
         send,
         validation_context=_validation_context,
     )
-    result = restarted.resume(
-        1,
-        lambda item: observe(
-            item, precondition=p.PreconditionCode.PROVIDER_VERSION_PASSED
-        ),
+    results = []
+
+    async def resume_cycle():
+        result = await asyncio.to_thread(
+            restarted.resume,
+            1,
+            lambda item: observe(
+                item, precondition=p.PreconditionCode.PROVIDER_VERSION_PASSED
+            ),
+        )
+        results.append(result)
+
+    async def stop_after_cycle(_stop_event):  # noqa: ANN001
+        context.stop_event.set()
+        return True
+
+    _, context = _context()
+    runner = create_relay_group_runner(
+        resume_cycle=resume_cycle,
+        max_attempts_per_cycle=1,
+        wait_before_retry=_continue,
+        wait_after_cycle=stop_after_cycle,
     )
+    asyncio.run(runner(context))
+    result = results[0]
 
     assert result == "SUBMITTED"
     assert signed == [persisted.signed_tx]
