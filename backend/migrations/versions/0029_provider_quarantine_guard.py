@@ -135,7 +135,11 @@ def _verify_parent(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
     found += script.get_revision(admin.PURGE).module.purge_problems(bind, script, granted=True)
     found += [str(problem) for problem in rollout_readiness.dispute_problems(bind)]
     found += [str(problem) for problem in rollout_readiness.admin_view_problems(bind)]
-    found += [str(problem) for problem in rollout_readiness.listing_version_problems(bind)]
+    # not ``listing_version_problems``: its guard pass lists the quote guards of 0024 only, so the admission triggers 0026
+    # added to ``escrow_intents`` would read as UNEXPECTED_TRIGGER; the guards are judged above, the shape here
+    shape: list[rollout_readiness.Problem] = []
+    rollout_readiness._listing_version_shape(bind, shape)  # noqa: SLF001
+    found += [str(problem) for problem in shape]
     found += [str(problem) for problem in rollout_readiness.provider_registration_problems(bind)]
     found += [str(problem) for problem in rollout_readiness.admission_problems(bind)]
     chain = script.get_revision(admission.CHAIN).module
