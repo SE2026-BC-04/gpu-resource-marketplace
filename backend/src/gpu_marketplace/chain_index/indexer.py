@@ -287,7 +287,7 @@ class BoundedEscrowIndexer:
         if canonical.block_hash != checkpoint.block_hash:
             return await self._quarantine(checkpoint.generation, "FINALIZED_REORG")
         if finalized_height <= checkpoint.block_number:
-            await self._recover_provider_projection(checkpoint)
+            await self._recover_provider_projection(checkpoint, finalized_height)
             return CycleResult(checkpoint.block_number, 0, unfinalized_from)
         first = checkpoint.block_number + 1
         applied = 0
@@ -328,6 +328,8 @@ class BoundedEscrowIndexer:
                 readback = await self._store_call(
                     "read_batch", self._cfg.stream, first, last
                 )
+                if readback.checkpoint is not None and readback.checkpoint.generation != expected_generation:
+                    raise ChainIndexFault("STALE_GENERATION") from None
                 if batch_applied(readback, blocks, events):
                     result = ApplyResult.APPLIED
                 elif (readback.checkpoint is not None
@@ -374,7 +376,7 @@ class BoundedEscrowIndexer:
                 raise ChainIndexFault("STREAM_QUARANTINED")
             if result in {ApplyResult.GAP, ApplyResult.CONFLICT}:
                 return await self._quarantine(checkpoint.generation, result.value)
-        await self._recover_provider_projection(checkpoint)
+        await self._recover_provider_projection(checkpoint, finalized_height)
         backlog_from = first if first <= finalized_height else None
         return CycleResult(
             checkpoint.block_number, applied, unfinalized_from, backlog_from
@@ -415,10 +417,13 @@ class BoundedEscrowIndexer:
             decoded.append(_Log(item.block_number, observation.identity.event, item.change, item.raw))
         return tuple(decoded)
 
-    async def _recover_provider_projection(self, checkpoint: Checkpoint) -> None:
+    async def _recover_provider_projection(self, checkpoint: Checkpoint, finalized_height: int) -> None:
         provider = self._provider_projection
         if provider is None:
             return
+        # A lagging RPC or a concurrently advanced checkpoint cannot prove freshness.
+        if checkpoint.block_number > finalized_height:
+            raise ChainIndexFault("CHECKPOINT_BEYOND_FINALIZED_HEIGHT")
         # This runs only after the checkpoint hash/generation was verified. The two
         # calls are separate persistence operations, and neither overlaps RPC work.
         await self._provider_call(

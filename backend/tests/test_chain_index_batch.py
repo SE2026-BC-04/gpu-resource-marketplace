@@ -1075,6 +1075,36 @@ def test_gpu_registry_recovery_runs_on_verified_no_event_cycles_including_repeat
     assert store.quarantines == []
 
 
+def test_lagging_rpc_cannot_refresh_provider_checkpoint():
+    store = Store()
+    store.checkpoint = Checkpoint(STREAM, 3, word(3), 7, None)
+    provider = RecordingProviderRecovery()
+    runner = BoundedEscrowIndexer(
+        Rpc(head=3), store, _domain_config(DomainContract.GPU_REGISTRY),
+        provider_projection=provider,
+    )
+    with pytest.raises(ChainIndexFault, match="CHECKPOINT_BEYOND_FINALIZED_HEIGHT"):
+        asyncio.run(runner.run_once())
+    assert not provider.calls and not store.calls and not store.quarantines
+
+
+def test_restart_after_provider_observation_failure_recovers_without_event_replay():
+    store = Store()
+    cfg = _domain_config(DomainContract.GPU_REGISTRY)
+    failed = RecordingProviderRecovery(observe_error=CommitOutcomeUnknown())
+    with pytest.raises(CommitOutcomeUnknown):
+        asyncio.run(BoundedEscrowIndexer(
+            Rpc([_provider_registration_log()]), store, cfg, provider_projection=failed,
+        ).run_once())
+    assert [c[0] for c in failed.calls] == ["observe"]
+    recovered = RecordingProviderRecovery()
+    asyncio.run(BoundedEscrowIndexer(
+        Rpc(head=4), store, cfg, provider_projection=recovered,
+    ).run_once())
+    assert len(store.calls) == len(store.start_calls) == 1
+    assert [c[0] for c in recovered.calls] == ["observe", "reconcile"]
+
+
 def test_gpu_registry_indexer_refuses_to_start_without_recovery_port():
     with pytest.raises(ValueError, match="requires the provider recovery port"):
         BoundedEscrowIndexer(Rpc(), Store(), _domain_config(DomainContract.GPU_REGISTRY))
