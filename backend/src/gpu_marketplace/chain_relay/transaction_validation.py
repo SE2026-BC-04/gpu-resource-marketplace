@@ -53,12 +53,14 @@ _PROVIDER_VERSION_WORD_INDEX = {
     p.ActionKind.DEACTIVATE_PROVIDER: 1,
     p.ActionKind.REACTIVATE_PROVIDER: 2,
 }
-_PROVIDER_VERSIONED_ACTIONS = frozenset({
-    p.ActionKind.REGISTER_PROVIDER,
-    p.ActionKind.UPDATE_PROVIDER,
-    p.ActionKind.DEACTIVATE_PROVIDER,
-    p.ActionKind.REACTIVATE_PROVIDER,
-})
+_PROVIDER_VERSIONED_ACTIONS = frozenset(
+    {
+        p.ActionKind.REGISTER_PROVIDER,
+        p.ActionKind.UPDATE_PROVIDER,
+        p.ActionKind.DEACTIVATE_PROVIDER,
+        p.ActionKind.REACTIVATE_PROVIDER,
+    }
+)
 _SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 
 
@@ -78,12 +80,24 @@ class RelayManifestBinding:
         roles = set(p.SignerRole)
         if type(self.chain_id) is not int or self.chain_id <= 0:
             raise RelayTransactionValidationError("binding.chain_id")
-        if type(self.deployment_id) is not bytes or len(self.deployment_id) != 32 or not any(self.deployment_id):
+        if (
+            type(self.deployment_id) is not bytes
+            or len(self.deployment_id) != 32
+            or not any(self.deployment_id)
+        ):
             raise RelayTransactionValidationError("binding.deployment_id")
-        if set(self.contracts) != names or set(self.role_contracts) != roles or set(self.role_holders) != roles or set(self.lanes) != roles:
+        if (
+            set(self.contracts) != names
+            or set(self.role_contracts) != roles
+            or set(self.role_holders) != roles
+            or set(self.lanes) != roles
+        ):
             raise RelayTransactionValidationError("binding.shape")
         addresses = tuple(self.contracts[name] for name in sorted(names))
-        if any(type(a) is not bytes or len(a) != 20 or not any(a) for a in addresses) or len(set(addresses)) != 4:
+        if (
+            any(type(a) is not bytes or len(a) != 20 or not any(a) for a in addresses)
+            or len(set(addresses)) != 4
+        ):
             raise RelayTransactionValidationError("binding.contracts")
         for role in roles:
             holder, lane = self.role_holders[role], self.lanes[role]
@@ -91,15 +105,23 @@ class RelayManifestBinding:
                 raise RelayTransactionValidationError("binding.role_contract")
             if type(holder) is not bytes or len(holder) != 20 or not any(holder):
                 raise RelayTransactionValidationError("binding.holder")
-            if not isinstance(lane, p.LaneKey) or lane.chain_id != self.chain_id or lane.signer != holder:
+            if (
+                not isinstance(lane, p.LaneKey)
+                or lane.chain_id != self.chain_id
+                or lane.signer != holder
+            ):
                 raise RelayTransactionValidationError("binding.lane")
         if len(set(self.role_holders.values())) != len(roles):
             raise RelayTransactionValidationError("binding.holder_reused")
         if len(set(self.lanes.values())) != len(roles):
             raise RelayTransactionValidationError("binding.lane_reused")
         object.__setattr__(self, "contracts", MappingProxyType(dict(self.contracts)))
-        object.__setattr__(self, "role_contracts", MappingProxyType(dict(self.role_contracts)))
-        object.__setattr__(self, "role_holders", MappingProxyType(dict(self.role_holders)))
+        object.__setattr__(
+            self, "role_contracts", MappingProxyType(dict(self.role_contracts))
+        )
+        object.__setattr__(
+            self, "role_holders", MappingProxyType(dict(self.role_holders))
+        )
         object.__setattr__(self, "lanes", MappingProxyType(dict(self.lanes)))
 
 
@@ -115,13 +137,20 @@ class AttemptFeeAuthority:
     replaces: UUID | None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.action_ref, UUID) or type(self.nonce) is not int or self.nonce < 0:
+        if (
+            not isinstance(self.action_ref, UUID)
+            or type(self.nonce) is not int
+            or self.nonce < 0
+        ):
             raise RelayTransactionValidationError("fee.identity")
         if type(self.gas_limit) is not int or self.gas_limit <= 0:
             raise RelayTransactionValidationError("fee.gas_limit")
         if type(self.max_fee_per_gas) is not int or self.max_fee_per_gas < 0:
             raise RelayTransactionValidationError("fee.max_fee")
-        if type(self.max_priority_fee_per_gas) is not int or self.max_priority_fee_per_gas < 0:
+        if (
+            type(self.max_priority_fee_per_gas) is not int
+            or self.max_priority_fee_per_gas < 0
+        ):
             raise RelayTransactionValidationError("fee.priority")
         if self.max_priority_fee_per_gas > self.max_fee_per_gas:
             raise RelayTransactionValidationError("fee.order")
@@ -208,7 +237,7 @@ def _rlp_decode(raw: bytes, offset: int = 0) -> tuple[bytes | list[object], int]
         ll, start = b - 0xB7, offset + 1
         if ll == 0 or start + ll > len(raw) or raw[start] == 0:
             raise RelayTransactionValidationError("rlp.length")
-        n = int.from_bytes(raw[start:start + ll], "big")
+        n = int.from_bytes(raw[start : start + ll], "big")
         start += ll
         if n < 56:
             raise RelayTransactionValidationError("rlp.noncanonical")
@@ -222,7 +251,7 @@ def _rlp_decode(raw: bytes, offset: int = 0) -> tuple[bytes | list[object], int]
         ll, start = b - 0xF7, offset + 1
         if ll == 0 or start + ll > len(raw) or raw[start] == 0:
             raise RelayTransactionValidationError("rlp.length")
-        n = int.from_bytes(raw[start:start + ll], "big")
+        n = int.from_bytes(raw[start : start + ll], "big")
         start += ll
         if n < 56:
             raise RelayTransactionValidationError("rlp.noncanonical")
@@ -280,17 +309,47 @@ def _decode_type2(raw: bytes) -> _Tx:
     if _rlp_encode(fields) != payload:
         raise RelayTransactionValidationError("tx.noncanonical")
     chain, nonce = _int(fields[0], "tx.chain"), _int(fields[1], "tx.nonce")
-    priority, fee, gas = _int(fields[2], "tx.priority"), _int(fields[3], "tx.fee"), _int(fields[4], "tx.gas")
-    target, value, data = _bytes(fields[5], "tx.target"), _int(fields[6], "tx.value"), _bytes(fields[7], "tx.data")
+    priority, fee, gas = (
+        _int(fields[2], "tx.priority"),
+        _int(fields[3], "tx.fee"),
+        _int(fields[4], "tx.gas"),
+    )
+    target, value, data = (
+        _bytes(fields[5], "tx.target"),
+        _int(fields[6], "tx.value"),
+        _bytes(fields[7], "tx.data"),
+    )
     if type(fields[8]) is not list:
         raise RelayTransactionValidationError("tx.access_list")
-    parity, r, s = _int(fields[9], "tx.parity"), _int(fields[10], "tx.r"), _int(fields[11], "tx.s")
-    return _Tx(chain, nonce, priority, fee, gas, target, value, data, fields[8], parity, r, s,
-               _keccak(b"\x02" + _rlp_encode(fields[:9])), _keccak(raw))
+    parity, r, s = (
+        _int(fields[9], "tx.parity"),
+        _int(fields[10], "tx.r"),
+        _int(fields[11], "tx.s"),
+    )
+    return _Tx(
+        chain,
+        nonce,
+        priority,
+        fee,
+        gas,
+        target,
+        value,
+        data,
+        fields[8],
+        parity,
+        r,
+        s,
+        _keccak(b"\x02" + _rlp_encode(fields[:9])),
+        _keccak(raw),
+    )
 
 
 def _sender(tx: _Tx) -> bytes:
-    if tx.parity not in (0, 1) or not 1 <= tx.r < _SECP256K1_N or not 1 <= tx.s <= _SECP256K1_N // 2:
+    if (
+        tx.parity not in (0, 1)
+        or not 1 <= tx.r < _SECP256K1_N
+        or not 1 <= tx.s <= _SECP256K1_N // 2
+    ):
         raise RelayTransactionValidationError("tx.signature")
     sig = tx.r.to_bytes(32, "big") + tx.s.to_bytes(32, "big") + bytes((tx.parity,))
     try:
@@ -313,9 +372,14 @@ def _replaces(attempt: p.SignedAttempt | p.StoredAttempt) -> UUID | None:
 
 
 def validate_signed_attempt(
-    *, action_ref: UUID, action: p.NewAction, lane: p.LaneKey,
-    attempt: p.SignedAttempt | p.StoredAttempt, binding: RelayManifestBinding,
-    fee_authority: AttemptFeeAuthority, obligation: VerifiedActionObligation | None = None,
+    *,
+    action_ref: UUID,
+    action: p.NewAction,
+    lane: p.LaneKey,
+    attempt: p.SignedAttempt | p.StoredAttempt,
+    binding: RelayManifestBinding,
+    fee_authority: AttemptFeeAuthority,
+    obligation: VerifiedActionObligation | None = None,
     previous: p.StoredAttempt | None = None,
     previous_fee_authority: AttemptFeeAuthority | None = None,
 ) -> ValidatedRelayTransaction:
@@ -337,25 +401,48 @@ def validate_signed_attempt(
         if _ROLE_CONTRACT[role] != contract_name:
             raise RelayTransactionValidationError("action.role_contract")
         target = binding.contracts[contract_name]
-        if (action.deployment.chain_id, action.deployment.deployment_id, action.deployment.contract) != (
-            binding.chain_id, binding.deployment_id, target
-        ) or lane != binding.lanes[role] or lane.signer != binding.role_holders[role]:
+        if (
+            (
+                action.deployment.chain_id,
+                action.deployment.deployment_id,
+                action.deployment.contract,
+            )
+            != (binding.chain_id, binding.deployment_id, target)
+            or lane != binding.lanes[role]
+            or lane.signer != binding.role_holders[role]
+        ):
             raise RelayTransactionValidationError("manifest_binding")
         validate_action(action)
         if action.obligation_id.int == 0:
             raise RelayTransactionValidationError("action.obligation")
         if action.kind in {
-            p.ActionKind.MINT_CLAIM, p.ActionKind.REGISTER_PROVIDER, p.ActionKind.UPDATE_PROVIDER,
-            p.ActionKind.DEACTIVATE_PROVIDER, p.ActionKind.REACTIVATE_PROVIDER,
+            p.ActionKind.MINT_CLAIM,
+            p.ActionKind.REGISTER_PROVIDER,
+            p.ActionKind.UPDATE_PROVIDER,
+            p.ActionKind.DEACTIVATE_PROVIDER,
+            p.ActionKind.REACTIVATE_PROVIDER,
         }:
-            if not isinstance(obligation, VerifiedActionObligation) or obligation.kind is not action.kind:
+            if (
+                not isinstance(obligation, VerifiedActionObligation)
+                or obligation.kind is not action.kind
+            ):
                 raise RelayTransactionValidationError("action.obligation_proof")
             if (
-                obligation.action_ref, obligation.obligation_id, obligation.action_id, obligation.kind,
-                obligation.business_id, obligation.deployment, obligation.expected_digest
+                obligation.action_ref,
+                obligation.obligation_id,
+                obligation.action_id,
+                obligation.kind,
+                obligation.business_id,
+                obligation.deployment,
+                obligation.expected_digest,
             ) != (
-                action_ref, action.obligation_id, action.action_id, action.kind,
-                action.business_id, action.deployment, action.expected_digest
+                action_ref,
+                action.obligation_id,
+                action.action_id,
+                action.kind,
+                action.business_id,
+                action.deployment,
+                action.expected_digest,
             ):
                 raise RelayTransactionValidationError("action.obligation_proof")
             if action.kind in _PROVIDER_VERSIONED_ACTIONS:
@@ -369,18 +456,27 @@ def validate_signed_attempt(
             raise RelayTransactionValidationError("attempt.not_unresolved")
         replaces = _replaces(attempt)
         if (fee_authority.action_ref, fee_authority.nonce, fee_authority.replaces) != (
-            action_ref, attempt.nonce, replaces
+            action_ref,
+            attempt.nonce,
+            replaces,
         ):
             raise RelayTransactionValidationError("fee.identity")
         tx = _decode_type2(attempt.signed_tx)
         _require_empty_access_list(tx, "tx.access_list")
         sender = _sender(tx)
         if (
-            tx.chain != binding.chain_id or lane.chain_id != binding.chain_id or tx.nonce != attempt.nonce
-            or tx.target != target or tx.target != action.deployment.contract or tx.data != action.calldata
-            or tx.value != 0 or sender != lane.signer
-            or tx.gas != fee_authority.gas_limit or tx.fee != fee_authority.max_fee_per_gas
-            or tx.priority != fee_authority.max_priority_fee_per_gas or tx.priority > tx.fee
+            tx.chain != binding.chain_id
+            or lane.chain_id != binding.chain_id
+            or tx.nonce != attempt.nonce
+            or tx.target != target
+            or tx.target != action.deployment.contract
+            or tx.data != action.calldata
+            or tx.value != 0
+            or sender != lane.signer
+            or tx.gas != fee_authority.gas_limit
+            or tx.fee != fee_authority.max_fee_per_gas
+            or tx.priority != fee_authority.max_priority_fee_per_gas
+            or tx.priority > tx.fee
             or tx.tx_hash != attempt.tx_hash
         ):
             raise RelayTransactionValidationError("tx.fields")
@@ -391,29 +487,47 @@ def validate_signed_attempt(
             if previous is None or previous_fee_authority is None:
                 raise RelayTransactionValidationError("replacement.missing")
             if (
-                previous.attempt_id != replaces or previous.action_ref != action_ref
-                or previous.outcome != "UNRESOLVED" or previous.nonce != attempt.nonce
-                or (previous_fee_authority.action_ref, previous_fee_authority.nonce,
-                    previous_fee_authority.replaces) !=
-                   (action_ref, previous.nonce, _replaces(previous))
+                previous.attempt_id != replaces
+                or previous.action_ref != action_ref
+                or previous.outcome != "UNRESOLVED"
+                or previous.nonce != attempt.nonce
+                or (
+                    previous_fee_authority.action_ref,
+                    previous_fee_authority.nonce,
+                    previous_fee_authority.replaces,
+                )
+                != (action_ref, previous.nonce, _replaces(previous))
             ):
                 raise RelayTransactionValidationError("replacement.identity")
             old = _decode_type2(previous.signed_tx)
             _require_empty_access_list(old, "replacement.previous_access_list")
             old_sender = _sender(old)
             if (
-                old.tx_hash != previous.tx_hash or old_sender != lane.signer
-                or old.chain != binding.chain_id or old.nonce != tx.nonce or old.target != tx.target
-                or old.data != tx.data or old.value != tx.value
+                old.tx_hash != previous.tx_hash
+                or old_sender != lane.signer
+                or old.chain != binding.chain_id
+                or old.nonce != tx.nonce
+                or old.target != tx.target
+                or old.data != tx.data
+                or old.value != tx.value
                 or old.gas != previous_fee_authority.gas_limit
                 or old.fee != previous_fee_authority.max_fee_per_gas
                 or old.priority != previous_fee_authority.max_priority_fee_per_gas
-                or tx.fee <= old.fee or tx.priority <= old.priority
+                or tx.fee <= old.fee
+                or tx.priority <= old.priority
             ):
                 raise RelayTransactionValidationError("replacement.fields")
         return ValidatedRelayTransaction(
-            action_ref, attempt.attempt_id if isinstance(attempt, p.StoredAttempt) else None,
-            tx.tx_hash, sender, tx.nonce, tx.target, tx.data, tx.gas, tx.fee, tx.priority
+            action_ref,
+            attempt.attempt_id if isinstance(attempt, p.StoredAttempt) else None,
+            tx.tx_hash,
+            sender,
+            tx.nonce,
+            tx.target,
+            tx.data,
+            tx.gas,
+            tx.fee,
+            tx.priority,
         )
     except RelayTransactionValidationError:
         raise
