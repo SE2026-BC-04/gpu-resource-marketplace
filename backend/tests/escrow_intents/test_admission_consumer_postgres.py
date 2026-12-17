@@ -23,6 +23,7 @@ from test_escrow_admission_postgres import (  # noqa: F401
     rolled_out,
     script,
     seed_escrow,
+    shipped,
     store,
     terms,
     unit,
