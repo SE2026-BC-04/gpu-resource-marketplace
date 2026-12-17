@@ -1,0 +1,10 @@
+services:
+  manager:
+    command: ["python", "/run/r11/r11_manager_trace.py"]
+    volumes:
+      - type: bind
+        source: ./tools/r11_manager_trace.py
+        target: /run/r11/r11_manager_trace.py
+        read_only: true
+        bind:
+          create_host_path: false

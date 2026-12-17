@@ -73,10 +73,25 @@ from simulator_runtime_smoke import (
 OVERLAYS = (
     "compose.simulator-e2e-test.yaml",
     "compose.r11-process-recovery-test.yaml",
+    "compose.r11-manager-trace-test.yaml",
 )
 SERVICES = {"api", "manager", "simulator", "postgres"}
 R11_SERVICES = SERVICES | {"simulator-secondary"}
 _MAX_PROXY_BODY = 32 * 1024
+_F08_ARM = """
+from pathlib import Path
+import sys
+import time
+Path("/tmp/r11-target").write_text(sys.argv[1])
+Path("/tmp/r11-target").replace("/tmp/r11-arm")
+for _ in range(200):
+    if Path("/tmp/r11-ready").exists():
+        break
+    time.sleep(0.05)
+else:
+    raise TimeoutError("checkout target not reached")
+"""
+_F08_RELEASE = "from pathlib import Path; Path('/tmp/r11-release').touch()"
 _RECOVERY_LIMIT_SECONDS = 120.0
 _R11_TEST_WATCHDOG_SECONDS = 120.0
 _EXECUTION_PATH = "/internal/v1/executions"
@@ -1649,9 +1664,14 @@ class _R11Runtime:
             "kill_monotonic": kill_completed,
         }
 
-    def _restart(self, service: str) -> tuple[str, str]:
+    def _restart(self, service: str, *, wait_timeout: int = 120) -> tuple[str, str]:
+        if type(wait_timeout) is not int or not 1 <= wait_timeout <= 120:
+            raise ValueError("R11 restart wait must fit within the original 120-second bound")
         self._require(
-            self._compose("up", "--no-build", "--detach", "--wait", "--wait-timeout", "120", service),
+            self._compose(
+                "up", "--no-build", "--detach", "--wait", "--wait-timeout",
+                str(wait_timeout), service,
+            ),
             f"restart R11-owned {service} against the same disposable database",
         )
         if service == "api":
@@ -2476,6 +2496,184 @@ class _R11Runtime:
         )
         self._write_case(record)
 
+    def _recover_f08_manager(
+        self, container_id, process, started_at, outage_started_at, deadline, record
+    ):
+        """Replace one failed disposable generation only after PostgreSQL recovery."""
+        if record:
+            raise AssertionError("F08 external recovery is single-use")
+        result = subprocess.run(
+            ["docker", "inspect", "--format", "{{json .State}}", container_id],
+            cwd=ROOT, text=True, capture_output=True, check=True,
+        )
+        state = json.loads(result.stdout)
+        if state["StartedAt"] != started_at:
+            raise AssertionError("F08 Manager changed generation without authorization")
+        try:
+            prior_pid, prior_status = process.split()
+            prior_pid = int(prior_pid)
+        except (AttributeError, TypeError, ValueError):
+            raise AssertionError("F08 original Manager process identity was malformed") from None
+        if prior_pid <= 0 or prior_status != "running":
+            raise AssertionError("F08 original Manager process was not observed running")
+        if state["Status"] == "running" and state['Pid'] > 0 and process == f"{state['Pid']} running":
+            return
+        if (type(state["Pid"]) is not int or type(state["ExitCode"]) is not int
+                or state["Status"] != "exited" or state["Pid"] != 0
+                or state["ExitCode"] != 1 or state["OOMKilled"] is not False):
+            raise AssertionError("F08 could not establish a failed Manager exit")
+
+        outage_time = datetime.fromisoformat(outage_started_at.replace("Z", "+00:00"))
+        exit_time = datetime.fromisoformat(state["FinishedAt"].replace("Z", "+00:00"))
+        if outage_time.tzinfo is None or exit_time.tzinfo is None:
+            raise AssertionError("F08 outage or Manager exit time lacked a timezone")
+        logs = subprocess.run(
+            ["docker", "logs", "--since", outage_started_at, container_id],
+            cwd=ROOT, text=True, capture_output=True, check=True,
+        )
+        events = []
+        for line in (logs.stdout + "\n" + logs.stderr).splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            try:
+                timestamp = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
+            except (AttributeError, KeyError, TypeError, ValueError):
+                raise AssertionError("Malformed Manager event timestamp") from None
+            if timestamp.tzinfo is None:
+                raise AssertionError("Missing Manager event timezone")
+            events.append((timestamp, event))
+
+        manager_failures = [
+            (when, event) for when, event in events
+            if event.get("event") == "r11_manager_operation_failed"
+        ]
+        worker_failures = [
+            (when, event) for when, event in events
+            if event.get("event") == "bounded_executor_operation_failed"
+        ]
+        group_fatal = [
+            (when, event) for when, event in events
+            if event.get("event") == "manager_group_fatal"
+        ]
+        supervisor_failed = [
+            (when, event) for when, event in events
+            if event.get("event") == "manager_supervisor_failed"
+        ]
+        # Once the Supervisor records the first fatal group, other admitted
+        # workers can still fail during drain (#321). Never use those failures
+        # as authorization. Reject programming errors even during drain.
+        if len(group_fatal) == 1:
+            cutoff = group_fatal[0][0]
+            if any(event.get("exception_type") != "DependencyUnavailable"
+                   for when, event in manager_failures + worker_failures if when > cutoff):
+                raise AssertionError("Unexpected Manager drain failure")
+            manager_failures = [item for item in manager_failures if item[0] <= cutoff]
+            worker_failures = [item for item in worker_failures if item[0] <= cutoff]
+        if (
+            len(manager_failures) != 1
+            or len(worker_failures) != 1
+            or len(group_fatal) != 1
+            or len(supervisor_failed) != 1
+        ):
+            raise AssertionError("F08 Manager failure did not match an observed outage path with correlated post-outage evidence")
+        manager_at, manager_operation = manager_failures[0]
+        worker_at, worker = worker_failures[0]
+        fatal_at, fatal = group_fatal[0]
+        supervisor_at, supervisor = supervisor_failed[0]
+        manager_operation_id = manager_operation.get("manager_operation_id")
+        manager_lane = manager_operation.get("manager_lane")
+        operation_id = worker.get("operation_id")
+        group = fatal.get("manager_group")
+        error_type = fatal.get("error_type")
+        supervisor_identity = (supervisor.get("manager_group"), supervisor.get("error_type"))
+        expected_failure = {
+            "scheduler": ("scheduling_allocation", "ManagerResourceOwnershipError"),
+            "finalization_candidate": (
+                "inbox_verification_finalization_deadline", "DependencyUnavailable"
+            ),
+            "finalization_deadline": (
+                "inbox_verification_finalization_deadline", "DependencyUnavailable"
+            ),
+        }.get(manager_lane) if type(manager_lane) is str else None
+        if (
+            type(manager_operation_id) is not int
+            or manager_operation_id <= 0
+            or manager_operation.get("instrumentation") != "r11_manager_trace_v2"
+            or manager_operation.get("exception_type") != "DependencyUnavailable"
+            or manager_operation.get("checkout_error") != "OperationalError"
+            or type(group) is not str or type(error_type) is not str
+            or expected_failure != (group, error_type)
+            or type(worker.get("future_id")) is not int
+            or worker["future_id"] != operation_id
+            or any(type(item.get("manager_operation_id")) is not int
+                   or item["manager_operation_id"] != manager_operation_id
+                   for item in (worker, fatal))
+            or (manager_lane == "scheduler" and (
+                fatal.get("ownership_lane") != manager_lane
+                or fatal.get("disposition") != "unresolved"
+                or fatal.get("empty_evidence") is not True
+                or fatal.get("conflict") is not False
+            ))
+            or worker.get("exception_type") != "DependencyUnavailable"
+            or type(operation_id) is not int
+            or operation_id <= 0
+            or manager_at < outage_time
+            or manager_at > worker_at
+            or worker_at < outage_time
+            or worker_at > fatal_at
+            or fatal_at > supervisor_at
+            or supervisor_identity != (group, error_type)
+            or (group, error_type) not in {
+                ("scheduling_allocation", "ManagerResourceOwnershipError"),
+                ("inbox_verification_finalization_deadline", "DependencyUnavailable"),
+            }
+            or supervisor_at > exit_time
+        ):
+            raise AssertionError("F08 Manager failure was not one correlated post-outage operation")
+
+        record.update(old_container=container_id, old_process=process, old_started_at=started_at,
+                      old_exit_code=state["ExitCode"], group=group, error_type=error_type,
+                      old_status=state["Status"], old_pid=state["Pid"], old_oom=state["OOMKilled"],
+                      old_finished_at=state["FinishedAt"], checkout_error=manager_operation["checkout_error"],
+                      worker_error=worker["exception_type"], disposition=fatal.get("disposition"),
+                      empty_evidence=fatal.get("empty_evidence"), conflict=fatal.get("conflict"),
+                      manager_operation_id=manager_operation_id,
+                      manager_operation_lane=manager_lane,
+                      executor_operation_id=operation_id,
+                      failure_observed_at=worker_at.isoformat(),
+                      outage_started_at=outage_time.isoformat())
+        remaining = deadline - time.monotonic()
+        if remaining < 1:
+            raise AssertionError("F08 recovery deadline expired before Manager replacement")
+        record["replacement_count"] = 1
+        new_id, new_process = self._restart(
+            "manager", wait_timeout=min(120, int(remaining))
+        )
+        new_started_at = self._service_started_at(new_id)
+        try:
+            new_pid, new_status = new_process.split()
+            new_pid = int(new_pid)
+        except (AttributeError, TypeError, ValueError):
+            raise AssertionError("F08 replacement Manager process identity was malformed") from None
+        if new_pid <= 0 or new_status != "running":
+            raise AssertionError("F08 replacement Manager process was not observed running")
+        if new_started_at == started_at or new_process == process:
+            raise AssertionError("F08 replacement generation was not distinct")
+        record.update(new_container=new_id, new_process=new_process, new_started_at=new_started_at)
+
+    def _f08_ids(self, job_id: str) -> tuple[str, str | None]:
+        with _connect_owner(self.env_values, self.postgres_port) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT a.id, i.id FROM allocations a LEFT JOIN result_inbox i "
+                "ON i.bound_job_id=a.job_id WHERE a.job_id=%s", (job_id,)
+            )
+            (allocation_id, inbox_id), = cursor.fetchall()
+            return str(allocation_id), str(inbox_id) if inbox_id is not None else None
+
     def case_f08_postgres_outage_reconciliation(self) -> None:
         self.execution_state.arm("hold-simulation", scenario="R11-F08")
         listing_id, job_id, details = self._listing_and_job(duration=2)
@@ -2490,8 +2688,22 @@ class _R11Runtime:
         volumes_before = self._project_volumes()
         if len(volumes_before) != 1:
             raise AssertionError("F08 must start with exactly one PostgreSQL volume owned by this project")
+        allocation_id, _ = self._f08_ids(job_id)
+        old_id, old_process = self._service_pid("manager")
+        old_started = self._service_started_at(old_id)
+        forced = os.environ.get("R11_FORCE_CHECKOUT", "")
+        if forced:
+            if forced not in {"scheduler", "inbox"}:
+                raise AssertionError("Unknown F08 checkout target")
+            self._require(self._compose(
+                "exec", "-T", "manager", "python", "-c", _F08_ARM, forced,
+            ), "F08 checkout barrier")
         outage_started = time.monotonic()
         kill = self._kill("postgres")
+        if forced:
+            self._require(self._compose(
+                "exec", "-T", "manager", "python", "-c", _F08_RELEASE,
+            ), "release checkout against stopped PostgreSQL")
         ready_down = self._http_status(self.api_base + "/health/ready")
         if (ready_down["status"] != 503
                 or (ready_down["content_type"] or "").split(";", 1)[0].strip().lower() != "application/json"):
@@ -2509,6 +2721,13 @@ class _R11Runtime:
                 or (rejected["content_type"] or "").split(";", 1)[0].strip().lower() != "application/json"):
             raise AssertionError("F08 new admission did not fail closed with a bounded JSON 503")
 
+        if forced:
+            exited = subprocess.run(
+                ["docker", "wait", old_id], cwd=ROOT, text=True, capture_output=True,
+                timeout=20, check=True,
+            )
+            if exited.stdout.strip() != "1":
+                raise AssertionError("Forced F08 did not observe a fatal Manager exit")
         pg_id, pg_process = self._restart("postgres")
         volumes_after = self._project_volumes()
         if volumes_after != volumes_before:
@@ -2542,8 +2761,60 @@ class _R11Runtime:
             rejected_idempotency_record_count_after_restore=0,
             state_after_restore_before_execution=self._json_state(recovered_before_execution),
         )
+        recovery: dict[str, Any] = {}
+        released = time.monotonic()
+        deadline = released + 120
         self.execution_state.release.set()
-        final = self._wait_terminal(job_id, reputation_before=details["reputation_before"], timeout=120)
+
+        def terminal_or_recover(row):
+            if row["job_status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
+                return True
+            if row["inbox_state"] == "PENDING" and not recovery:
+                pending_ids = self._f08_ids(job_id)
+                self._recover_f08_manager(
+                    old_id, old_process, old_started, kill["kill_wall_utc"], deadline, recovery
+                )
+                if recovery:
+                    recovery["pending_ids"] = pending_ids
+                    recovery["pending_result"] = str(row["result_id"])
+                    recovery["pending_inbox_state"] = row["inbox_state"]
+            return False
+
+        self._wait_for(
+            job_id, terminal_or_recover, timeout=max(0.0, deadline - time.monotonic()),
+            description=f"terminal:{job_id}",
+        )
+        final = self._wait_terminal(
+            job_id, reputation_before=details["reputation_before"],
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
+        final_ids = self._f08_ids(job_id)
+        expected_lanes = {"scheduler": {"scheduler"},
+                          "inbox": {"finalization_candidate", "finalization_deadline"}}
+        if forced and recovery.get("manager_operation_lane") not in expected_lanes[forced]:
+            raise AssertionError("Forced F08 did not replace the failed target Manager")
+        if recovery and (
+            recovery["replacement_count"] != 1 or final_ids[1] is None
+            or final["inbox_state"] != "ACCEPTED"
+            or str(final["result_id"]) != recovery["pending_result"]
+            or self._service_pid("manager") != (recovery["new_container"], recovery["new_process"])
+            or self._service_started_at(recovery["new_container"]) != recovery["new_started_at"]
+        ):
+            raise AssertionError("F08 replacement did not reconcile the original Inbox")
+        record.update(forced_checkout=forced, original_allocation_id=allocation_id, final_ids=final_ids)
+        if final_ids[0] != allocation_id or (recovery and final_ids != recovery["pending_ids"]):
+            raise AssertionError("F08 changed allocation or Inbox identity")
+        elapsed = time.monotonic() - released
+        if elapsed > 120:
+            raise AssertionError("F08 exceeded the original recovery deadline")
+        executions = sum(
+            item.get("job_id") == job_id and item.get("phase") == "production-simulate-entered"
+            for item in self.execution_state.snapshot()["observations"]
+        )
+        if executions != 1:
+            raise AssertionError("F08 requires exactly one Simulator execution")
+        record.update(manager_recovery=recovery, release_to_verified_seconds=elapsed,
+                      producer_execution_observations=executions)
         if (str(final["attempt_id"]) != str(before["attempt_id"])
                 or str(final["event_id"]) != str(before["event_id"])
                 or final["attempt_count"] != 1 or final["allocation_count"] != 1
