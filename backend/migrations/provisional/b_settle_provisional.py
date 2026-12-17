@@ -33,7 +33,8 @@ PARENT_CHAIN = (
 )
 ADMIN = "0017_admin_aggregate_grants"
 LOCK_TIMEOUT = "10s"
-APPROVED_HEADS = (PARENT,)  # provisional: the graph is unchanged. Final: (revision,)
+# Provisional: the delta is applied by tests to a database at PARENT while the graph head is already 0025 (#295).
+APPROVED_HEADS = (PARENT, "0025_provider_registrations")  # Final: (revision,)
 GROUP = "gpm_manager_rw"
 POLICY = "pl_chain_actions_manager_settle_insert"
 FUNCTION = "fn_chain_actions_settle_backstop"
