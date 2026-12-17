@@ -16,6 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
+from test_chain_relay_postgres import _LostAfterCommit, _LostWithRollback
 from test_provider_registrations_handoff04_postgres import close_action
 from test_provider_registrations_postgres import (  # noqa: F401 - fixtures are used by name
     CHAIN,
@@ -184,3 +185,41 @@ def test_without_the_quarantine_grant_the_evidence_read_fails_closed(
     finally:
         with scene.owner.begin() as connection:
             connection.execute(text(f"GRANT SELECT (quarantine_reason) ON public.chain_actions TO {MANAGER}"))
+
+
+@pytest.mark.parametrize("unit_class", (_LostAfterCommit, _LostWithRollback), ids=("committed", "rolled-back"))
+def test_an_unknown_commit_is_read_back_from_the_real_store(
+    scene: Scene, store: PostgresProviderPreparationStore, manager_engine: Engine, unit_class
+) -> None:
+    """The unknown answer is simulated in the unit of work, not by a network fault."""
+    directory = SceneDirectory(scene)
+    lost = PostgresProviderPreparationStore(
+        unit_class(
+            sessionmaker(manager_engine), identity=MANAGER_IDENTITY, lock_timeout_ms=5000, statement_timeout_ms=5000
+        )
+    )
+
+    def service_over(authority: PostgresProviderPreparationStore) -> ProviderRegistrationService:
+        return ProviderRegistrationService(
+            STREAM_KEY,
+            workers=directory,
+            bindings=directory,
+            authority=authority,
+            worker_is_held=worker_is_held,
+            enqueue_action=enqueue_action,
+        )
+
+    register(scene, service_over(store))
+    scene.apply()
+    update = lambda: service_over(lost).update(principal(scene), expected_version=1)
+
+    if unit_class is _LostAfterCommit:
+        accepted = update()
+        pending = store.read_for_worker(STREAM_KEY, UUID(scene.worker_id)).state.pending
+        assert pending.action_id == accepted.action_id and pending.kind == "UPDATE"
+        refused("PENDING_ACTION", lambda: service_over(store).update(principal(scene), expected_version=1))
+        assert action_count(scene) == 2  # the registration and this one: the replay mints nothing
+    else:
+        refused("OUTCOME_UNKNOWN", update)
+        assert store.read_for_worker(STREAM_KEY, UUID(scene.worker_id)).state.pending is None
+        assert action_count(scene) == 1
