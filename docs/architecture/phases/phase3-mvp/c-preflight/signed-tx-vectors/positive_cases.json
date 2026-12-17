@@ -1,0 +1,986 @@
+{
+  "meta": {
+    "status": "PREPARATION: test input only, not a validator.",
+    "calldata": "selector followed by static 32-byte words, encoded from abi/signatures.json; action digest per SIGNING.md section 8",
+    "placeholders": "pin, holders and contracts reuse the synthetic anvil fixture of c-abi/vectors/manifest_fixture_anvil.json; the previous deployment is a synthetic sample",
+    "pendingParams": "gasLimit, maxFeePerGas and maxPriorityFeePerGas hold the symbol PENDING_PARAMS: no production value is set",
+    "symbolicFields": "tx.rlp, tx.yParity, tx.r, tx.s, tx.recoveredSigner and tx.hashMatchesStored describe the signed envelope without raw bytes",
+    "keys": "no key material and no signature appears in this file"
+  },
+  "cases": [
+    {
+      "id": "PV-001",
+      "kind": "MINT_CLAIM",
+      "adCase": "AD-001",
+      "arguments": {
+        "claimId": "0xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+        "recipient": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "claimEpoch": 21915,
+        "expiresAt": 1893499200
+      },
+      "pin": {
+        "chainId": 31337,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "contracts": {
+          "ComputeToken": "0x1111111111111111111111111111111111111111",
+          "GPURegistry": "0x2222222222222222222222222222222222222222",
+          "JobEscrow": "0x3333333333333333333333333333333333333333",
+          "ResultAnchor": "0x4444444444444444444444444444444444444444"
+        },
+        "roleHolders": {
+          "FAUCET_MINTER": {
+            "contract": "ComputeToken",
+            "holder": "0x8888888888888888888888888888888888888888",
+            "lane": "faucet-lane"
+          },
+          "REGISTRAR": {
+            "contract": "GPURegistry",
+            "holder": "0x9999999999999999999999999999999999999999",
+            "lane": "registry-lane"
+          },
+          "BINDER": {
+            "contract": "JobEscrow",
+            "holder": "0x6666666666666666666666666666666666666666",
+            "lane": "binder-lane"
+          },
+          "SETTLEMENT": {
+            "contract": "JobEscrow",
+            "holder": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lane": "settlement-lane"
+          },
+          "ANCHOR_PUBLISHER": {
+            "contract": "ResultAnchor",
+            "holder": "0xcccccccccccccccccccccccccccccccccccccccc",
+            "lane": "anchor-lane"
+          }
+        },
+        "previousDeployment": {
+          "deploymentId": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "chainId": 31338,
+          "contracts": {
+            "ComputeToken": "0x1010101010101010101010101010101010101010",
+            "GPURegistry": "0x2020202020202020202020202020202020202020",
+            "JobEscrow": "0x3030303030303030303030303030303030303030",
+            "ResultAnchor": "0x4040404040404040404040404040404040404040"
+          }
+        }
+      },
+      "lane": {
+        "role": "FAUCET_MINTER",
+        "signer": "0x8888888888888888888888888888888888888888",
+        "chainId": 31337
+      },
+      "stored": {
+        "kind": "MINT_CLAIM",
+        "actionId": "0xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+        "businessId": "0xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+        "decision": null,
+        "calldata": "0x99586938a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8000000000000000000000000000000000000000000000000000000000000559b0000000000000000000000000000000000000000000000000000000070dc8140",
+        "expectedDigest": "0xe2df3b448a2d4ec4726afe46fe433f0303f66ba8e06d2d9286ddc0f72a4ec322",
+        "obligationId": "00000000-0000-4000-8000-000000000001",
+        "nonce": 7,
+        "attemptState": "UNRESOLVED",
+        "deployment": {
+          "chainId": 31337,
+          "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "contract": "0x1111111111111111111111111111111111111111"
+        }
+      },
+      "tx": {
+        "type": "0x02",
+        "rlp": "CANONICAL",
+        "yParity": 0,
+        "r": "IN_RANGE",
+        "s": "LOW_IN_RANGE",
+        "recoveredSigner": "0x8888888888888888888888888888888888888888",
+        "chainId": 31337,
+        "nonce": 7,
+        "to": "0x1111111111111111111111111111111111111111",
+        "value": "0",
+        "accessList": [],
+        "data": "0x99586938a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a000000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c8000000000000000000000000000000000000000000000000000000000000559b0000000000000000000000000000000000000000000000000000000070dc8140",
+        "gasLimit": "PENDING_PARAMS",
+        "maxFeePerGas": "PENDING_PARAMS",
+        "maxPriorityFeePerGas": "PENDING_PARAMS",
+        "hashMatchesStored": true
+      }
+    },
+    {
+      "id": "PV-002",
+      "kind": "REGISTER_PROVIDER",
+      "adCase": "AD-002",
+      "arguments": {
+        "ref": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "wallet": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "actionId": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+      },
+      "pin": {
+        "chainId": 31337,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "contracts": {
+          "ComputeToken": "0x1111111111111111111111111111111111111111",
+          "GPURegistry": "0x2222222222222222222222222222222222222222",
+          "JobEscrow": "0x3333333333333333333333333333333333333333",
+          "ResultAnchor": "0x4444444444444444444444444444444444444444"
+        },
+        "roleHolders": {
+          "FAUCET_MINTER": {
+            "contract": "ComputeToken",
+            "holder": "0x8888888888888888888888888888888888888888",
+            "lane": "faucet-lane"
+          },
+          "REGISTRAR": {
+            "contract": "GPURegistry",
+            "holder": "0x9999999999999999999999999999999999999999",
+            "lane": "registry-lane"
+          },
+          "BINDER": {
+            "contract": "JobEscrow",
+            "holder": "0x6666666666666666666666666666666666666666",
+            "lane": "binder-lane"
+          },
+          "SETTLEMENT": {
+            "contract": "JobEscrow",
+            "holder": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lane": "settlement-lane"
+          },
+          "ANCHOR_PUBLISHER": {
+            "contract": "ResultAnchor",
+            "holder": "0xcccccccccccccccccccccccccccccccccccccccc",
+            "lane": "anchor-lane"
+          }
+        },
+        "previousDeployment": {
+          "deploymentId": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "chainId": 31338,
+          "contracts": {
+            "ComputeToken": "0x1010101010101010101010101010101010101010",
+            "GPURegistry": "0x2020202020202020202020202020202020202020",
+            "JobEscrow": "0x3030303030303030303030303030303030303030",
+            "ResultAnchor": "0x4040404040404040404040404040404040404040"
+          }
+        }
+      },
+      "lane": {
+        "role": "REGISTRAR",
+        "signer": "0x9999999999999999999999999999999999999999",
+        "chainId": 31337
+      },
+      "stored": {
+        "kind": "REGISTER_PROVIDER",
+        "actionId": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "businessId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "decision": null,
+        "calldata": "0xca027f5d22222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "expectedDigest": "0x246daeab38d2842096cf299be85610ada66c7973c6dceeb0cfda978bbb42d4a3",
+        "obligationId": "00000000-0000-4000-8000-000000000002",
+        "nonce": 7,
+        "attemptState": "UNRESOLVED",
+        "deployment": {
+          "chainId": 31337,
+          "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "contract": "0x2222222222222222222222222222222222222222"
+        }
+      },
+      "tx": {
+        "type": "0x02",
+        "rlp": "CANONICAL",
+        "yParity": 0,
+        "r": "IN_RANGE",
+        "s": "LOW_IN_RANGE",
+        "recoveredSigner": "0x9999999999999999999999999999999999999999",
+        "chainId": 31337,
+        "nonce": 7,
+        "to": "0x2222222222222222222222222222222222222222",
+        "value": "0",
+        "accessList": [],
+        "data": "0xca027f5d22222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "gasLimit": "PENDING_PARAMS",
+        "maxFeePerGas": "PENDING_PARAMS",
+        "maxPriorityFeePerGas": "PENDING_PARAMS",
+        "hashMatchesStored": true
+      }
+    },
+    {
+      "id": "PV-003",
+      "kind": "UPDATE_PROVIDER",
+      "adCase": "AD-003",
+      "arguments": {
+        "ref": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "wallet": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "expectedVersion": 3,
+        "actionId": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+      },
+      "pin": {
+        "chainId": 31337,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "contracts": {
+          "ComputeToken": "0x1111111111111111111111111111111111111111",
+          "GPURegistry": "0x2222222222222222222222222222222222222222",
+          "JobEscrow": "0x3333333333333333333333333333333333333333",
+          "ResultAnchor": "0x4444444444444444444444444444444444444444"
+        },
+        "roleHolders": {
+          "FAUCET_MINTER": {
+            "contract": "ComputeToken",
+            "holder": "0x8888888888888888888888888888888888888888",
+            "lane": "faucet-lane"
+          },
+          "REGISTRAR": {
+            "contract": "GPURegistry",
+            "holder": "0x9999999999999999999999999999999999999999",
+            "lane": "registry-lane"
+          },
+          "BINDER": {
+            "contract": "JobEscrow",
+            "holder": "0x6666666666666666666666666666666666666666",
+            "lane": "binder-lane"
+          },
+          "SETTLEMENT": {
+            "contract": "JobEscrow",
+            "holder": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lane": "settlement-lane"
+          },
+          "ANCHOR_PUBLISHER": {
+            "contract": "ResultAnchor",
+            "holder": "0xcccccccccccccccccccccccccccccccccccccccc",
+            "lane": "anchor-lane"
+          }
+        },
+        "previousDeployment": {
+          "deploymentId": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "chainId": 31338,
+          "contracts": {
+            "ComputeToken": "0x1010101010101010101010101010101010101010",
+            "GPURegistry": "0x2020202020202020202020202020202020202020",
+            "JobEscrow": "0x3030303030303030303030303030303030303030",
+            "ResultAnchor": "0x4040404040404040404040404040404040404040"
+          }
+        }
+      },
+      "lane": {
+        "role": "REGISTRAR",
+        "signer": "0x9999999999999999999999999999999999999999",
+        "chainId": 31337
+      },
+      "stored": {
+        "kind": "UPDATE_PROVIDER",
+        "actionId": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "businessId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "decision": null,
+        "calldata": "0x43f716d422222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "expectedDigest": "0x6f295fe476d05827232db1cbc94f153edb57b67fccd3d60f9207dc0ce8b7b136",
+        "obligationId": "00000000-0000-4000-8000-000000000003",
+        "nonce": 7,
+        "attemptState": "UNRESOLVED",
+        "deployment": {
+          "chainId": 31337,
+          "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "contract": "0x2222222222222222222222222222222222222222"
+        }
+      },
+      "tx": {
+        "type": "0x02",
+        "rlp": "CANONICAL",
+        "yParity": 0,
+        "r": "IN_RANGE",
+        "s": "LOW_IN_RANGE",
+        "recoveredSigner": "0x9999999999999999999999999999999999999999",
+        "chainId": 31337,
+        "nonce": 7,
+        "to": "0x2222222222222222222222222222222222222222",
+        "value": "0",
+        "accessList": [],
+        "data": "0x43f716d422222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "gasLimit": "PENDING_PARAMS",
+        "maxFeePerGas": "PENDING_PARAMS",
+        "maxPriorityFeePerGas": "PENDING_PARAMS",
+        "hashMatchesStored": true
+      }
+    },
+    {
+      "id": "PV-004",
+      "kind": "DEACTIVATE_PROVIDER",
+      "adCase": "AD-004",
+      "arguments": {
+        "ref": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "expectedVersion": 3,
+        "actionId": "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"
+      },
+      "pin": {
+        "chainId": 31337,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "contracts": {
+          "ComputeToken": "0x1111111111111111111111111111111111111111",
+          "GPURegistry": "0x2222222222222222222222222222222222222222",
+          "JobEscrow": "0x3333333333333333333333333333333333333333",
+          "ResultAnchor": "0x4444444444444444444444444444444444444444"
+        },
+        "roleHolders": {
+          "FAUCET_MINTER": {
+            "contract": "ComputeToken",
+            "holder": "0x8888888888888888888888888888888888888888",
+            "lane": "faucet-lane"
+          },
+          "REGISTRAR": {
+            "contract": "GPURegistry",
+            "holder": "0x9999999999999999999999999999999999999999",
+            "lane": "registry-lane"
+          },
+          "BINDER": {
+            "contract": "JobEscrow",
+            "holder": "0x6666666666666666666666666666666666666666",
+            "lane": "binder-lane"
+          },
+          "SETTLEMENT": {
+            "contract": "JobEscrow",
+            "holder": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lane": "settlement-lane"
+          },
+          "ANCHOR_PUBLISHER": {
+            "contract": "ResultAnchor",
+            "holder": "0xcccccccccccccccccccccccccccccccccccccccc",
+            "lane": "anchor-lane"
+          }
+        },
+        "previousDeployment": {
+          "deploymentId": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "chainId": 31338,
+          "contracts": {
+            "ComputeToken": "0x1010101010101010101010101010101010101010",
+            "GPURegistry": "0x2020202020202020202020202020202020202020",
+            "JobEscrow": "0x3030303030303030303030303030303030303030",
+            "ResultAnchor": "0x4040404040404040404040404040404040404040"
+          }
+        }
+      },
+      "lane": {
+        "role": "REGISTRAR",
+        "signer": "0x9999999999999999999999999999999999999999",
+        "chainId": 31337
+      },
+      "stored": {
+        "kind": "DEACTIVATE_PROVIDER",
+        "actionId": "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+        "businessId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "decision": null,
+        "calldata": "0xbfaf397222222222222222222222222222222222222222222222222222222222222222220000000000000000000000000000000000000000000000000000000000000003a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+        "expectedDigest": "0x7603bdcb682ec2fd506ce15c544a288f3bfc02863486e1a5454e7c4e953b717b",
+        "obligationId": "00000000-0000-4000-8000-000000000004",
+        "nonce": 7,
+        "attemptState": "UNRESOLVED",
+        "deployment": {
+          "chainId": 31337,
+          "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "contract": "0x2222222222222222222222222222222222222222"
+        }
+      },
+      "tx": {
+        "type": "0x02",
+        "rlp": "CANONICAL",
+        "yParity": 0,
+        "r": "IN_RANGE",
+        "s": "LOW_IN_RANGE",
+        "recoveredSigner": "0x9999999999999999999999999999999999999999",
+        "chainId": 31337,
+        "nonce": 7,
+        "to": "0x2222222222222222222222222222222222222222",
+        "value": "0",
+        "accessList": [],
+        "data": "0xbfaf397222222222222222222222222222222222222222222222222222222222222222220000000000000000000000000000000000000000000000000000000000000003a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+        "gasLimit": "PENDING_PARAMS",
+        "maxFeePerGas": "PENDING_PARAMS",
+        "maxPriorityFeePerGas": "PENDING_PARAMS",
+        "hashMatchesStored": true
+      }
+    },
+    {
+      "id": "PV-005",
+      "kind": "REACTIVATE_PROVIDER",
+      "adCase": "AD-005",
+      "arguments": {
+        "ref": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "wallet": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "expectedVersion": 3,
+        "actionId": "0xa4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4"
+      },
+      "pin": {
+        "chainId": 31337,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "contracts": {
+          "ComputeToken": "0x1111111111111111111111111111111111111111",
+          "GPURegistry": "0x2222222222222222222222222222222222222222",
+          "JobEscrow": "0x3333333333333333333333333333333333333333",
+          "ResultAnchor": "0x4444444444444444444444444444444444444444"
+        },
+        "roleHolders": {
+          "FAUCET_MINTER": {
+            "contract": "ComputeToken",
+            "holder": "0x8888888888888888888888888888888888888888",
+            "lane": "faucet-lane"
+          },
+          "REGISTRAR": {
+            "contract": "GPURegistry",
+            "holder": "0x9999999999999999999999999999999999999999",
+            "lane": "registry-lane"
+          },
+          "BINDER": {
+            "contract": "JobEscrow",
+            "holder": "0x6666666666666666666666666666666666666666",
+            "lane": "binder-lane"
+          },
+          "SETTLEMENT": {
+            "contract": "JobEscrow",
+            "holder": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lane": "settlement-lane"
+          },
+          "ANCHOR_PUBLISHER": {
+            "contract": "ResultAnchor",
+            "holder": "0xcccccccccccccccccccccccccccccccccccccccc",
+            "lane": "anchor-lane"
+          }
+        },
+        "previousDeployment": {
+          "deploymentId": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "chainId": 31338,
+          "contracts": {
+            "ComputeToken": "0x1010101010101010101010101010101010101010",
+            "GPURegistry": "0x2020202020202020202020202020202020202020",
+            "JobEscrow": "0x3030303030303030303030303030303030303030",
+            "ResultAnchor": "0x4040404040404040404040404040404040404040"
+          }
+        }
+      },
+      "lane": {
+        "role": "REGISTRAR",
+        "signer": "0x9999999999999999999999999999999999999999",
+        "chainId": 31337
+      },
+      "stored": {
+        "kind": "REACTIVATE_PROVIDER",
+        "actionId": "0xa4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
+        "businessId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "decision": null,
+        "calldata": "0x609f33fb22222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
+        "expectedDigest": "0x0e22b95b4542cc4f24bc659df1bc626372ced2043f08cf7fa1663d900c02ae72",
+        "obligationId": "00000000-0000-4000-8000-000000000005",
+        "nonce": 7,
+        "attemptState": "UNRESOLVED",
+        "deployment": {
+          "chainId": 31337,
+          "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "contract": "0x2222222222222222222222222222222222222222"
+        }
+      },
+      "tx": {
+        "type": "0x02",
+        "rlp": "CANONICAL",
+        "yParity": 0,
+        "r": "IN_RANGE",
+        "s": "LOW_IN_RANGE",
+        "recoveredSigner": "0x9999999999999999999999999999999999999999",
+        "chainId": 31337,
+        "nonce": 7,
+        "to": "0x2222222222222222222222222222222222222222",
+        "value": "0",
+        "accessList": [],
+        "data": "0x609f33fb22222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
+        "gasLimit": "PENDING_PARAMS",
+        "maxFeePerGas": "PENDING_PARAMS",
+        "maxPriorityFeePerGas": "PENDING_PARAMS",
+        "hashMatchesStored": true
+      }
+    },
+    {
+      "id": "PV-006",
+      "kind": "BIND",
+      "adCase": "AD-006",
+      "arguments": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "actionId": "0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+      },
+      "pin": {
+        "chainId": 31337,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "contracts": {
+          "ComputeToken": "0x1111111111111111111111111111111111111111",
+          "GPURegistry": "0x2222222222222222222222222222222222222222",
+          "JobEscrow": "0x3333333333333333333333333333333333333333",
+          "ResultAnchor": "0x4444444444444444444444444444444444444444"
+        },
+        "roleHolders": {
+          "FAUCET_MINTER": {
+            "contract": "ComputeToken",
+            "holder": "0x8888888888888888888888888888888888888888",
+            "lane": "faucet-lane"
+          },
+          "REGISTRAR": {
+            "contract": "GPURegistry",
+            "holder": "0x9999999999999999999999999999999999999999",
+            "lane": "registry-lane"
+          },
+          "BINDER": {
+            "contract": "JobEscrow",
+            "holder": "0x6666666666666666666666666666666666666666",
+            "lane": "binder-lane"
+          },
+          "SETTLEMENT": {
+            "contract": "JobEscrow",
+            "holder": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lane": "settlement-lane"
+          },
+          "ANCHOR_PUBLISHER": {
+            "contract": "ResultAnchor",
+            "holder": "0xcccccccccccccccccccccccccccccccccccccccc",
+            "lane": "anchor-lane"
+          }
+        },
+        "previousDeployment": {
+          "deploymentId": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "chainId": 31338,
+          "contracts": {
+            "ComputeToken": "0x1010101010101010101010101010101010101010",
+            "GPURegistry": "0x2020202020202020202020202020202020202020",
+            "JobEscrow": "0x3030303030303030303030303030303030303030",
+            "ResultAnchor": "0x4040404040404040404040404040404040404040"
+          }
+        }
+      },
+      "lane": {
+        "role": "BINDER",
+        "signer": "0x6666666666666666666666666666666666666666",
+        "chainId": 31337
+      },
+      "stored": {
+        "kind": "BIND",
+        "actionId": "0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+        "businessId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "decision": null,
+        "calldata": "0x6d5de9f01111111111111111111111111111111111111111111111111111111111111111a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+        "expectedDigest": "0xc52b5120b640bab4bed8a11af1ff15a1c4ea5c227194d0cc027cf8b944c4310e",
+        "obligationId": "00000000-0000-4000-8000-000000000006",
+        "nonce": 7,
+        "attemptState": "UNRESOLVED",
+        "deployment": {
+          "chainId": 31337,
+          "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "contract": "0x3333333333333333333333333333333333333333"
+        }
+      },
+      "tx": {
+        "type": "0x02",
+        "rlp": "CANONICAL",
+        "yParity": 0,
+        "r": "IN_RANGE",
+        "s": "LOW_IN_RANGE",
+        "recoveredSigner": "0x6666666666666666666666666666666666666666",
+        "chainId": 31337,
+        "nonce": 7,
+        "to": "0x3333333333333333333333333333333333333333",
+        "value": "0",
+        "accessList": [],
+        "data": "0x6d5de9f01111111111111111111111111111111111111111111111111111111111111111a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+        "gasLimit": "PENDING_PARAMS",
+        "maxFeePerGas": "PENDING_PARAMS",
+        "maxPriorityFeePerGas": "PENDING_PARAMS",
+        "hashMatchesStored": true
+      }
+    },
+    {
+      "id": "PV-007",
+      "kind": "SETTLE",
+      "adCase": "AD-007",
+      "arguments": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "decision": 1,
+        "actionId": "0xa6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6"
+      },
+      "pin": {
+        "chainId": 31337,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "contracts": {
+          "ComputeToken": "0x1111111111111111111111111111111111111111",
+          "GPURegistry": "0x2222222222222222222222222222222222222222",
+          "JobEscrow": "0x3333333333333333333333333333333333333333",
+          "ResultAnchor": "0x4444444444444444444444444444444444444444"
+        },
+        "roleHolders": {
+          "FAUCET_MINTER": {
+            "contract": "ComputeToken",
+            "holder": "0x8888888888888888888888888888888888888888",
+            "lane": "faucet-lane"
+          },
+          "REGISTRAR": {
+            "contract": "GPURegistry",
+            "holder": "0x9999999999999999999999999999999999999999",
+            "lane": "registry-lane"
+          },
+          "BINDER": {
+            "contract": "JobEscrow",
+            "holder": "0x6666666666666666666666666666666666666666",
+            "lane": "binder-lane"
+          },
+          "SETTLEMENT": {
+            "contract": "JobEscrow",
+            "holder": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lane": "settlement-lane"
+          },
+          "ANCHOR_PUBLISHER": {
+            "contract": "ResultAnchor",
+            "holder": "0xcccccccccccccccccccccccccccccccccccccccc",
+            "lane": "anchor-lane"
+          }
+        },
+        "previousDeployment": {
+          "deploymentId": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "chainId": 31338,
+          "contracts": {
+            "ComputeToken": "0x1010101010101010101010101010101010101010",
+            "GPURegistry": "0x2020202020202020202020202020202020202020",
+            "JobEscrow": "0x3030303030303030303030303030303030303030",
+            "ResultAnchor": "0x4040404040404040404040404040404040404040"
+          }
+        }
+      },
+      "lane": {
+        "role": "SETTLEMENT",
+        "signer": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "chainId": 31337
+      },
+      "stored": {
+        "kind": "SETTLE",
+        "actionId": "0xa6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6",
+        "businessId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "decision": 1,
+        "calldata": "0x3048866111111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000001a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6",
+        "expectedDigest": "0x17882b7123a31023cd6e07b057ff02ebdce576d6065785a7746da1df67b99a91",
+        "obligationId": "00000000-0000-4000-8000-000000000007",
+        "nonce": 7,
+        "attemptState": "UNRESOLVED",
+        "deployment": {
+          "chainId": 31337,
+          "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "contract": "0x3333333333333333333333333333333333333333"
+        }
+      },
+      "tx": {
+        "type": "0x02",
+        "rlp": "CANONICAL",
+        "yParity": 0,
+        "r": "IN_RANGE",
+        "s": "LOW_IN_RANGE",
+        "recoveredSigner": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "chainId": 31337,
+        "nonce": 7,
+        "to": "0x3333333333333333333333333333333333333333",
+        "value": "0",
+        "accessList": [],
+        "data": "0x3048866111111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000001a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6",
+        "gasLimit": "PENDING_PARAMS",
+        "maxFeePerGas": "PENDING_PARAMS",
+        "maxPriorityFeePerGas": "PENDING_PARAMS",
+        "hashMatchesStored": true
+      }
+    },
+    {
+      "id": "PV-008",
+      "kind": "SETTLE",
+      "adCase": null,
+      "arguments": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "decision": 2,
+        "actionId": "0xa7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7"
+      },
+      "pin": {
+        "chainId": 31337,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "contracts": {
+          "ComputeToken": "0x1111111111111111111111111111111111111111",
+          "GPURegistry": "0x2222222222222222222222222222222222222222",
+          "JobEscrow": "0x3333333333333333333333333333333333333333",
+          "ResultAnchor": "0x4444444444444444444444444444444444444444"
+        },
+        "roleHolders": {
+          "FAUCET_MINTER": {
+            "contract": "ComputeToken",
+            "holder": "0x8888888888888888888888888888888888888888",
+            "lane": "faucet-lane"
+          },
+          "REGISTRAR": {
+            "contract": "GPURegistry",
+            "holder": "0x9999999999999999999999999999999999999999",
+            "lane": "registry-lane"
+          },
+          "BINDER": {
+            "contract": "JobEscrow",
+            "holder": "0x6666666666666666666666666666666666666666",
+            "lane": "binder-lane"
+          },
+          "SETTLEMENT": {
+            "contract": "JobEscrow",
+            "holder": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lane": "settlement-lane"
+          },
+          "ANCHOR_PUBLISHER": {
+            "contract": "ResultAnchor",
+            "holder": "0xcccccccccccccccccccccccccccccccccccccccc",
+            "lane": "anchor-lane"
+          }
+        },
+        "previousDeployment": {
+          "deploymentId": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "chainId": 31338,
+          "contracts": {
+            "ComputeToken": "0x1010101010101010101010101010101010101010",
+            "GPURegistry": "0x2020202020202020202020202020202020202020",
+            "JobEscrow": "0x3030303030303030303030303030303030303030",
+            "ResultAnchor": "0x4040404040404040404040404040404040404040"
+          }
+        }
+      },
+      "lane": {
+        "role": "SETTLEMENT",
+        "signer": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "chainId": 31337
+      },
+      "stored": {
+        "kind": "SETTLE",
+        "actionId": "0xa7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+        "businessId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "decision": 2,
+        "calldata": "0x3048866111111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000002a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+        "expectedDigest": "0xbf01bed9b6000d96b8c501e515ae7f3be91f3d377555e3782a44307c857a57a3",
+        "obligationId": "00000000-0000-4000-8000-000000000008",
+        "nonce": 7,
+        "attemptState": "UNRESOLVED",
+        "deployment": {
+          "chainId": 31337,
+          "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "contract": "0x3333333333333333333333333333333333333333"
+        }
+      },
+      "tx": {
+        "type": "0x02",
+        "rlp": "CANONICAL",
+        "yParity": 0,
+        "r": "IN_RANGE",
+        "s": "LOW_IN_RANGE",
+        "recoveredSigner": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "chainId": 31337,
+        "nonce": 7,
+        "to": "0x3333333333333333333333333333333333333333",
+        "value": "0",
+        "accessList": [],
+        "data": "0x3048866111111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000002a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+        "gasLimit": "PENDING_PARAMS",
+        "maxFeePerGas": "PENDING_PARAMS",
+        "maxPriorityFeePerGas": "PENDING_PARAMS",
+        "hashMatchesStored": true
+      }
+    },
+    {
+      "id": "PV-009",
+      "kind": "PUBLISH",
+      "adCase": "AD-008",
+      "arguments": {
+        "anchorId": "0xabababababababababababababababababababababababababababababababab",
+        "commitment": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "schemeVersion": 1,
+        "actionId": "0xa8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8"
+      },
+      "pin": {
+        "chainId": 31337,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "contracts": {
+          "ComputeToken": "0x1111111111111111111111111111111111111111",
+          "GPURegistry": "0x2222222222222222222222222222222222222222",
+          "JobEscrow": "0x3333333333333333333333333333333333333333",
+          "ResultAnchor": "0x4444444444444444444444444444444444444444"
+        },
+        "roleHolders": {
+          "FAUCET_MINTER": {
+            "contract": "ComputeToken",
+            "holder": "0x8888888888888888888888888888888888888888",
+            "lane": "faucet-lane"
+          },
+          "REGISTRAR": {
+            "contract": "GPURegistry",
+            "holder": "0x9999999999999999999999999999999999999999",
+            "lane": "registry-lane"
+          },
+          "BINDER": {
+            "contract": "JobEscrow",
+            "holder": "0x6666666666666666666666666666666666666666",
+            "lane": "binder-lane"
+          },
+          "SETTLEMENT": {
+            "contract": "JobEscrow",
+            "holder": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lane": "settlement-lane"
+          },
+          "ANCHOR_PUBLISHER": {
+            "contract": "ResultAnchor",
+            "holder": "0xcccccccccccccccccccccccccccccccccccccccc",
+            "lane": "anchor-lane"
+          }
+        },
+        "previousDeployment": {
+          "deploymentId": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "chainId": 31338,
+          "contracts": {
+            "ComputeToken": "0x1010101010101010101010101010101010101010",
+            "GPURegistry": "0x2020202020202020202020202020202020202020",
+            "JobEscrow": "0x3030303030303030303030303030303030303030",
+            "ResultAnchor": "0x4040404040404040404040404040404040404040"
+          }
+        }
+      },
+      "lane": {
+        "role": "ANCHOR_PUBLISHER",
+        "signer": "0xcccccccccccccccccccccccccccccccccccccccc",
+        "chainId": 31337
+      },
+      "stored": {
+        "kind": "PUBLISH",
+        "actionId": "0xa8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8",
+        "businessId": "0xabababababababababababababababababababababababababababababababab",
+        "decision": null,
+        "calldata": "0x29f774beababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0000000000000000000000000000000000000000000000000000000000000001a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8",
+        "expectedDigest": "0xe9ae9aae2f3aa1aef219e545373c86355f291cbb42ee51a2fcbfa1d9df0cdf6e",
+        "obligationId": "00000000-0000-4000-8000-000000000009",
+        "nonce": 7,
+        "attemptState": "UNRESOLVED",
+        "deployment": {
+          "chainId": 31337,
+          "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "contract": "0x4444444444444444444444444444444444444444"
+        }
+      },
+      "tx": {
+        "type": "0x02",
+        "rlp": "CANONICAL",
+        "yParity": 0,
+        "r": "IN_RANGE",
+        "s": "LOW_IN_RANGE",
+        "recoveredSigner": "0xcccccccccccccccccccccccccccccccccccccccc",
+        "chainId": 31337,
+        "nonce": 7,
+        "to": "0x4444444444444444444444444444444444444444",
+        "value": "0",
+        "accessList": [],
+        "data": "0x29f774beababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0000000000000000000000000000000000000000000000000000000000000001a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8",
+        "gasLimit": "PENDING_PARAMS",
+        "maxFeePerGas": "PENDING_PARAMS",
+        "maxPriorityFeePerGas": "PENDING_PARAMS",
+        "hashMatchesStored": true
+      }
+    }
+  ],
+  "replacementCases": [
+    {
+      "id": "RV-001",
+      "kind": "SETTLE",
+      "adCase": "AD-007",
+      "arguments": {
+        "escrowId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "decision": 1,
+        "actionId": "0xa6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6"
+      },
+      "pin": {
+        "chainId": 31337,
+        "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "contracts": {
+          "ComputeToken": "0x1111111111111111111111111111111111111111",
+          "GPURegistry": "0x2222222222222222222222222222222222222222",
+          "JobEscrow": "0x3333333333333333333333333333333333333333",
+          "ResultAnchor": "0x4444444444444444444444444444444444444444"
+        },
+        "roleHolders": {
+          "FAUCET_MINTER": {
+            "contract": "ComputeToken",
+            "holder": "0x8888888888888888888888888888888888888888",
+            "lane": "faucet-lane"
+          },
+          "REGISTRAR": {
+            "contract": "GPURegistry",
+            "holder": "0x9999999999999999999999999999999999999999",
+            "lane": "registry-lane"
+          },
+          "BINDER": {
+            "contract": "JobEscrow",
+            "holder": "0x6666666666666666666666666666666666666666",
+            "lane": "binder-lane"
+          },
+          "SETTLEMENT": {
+            "contract": "JobEscrow",
+            "holder": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "lane": "settlement-lane"
+          },
+          "ANCHOR_PUBLISHER": {
+            "contract": "ResultAnchor",
+            "holder": "0xcccccccccccccccccccccccccccccccccccccccc",
+            "lane": "anchor-lane"
+          }
+        },
+        "previousDeployment": {
+          "deploymentId": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "chainId": 31338,
+          "contracts": {
+            "ComputeToken": "0x1010101010101010101010101010101010101010",
+            "GPURegistry": "0x2020202020202020202020202020202020202020",
+            "JobEscrow": "0x3030303030303030303030303030303030303030",
+            "ResultAnchor": "0x4040404040404040404040404040404040404040"
+          }
+        }
+      },
+      "lane": {
+        "role": "SETTLEMENT",
+        "signer": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "chainId": 31337
+      },
+      "stored": {
+        "kind": "SETTLE",
+        "actionId": "0xa6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6",
+        "businessId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "decision": 1,
+        "calldata": "0x3048866111111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000001a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6",
+        "expectedDigest": "0x17882b7123a31023cd6e07b057ff02ebdce576d6065785a7746da1df67b99a91",
+        "obligationId": "00000000-0000-4000-8000-000000000007",
+        "nonce": 7,
+        "attemptState": "UNRESOLVED",
+        "deployment": {
+          "chainId": 31337,
+          "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "contract": "0x3333333333333333333333333333333333333333"
+        }
+      },
+      "tx": {
+        "type": "0x02",
+        "rlp": "CANONICAL",
+        "yParity": 0,
+        "r": "IN_RANGE",
+        "s": "LOW_IN_RANGE",
+        "recoveredSigner": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "chainId": 31337,
+        "nonce": 7,
+        "to": "0x3333333333333333333333333333333333333333",
+        "value": "0",
+        "accessList": [],
+        "data": "0x3048866111111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000001a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6",
+        "gasLimit": "PENDING_PARAMS",
+        "maxFeePerGas": "PENDING_PARAMS_STRICTLY_HIGHER",
+        "maxPriorityFeePerGas": "PENDING_PARAMS_STRICTLY_HIGHER",
+        "hashMatchesStored": true
+      },
+      "replaces": {
+        "attemptState": "UNRESOLVED",
+        "nonce": 7,
+        "to": "0x3333333333333333333333333333333333333333",
+        "data": "0x3048866111111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000001a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6",
+        "value": "0",
+        "maxFeePerGas": "PENDING_PARAMS",
+        "maxPriorityFeePerGas": "PENDING_PARAMS"
+      }
+    }
+  ]
+}
