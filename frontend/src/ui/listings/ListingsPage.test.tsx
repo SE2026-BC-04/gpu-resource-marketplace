@@ -45,8 +45,8 @@ describe("Listings UI with injected session and test API", () => {
     expect(within(cards[1]).getByText("Paused for new jobs")).toBeInTheDocument();
     expect(within(cards[2]).getByText("No free GPUs")).toBeInTheDocument();
     for (const card of cards) {
-      expect(within(card).getByText("Unavailable from catalog API")).toBeInTheDocument();
-      expect(within(card).getByText("Unverified by catalog API")).toBeInTheDocument();
+      expect(within(card).getByText("Unavailable to shoppers")).toBeInTheDocument();
+      expect(within(card).getByText("Not confirmed")).toBeInTheDocument();
     }
     expect(api.get).not.toHaveBeenCalled();
   });
