@@ -766,6 +766,9 @@ jobs:
       - name: Recompute every action digest vector independently
         run: node tools/check_digests.mjs
         working-directory: contracts
+      - name: Test owned Anvil startup and cleanup gates
+        run: node --test tools/verify_a02a_anvil.test.mjs
+        working-directory: contracts
       - name: Verify four landed contracts on disposable Anvil
         run: node tools/verify_a02a_anvil.mjs
         working-directory: contracts

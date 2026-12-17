@@ -3,7 +3,8 @@
 // It intentionally does not produce a verified four-contract manifest.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { withOwnedAnvil } from "./owned_anvil.mjs";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { keccak_256 } from "@noble/hashes/sha3.js";
@@ -55,8 +56,8 @@ const packagedArtifactFilesVerified = verifyBlobTable(
   "../../backend/src/gpu_marketplace/common/cabi_manifest/",
   "packaged C-ABI",
 );
-const port = Number(process.env.A02A_ANVIL_PORT || "18545");
-const rpcUrl = "http://127.0.0.1:" + port;
+let rpcUrl;
+let assertAnvilAlive = () => {};
 const mnemonic = "test test test test test test test test test test test junk";
 const zero32 = "0x" + "00".repeat(32);
 const testGas = "0x1c9c380"; // Disposable Anvil deployment/call cap only; not a production gas parameter.
@@ -69,6 +70,7 @@ const url = (path) => new URL(path, root);
 const readJson = (path) => JSON.parse(readFileSync(url(path), "utf8"));
 
 async function rpc(method, params = []) {
+  assertAnvilAlive();
   const response = await fetch(rpcUrl, {
     redirect: "error",
     method: "POST",
@@ -76,6 +78,7 @@ async function rpc(method, params = []) {
     body: JSON.stringify({ jsonrpc: "2.0", id: ++requestId, method, params }),
     signal: AbortSignal.timeout(3000),
   });
+  assertAnvilAlive();
   assert.equal(response.status, 200, "Anvil JSON-RPC HTTP status");
   const payload = await response.json();
   assert.equal(payload.jsonrpc, "2.0");
@@ -237,30 +240,12 @@ function artifactRecord(name, artifact, deployed, source) {
 }
 
 async function main() {
-  const child = spawn("anvil", [
-    "--host", "127.0.0.1",
-    "--port", String(port),
-    "--chain-id", "31337",
-    "--hardfork", "cancun",
-    "--accounts", "10",
-    "--balance", "10000",
-    "--mnemonic", mnemonic,
-    "--silent",
-  ], { stdio: ["ignore", "pipe", "pipe"] });
-  let childOutput = "";
-  child.stdout.on("data", (chunk) => { childOutput = (childOutput + chunk.toString()).slice(-4000); });
-  child.stderr.on("data", (chunk) => { childOutput = (childOutput + chunk.toString()).slice(-4000); });
-
-  try {
-    let ready = false;
-    for (let attempt = 0; attempt < 100; attempt++) {
-      if (child.exitCode !== null) throw new Error("Anvil exited during startup: " + childOutput);
-      try {
-        if (await rpc("eth_chainId") === "0x7a69") { ready = true; break; }
-      } catch {}
-      await delay(50);
-    }
-    assert.ok(ready, "disposable Anvil must become ready on chain 31337: " + childOutput);
+  await withOwnedAnvil({}, async (owned) => {
+    rpcUrl = owned.rpcUrl;
+    assertAnvilAlive = owned.assertAlive;
+    const child = owned.child;
+    const chainId = await rpc("eth_chainId");
+    assert.equal(chainId, "0x7a69", "owned disposable Anvil must have chain ID 31337");
     await assert.rejects(rpc("a02a_invalidMethod"), /a02a_invalidMethod failed/);
     const accounts = await rpc("eth_accounts");
     assert.equal(accounts.length, 10);
@@ -289,8 +274,6 @@ async function main() {
     deployed.JobEscrow = await deploy("JobEscrow", escrow, [
       deployed.ComputeToken.address, deployed.GPURegistry.address, deploymentId, ttl, delaySeconds, governance,
     ], deployer, child);
-    const chainId = await rpc("eth_chainId");
-    assert.equal(chainId, "0x7a69");
     const current = await rpc("eth_getBlockByNumber", ["latest", false]);
     const source = {
       revision: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
@@ -502,13 +485,7 @@ async function main() {
     mkdirSync(new URL("out/", root), { recursive: true });
     writeFileSync(output, JSON.stringify(report, null, 2) + "\n", "utf8");
     console.log(JSON.stringify(report, null, 2));
-  } finally {
-    if (child.exitCode === null) {
-      child.kill("SIGTERM");
-      await Promise.race([new Promise((resolve) => child.once("exit", resolve)), delay(3000)]);
-      if (child.exitCode === null) child.kill("SIGKILL");
-    }
-  }
+  });
 }
 
 main().catch((error) => {
