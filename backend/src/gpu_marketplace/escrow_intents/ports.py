@@ -81,6 +81,11 @@ class Intent:
     state: IntentState
     created_at: datetime
     admit_by: datetime  # database time; a quote and an admission are refused at or after it
+    # The immutable decision, as the signature-free owner readback shows it: ``job_id`` is set exactly when the state
+    # is ADMITTED and ``decided_at`` exactly when it is not PENDING. After a purge ``job_id`` may name a Job that no
+    # longer exists; the readback never invents one (B-CLEAN owns the retained form).
+    decided_at: datetime | None = None
+    job_id: UUID | None = None
 
 
 class CreateResult(StrEnum):
