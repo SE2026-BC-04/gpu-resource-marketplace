@@ -23,7 +23,7 @@ def traced_submit(self, lane, resources, operation, /, *args, **kwargs):
     def traced(sink, *values, **options):
         current.sink = sink
         current.lane = lane.value
-        current.kind = operation.__qualname__
+        current.kind = getattr(operation, "__qualname__", type(operation).__qualname__)
         try:
             return operation(sink, *values, **options)
         finally:
