@@ -7,20 +7,15 @@ prove the service's own decisions only: nothing here is evidence about the real 
 from __future__ import annotations
 
 import copy
+import inspect
 from dataclasses import replace
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
 
 from gpu_marketplace.chain_accounts.ports import CurrentBinding
-from gpu_marketplace.chain_relay.ports import (
-    ActionKind,
-    ActionState,
-    EnqueueResult,
-    FinalizedProof,
-    PreconditionCode,
-    StoredAction,
-)
+from gpu_marketplace.chain_relay.ports import ActionKind, EnqueueResult, FinalizedProof, PreconditionCode
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from gpu_marketplace.providers.ports import PendingIntent, ProviderKind, ProviderRecord, ProviderState
@@ -29,6 +24,14 @@ from gpu_marketplace.providers.service import (
     ProviderServiceError,
     lawful_no_event_close,
 )
+from gpu_marketplace.repositories.provider_registrations import (
+    PROVIDER_GUARD,
+    ClosedNoEventEvidence,
+    PostgresProviderPreparationStore,
+    ProviderRefused,
+    ProviderStoreUnavailable,
+)
+from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
 
 REGISTRY = DeploymentKey(31337, b"\x22" * 20, b"\xdd" * 32)
 USER = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
@@ -39,10 +42,6 @@ WALLET = b"\x31" * 20
 OTHER_WALLET = b"\x32" * 20
 TRANSACTION = object()
 MUTATIONS = ["register", "update", "deactivate", "reactivate"]
-
-
-class DisposableGuardRefused(Exception):
-    pass
 
 
 class DisposableBindings:
@@ -64,12 +63,19 @@ class DisposableWorkers:
 
 
 class DisposableAuthority:
-    """One row per Worker. ``prepare`` is atomic: nothing is kept when ``enqueue`` raises."""
+    """One row per Worker, answering as ``PostgresProviderPreparationStore`` does.
+
+    ``prepare`` is atomic: nothing is kept when ``enqueue`` raises. A guard refusal is ``ProviderRefused``; a store that
+    cannot answer is ``ProviderStoreUnavailable``. ``close`` stands for the relay's stored close of the pending action.
+    """
 
     def __init__(self) -> None:
         self.rows: dict[UUID, ProviderRecord] = {}
         self.fail: str | None = None
         self.refuse = False
+        self.closed: dict[bytes, str | None] = {}  # action id -> quarantine reason of a lawfully closed action
+        self.may_read_quarantine = True  # the column grant of 0029
+        self.evidence_reads = 0
 
     def seed(self, *, version, active, pending=None):
         finalized = version > 0
@@ -90,21 +96,50 @@ class DisposableAuthority:
     def read(self, stream, provider_ref):
         assert stream == REGISTRY
         if self.fail == "unreadable":
-            raise DisposableGuardRefused
+            raise ProviderStoreUnavailable
         return next((row.state for row in self.rows.values() if row.provider_ref == provider_ref), None)
 
     def read_for_worker(self, stream, worker_id):
         assert stream == REGISTRY
+        if self.fail == "lookup_unavailable":
+            raise ProviderStoreUnavailable
         return self.rows.get(worker_id)
+
+    def close(self, *, quarantine=None):
+        self.closed[self.rows[WORKER].state.pending.action_id] = quarantine
+
+    def read_no_event_close(self, *, row_id, stream, action_id, action_digest):
+        self.evidence_reads += 1
+        if not self.may_read_quarantine:
+            raise ProviderStoreUnavailable
+        for worker_id, record in self.rows.items():
+            pending = record.state.pending
+            if (
+                stream == REGISTRY
+                and record.state.row_id == row_id
+                and pending is not None
+                and pending.kind is not ProviderKind.REGISTER
+                and (pending.action_id, pending.action_digest) == (action_id, action_digest)
+                and pending.action_id in self.closed
+                and self.closed[pending.action_id] is None
+            ):
+                return ClosedNoEventEvidence(
+                    row_id, stream, worker_id, pending.kind, action_id, action_digest, pending.expected_version
+                )
+        return None
 
     def prepare(self, stream, *, row_id, worker_id, provider_ref, intent, enqueue):
         assert stream == REGISTRY
         if self.refuse:
-            raise DisposableGuardRefused
+            raise ProviderRefused(PROVIDER_GUARD)
         if self.fail == "rolled_back":
             raise CommitOutcomeUnknown
         enqueue(TRANSACTION)
         old = self.rows.get(worker_id)
+        if intent.kind is not ProviderKind.REGISTER and (
+            old is None or (old.state.row_id, old.provider_ref) != (row_id, provider_ref)
+        ):
+            raise ProviderStoreUnavailable
         state = (
             ProviderState(row_id, 0, False, None, None, None, intent, 1)
             if old is None
@@ -329,9 +364,39 @@ def test_an_action_that_was_not_newly_created_leaves_no_intent(harness, result):
 def test_a_refusal_of_the_authority_propagates_and_fails_closed(harness, operation):
     harness.ready(operation)
     harness.authority.refuse = True
-    with pytest.raises(DisposableGuardRefused):
+    with pytest.raises(ProviderRefused):
         harness.run(operation)
     assert harness.actions == []
+
+
+@pytest.mark.parametrize("operation", MUTATIONS)
+def test_an_unavailable_lookup_propagates_and_records_nothing(harness, operation):
+    harness.ready(operation)
+    before = dict(harness.authority.rows)
+    harness.authority.fail = "lookup_unavailable"
+    with pytest.raises(ProviderStoreUnavailable):
+        harness.run(operation)
+    assert harness.actions == [] and harness.authority.rows == before
+
+
+@pytest.mark.parametrize("operation", MUTATIONS)
+def test_an_unreadable_real_store_stops_the_service_before_any_action(harness, operation):
+    class UnreadableUnit:
+        def read(self, body):
+            raise DependencyUnavailable
+
+    harness.service._authority = PostgresProviderPreparationStore(UnreadableUnit())
+    with pytest.raises(ProviderStoreUnavailable):
+        harness.run(operation)
+    assert harness.actions == []
+
+
+@pytest.mark.parametrize("name", ["read", "read_for_worker", "prepare", "read_no_event_close"])
+def test_the_disposable_authority_has_the_signature_of_the_store(name):
+    def shape(owner):
+        return [(p.name, p.kind) for p in inspect.signature(getattr(owner, name)).parameters.values()]
+
+    assert shape(DisposableAuthority) == shape(PostgresProviderPreparationStore)
 
 
 @pytest.mark.parametrize("operation", MUTATIONS)
@@ -413,94 +478,95 @@ def test_an_open_action_blocks_every_further_request(harness, operation):
     assert harness.actions == []
 
 
-def _closing(kind=ProviderKind.UPDATE, **changes):
-    """A pending intent with the stored action and state that lawfully close it."""
-    pending = _pending(kind)
-    stored = StoredAction(
-        uuid4(),
-        REGISTRY,
-        pending.action_id,
-        ActionKind(f"{kind.value}_PROVIDER"),
-        pending.action_digest,
-        ROW,
-        b"\x03" * 32,
+def _evidence(pending, **changes):
+    """What the store would read for the lawful close of this intent; the store's read itself is not run here."""
+    evidence = ClosedNoEventEvidence(
+        ROW, REGISTRY, WORKER, pending.kind, pending.action_id, pending.action_digest, pending.expected_version
     )
-    state = ActionState(stored.action_ref, "NOT_APPLICABLE", 2, None)
-    return pending, replace(stored, **changes.get("stored", {})), replace(state, **changes.get("state", {}))
-
-
-def _proof(pending, **changes):
-    """The reconciliation proof of the same action; a disposable value, not A-RELAY's."""
-    proof = FinalizedProof(
-        REGISTRY,
-        pending.action_id,
-        9,
-        b"\x04" * 32,
-        b"\x00" * 32,
-        None,
-        PreconditionCode.PROVIDER_VERSION_PASSED,
-    )
-    return replace(proof, **changes)
+    return replace(evidence, **changes)
 
 
 CLOSABLE = [ProviderKind.UPDATE, ProviderKind.DEACTIVATE, ProviderKind.REACTIVATE]
 
 
 @pytest.mark.parametrize("kind", CLOSABLE)
-def test_only_reconciled_not_applicable_evidence_allows_a_no_event_close(kind):
-    pending, stored, state = _closing(kind)
-    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state, _proof(pending)) is True
-
-
-@pytest.mark.parametrize("kind", CLOSABLE)
-def test_a_not_applicable_state_without_the_proof_is_not_enough(kind):
-    pending, stored, state = _closing(kind)
-    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state) is False
-    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state, None) is False
+def test_only_store_evidence_of_this_intent_allows_a_no_event_close(kind):
+    pending = _pending(kind)
+    assert lawful_no_event_close(REGISTRY, ROW, pending, _evidence(pending)) is True
+    assert lawful_no_event_close(REGISTRY, ROW, pending, None) is False
 
 
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precondition_code": None},
-        {"precondition_code": "PROVIDER_VERSION_PASSED"},
-        {"precondition_code": PreconditionCode.ESCROW_STATE_PASSED},
-        {"precondition_code": PreconditionCode.ESCROW_EXPIRED},
-        {"precondition_code": PreconditionCode.CLAIM_EXPIRED},
+        {"row_id": UUID("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")},
+        {"stream": DeploymentKey(31337, b"\x23" * 20, b"\xdd" * 32)},
+        {"kind": ProviderKind.DEACTIVATE},
         {"action_id": b"\x09" * 32},
-        {"deployment": DeploymentKey(31337, b"\x23" * 20, b"\xdd" * 32)},
-        {"digest_at_block": b"\x02" * 32},
-        {"event": (b"\x05" * 32, 0)},
+        {"action_digest": b"\x09" * 32},
+        {"expected_version": 99},
     ],
 )
-def test_a_missing_wrong_or_foreign_proof_is_refused(changes):
-    pending, stored, state = _closing()
-    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state, _proof(pending, **changes)) is False
+def test_evidence_of_another_close_is_refused(changes):
+    pending = _pending()
+    assert lawful_no_event_close(REGISTRY, ROW, pending, _evidence(pending, **changes)) is False
 
 
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"state": {"state": "PENDING"}},
-        {"state": {"state": "SUCCEEDED"}},
-        {"state": {"state": "CONFLICT"}},
-        {"state": {"quarantine_reason": "operator"}},
-        {"state": {"action_ref": uuid4()}},
-        {"stored": {"action_id": b"\x09" * 32}},
-        {"stored": {"expected_digest": b"\x09" * 32}},
-        {"stored": {"obligation_id": uuid4()}},
-        {"stored": {"kind": ActionKind.DEACTIVATE_PROVIDER}},
-        {"stored": {"deployment": DeploymentKey(31337, b"\x23" * 20, b"\xdd" * 32)}},
-    ],
-)
-def test_no_event_close_refuses_anything_else(changes):
-    pending, stored, state = _closing(**changes)
-    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state, _proof(pending)) is False
+def test_registration_has_no_lawful_no_event_close():
+    pending = _pending(ProviderKind.REGISTER)
+    assert lawful_no_event_close(REGISTRY, ROW, pending, _evidence(pending)) is False
 
 
-def test_registration_has_no_lawful_no_event_close_and_absence_is_not_evidence():
-    pending, stored, state = _closing(ProviderKind.REGISTER)
-    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, state, _proof(pending)) is False
-    pending, stored, state = _closing()
-    assert lawful_no_event_close(REGISTRY, ROW, pending, None, state, _proof(pending)) is False
-    assert lawful_no_event_close(REGISTRY, ROW, pending, stored, None, _proof(pending)) is False
+def _closed_update(harness, **close):
+    """A pending update whose action the relay has closed with no event, and the read of its evidence."""
+    harness.ready("update")
+    harness.run("update")
+    harness.authority.close(**close)
+    state = harness.authority.rows[WORKER].state
+
+    def read():
+        return harness.authority.read_no_event_close(
+            row_id=state.row_id,
+            stream=REGISTRY,
+            action_id=state.pending.action_id,
+            action_digest=state.pending.action_digest,
+        )
+
+    return state, read
+
+
+def test_a_lawfully_closed_action_stays_pending_because_no_clear_is_wired(harness):
+    state, read = _closed_update(harness)
+    assert lawful_no_event_close(REGISTRY, state.row_id, state.pending, read()) is True
+    harness.refused("update", "PENDING_ACTION")
+    assert harness.authority.evidence_reads == 1  # only the read above: the service never asks for evidence
+
+
+def test_a_quarantined_close_is_no_evidence(harness):
+    state, read = _closed_update(harness, quarantine="TEST_QUARANTINE")
+    assert read() is None
+    assert lawful_no_event_close(REGISTRY, state.row_id, state.pending, read()) is False
+
+
+def test_a_store_without_the_quarantine_grant_raises_instead_of_answering(harness):
+    _, read = _closed_update(harness)
+    harness.authority.may_read_quarantine = False
+    with pytest.raises(ProviderStoreUnavailable):
+        read()
+
+
+def test_only_the_evidence_type_of_the_store_is_accepted():
+    pending = _pending()
+    proof = FinalizedProof(
+        REGISTRY, pending.action_id, 9, b"\x04" * 32, b"\x00" * 32, None, PreconditionCode.PROVIDER_VERSION_PASSED
+    )
+    lookalike = SimpleNamespace(
+        row_id=ROW,
+        stream=REGISTRY,
+        kind=pending.kind,
+        action_id=pending.action_id,
+        action_digest=pending.action_digest,
+        expected_version=pending.expected_version,
+    )
+    assert lawful_no_event_close(REGISTRY, ROW, pending, proof) is False
+    assert lawful_no_event_close(REGISTRY, ROW, pending, lookalike) is False

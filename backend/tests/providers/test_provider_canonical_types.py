@@ -2,7 +2,6 @@
 
 The store compares ``ProviderKind`` by identity to choose the wallet lock and INSERT or UPDATE, so these cases show
 which statements each of the four kinds reaches. No database runs: nothing here is evidence about SQL, guards or locks.
-``read_for_worker`` is not on the store and is added by the fixture.
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ import pytest
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from gpu_marketplace.providers import ports, service
 from gpu_marketplace.providers.ports import ProviderRecord
-from gpu_marketplace.providers.service import ProviderRegistrationService
+from gpu_marketplace.providers.service import ProviderRegistrationService, lawful_no_event_close
 from gpu_marketplace.repositories import provider_registrations as canonical
 from gpu_marketplace.repositories.unit_of_work import Committed
 
@@ -35,16 +34,20 @@ class FakeTransaction:
     def __init__(self) -> None:
         self.statements: list[tuple[str, dict]] = []
         self.written: dict = {}
+        self.record: ProviderRecord | None = None
 
     def execute(self, statement, params):
         sql = str(statement)
         self.statements.append((sql, params))
         if sql.startswith(("INSERT", "UPDATE")):
             self.written = params
+        if statement is canonical._ROW_FOR_WORKER and self.record is None:
+            return SimpleNamespace(first=lambda: None)
         row = SimpleNamespace(
             id=ROW,
+            provider_ref=REF,
             chain_version=3,
-            chain_active=True,
+            chain_active=True if self.record is None else self.record.state.chain_active,
             wallet=WALLET,
             wallet_binding_id=None,
             wallet_binding_version=None,
@@ -67,19 +70,12 @@ class FakeUnitOfWork:
     def write(self, body):
         return Committed(body(self.transaction))
 
-
-class Store(canonical.PostgresProviderPreparationStore):
-    def __init__(self, record: ProviderRecord | None) -> None:
-        self.unit = FakeUnitOfWork()
-        super().__init__(self.unit)
-        self.record = record
-
-    def read_for_worker(self, stream, worker_id):
-        return self.record
+    def read(self, body):
+        return body(self.transaction)
 
 
 def test_the_service_uses_the_types_of_the_store():
-    for name in ("ProviderKind", "PendingIntent", "ProviderState"):
+    for name in ("ProviderKind", "PendingIntent", "ProviderState", "ProviderRecord"):
         assert getattr(ports, name) is getattr(canonical, name)
     assert service.ProviderKind is canonical.ProviderKind
     assert service.PendingIntent is canonical.PendingIntent
@@ -91,7 +87,9 @@ def test_each_kind_takes_its_own_path_in_the_store(operation):
     if operation != "register":
         state = canonical.ProviderState(ROW, 3, operation != "reactivate", WALLET, None, None, None, 1)
         record = ProviderRecord(REF, state)
-    store = Store(record)
+    unit = FakeUnitOfWork()
+    unit.transaction.record = record
+    store = canonical.PostgresProviderPreparationStore(unit)
     bindings = DisposableBindings()
     actions = []
 
@@ -111,10 +109,10 @@ def test_each_kind_takes_its_own_path_in_the_store(operation):
     principal = AuthenticatedPrincipal(USER, "WORKER")
     accepted = method(principal) if operation == "register" else method(principal, expected_version=3)
 
-    statements = store.unit.transaction.statements
+    statements = unit.transaction.statements
     wallet_locks = [params for _, params in statements if str(params.get("name", "")).startswith("wallet:")]
     (write,) = [sql for sql, _ in statements if sql.startswith(("INSERT", "UPDATE"))]
-    written = store.unit.transaction.written
+    written = unit.transaction.written
 
     assert accepted.kind is canonical.ProviderKind(operation.upper())
     assert write.split()[0] == ("INSERT" if operation == "register" else "UPDATE")
@@ -126,3 +124,24 @@ def test_each_kind_takes_its_own_path_in_the_store(operation):
     else:
         assert len(wallet_locks) == 1
         assert written["wallet"] == WALLET
+
+
+def test_the_no_event_evidence_of_the_store_closes_exactly_its_own_intent():
+    intent = canonical.PendingIntent(canonical.ProviderKind.DEACTIVATE, b"\x01" * 32, b"\x02" * 32, 3, None, None, None)
+    row = SimpleNamespace(
+        id=ROW,
+        worker_id=USER,
+        pending_kind="DEACTIVATE",
+        pending_action_id=intent.action_id,
+        pending_action_digest=intent.action_digest,
+        pending_expected_version=intent.expected_version,
+    )
+    unit = FakeUnitOfWork()
+    unit.transaction.execute = lambda statement, params: SimpleNamespace(first=lambda: row)
+    store = canonical.PostgresProviderPreparationStore(unit)
+
+    evidence = store.read_no_event_close(
+        row_id=ROW, stream=REGISTRY, action_id=intent.action_id, action_digest=intent.action_digest
+    )
+
+    assert lawful_no_event_close(REGISTRY, ROW, intent, evidence) is True

@@ -20,16 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
-from gpu_marketplace.chain_relay.ports import (
-    ActionKind,
-    ActionState,
-    ClosedState,
-    EnqueueResult,
-    FinalizedProof,
-    NewAction,
-    PreconditionCode,
-    StoredAction,
-)
+from gpu_marketplace.chain_relay.ports import EnqueueResult, NewAction
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from gpu_marketplace.providers.action import ProviderActionBuilder
@@ -41,6 +32,7 @@ from gpu_marketplace.providers.ports import (
     ProviderRecord,
     WorkerDirectory,
 )
+from gpu_marketplace.repositories.provider_registrations import ClosedNoEventEvidence
 from gpu_marketplace.repositories.unit_of_work import Transaction
 
 
@@ -66,38 +58,31 @@ def lawful_no_event_close(
     registry: DeploymentKey,
     row_id: UUID,
     pending: PendingIntent,
-    stored: StoredAction | None,
-    state: ActionState | None,
-    proof: FinalizedProof | None = None,
+    evidence: ClosedNoEventEvidence | None,
 ) -> bool:
     """Whether the evidence would allow ``pending`` to end without its event (``CONTRACTS.md`` section 10.3).
 
-    Only A-RELAY's reconciled ``NOT_APPLICABLE`` / ``PROVIDER_VERSION_PASSED`` close of exactly this action counts. A
-    timeout, an absent row, a pending or unknown attempt, ``CONFLICT`` or a quarantine never does. A registration has no
-    precondition code in ``0022``, so it is never closed this way.
+    The evidence is what ``read_no_event_close`` of the provider store read: A-RELAY's ``NOT_APPLICABLE`` /
+    ``PROVIDER_VERSION_PASSED`` close of the action this row is pending on. Here it must be for exactly this registry,
+    row and intent. No evidence, or anything that is not the store's ``ClosedNoEventEvidence``, is False: a timeout, an
+    absent row, an open attempt or ``CONFLICT`` gives none. A registration is never closed this way.
 
-    Neither ``StoredAction`` nor ``ActionState`` carries the precondition code, so it must come as the reconciliation's
-    own ``proof`` of this action; without one the answer is False. No port reads the recorded code back, so nothing can
-    supply the proof for a stored row today.
+    Quarantine is not judged here. ``DEC-P3-B04BP-QUARANTINE-06`` puts ``quarantine_reason IS NULL`` in that read and in
+    the store's clear guard (``0029``): a quarantined action gives no evidence, and a role that cannot read the column
+    gets ``ProviderStoreUnavailable`` from the read, never evidence.
 
-    Nothing calls this to release a record. The clear is the guarded UPDATE of ``0025`` on the Manager path, which no
-    adapter method performs yet, so a pending action stays pending.
+    Nothing calls this to release a record. The clear is the guarded UPDATE on the Manager path, which no adapter method
+    performs, so a pending action stays pending.
     """
-    if stored is None or state is None or proof is None or pending.kind is ProviderKind.REGISTER:
+    if not isinstance(evidence, ClosedNoEventEvidence) or pending.kind is ProviderKind.REGISTER:
         return False
     return (
-        stored.deployment == registry
-        and stored.obligation_id == row_id
-        and stored.action_id == pending.action_id
-        and stored.expected_digest == pending.action_digest
-        and stored.kind is ActionKind(f"{pending.kind.value}_PROVIDER")
-        and state.action_ref == stored.action_ref
-        and state.state == ClosedState.NOT_APPLICABLE
-        and state.quarantine_reason is None
-        and (proof.deployment, proof.action_id) == (registry, pending.action_id)
-        and proof.precondition_code is PreconditionCode.PROVIDER_VERSION_PASSED
-        and proof.digest_at_block == bytes(32)
-        and proof.event is None
+        evidence.stream == registry
+        and evidence.row_id == row_id
+        and evidence.kind is pending.kind
+        and evidence.action_id == pending.action_id
+        and evidence.action_digest == pending.action_digest
+        and evidence.expected_version == pending.expected_version
     )
 
 
