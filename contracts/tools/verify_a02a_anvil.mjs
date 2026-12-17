@@ -1,6 +1,6 @@
-// Disposable real-Anvil smoke for the three C-ABI implementations currently in main.
+// Disposable real-Anvil smoke for the four C-ABI implementations currently in main.
 // This verifies deployed bytecode, immutable configuration, role grants and snapshot/reorg behavior.
-// It intentionally does not fabricate the missing JobEscrow or a verified four-contract manifest.
+// It intentionally does not produce a verified four-contract manifest.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
@@ -70,6 +70,7 @@ const readJson = (path) => JSON.parse(readFileSync(url(path), "utf8"));
 
 async function rpc(method, params = []) {
   const response = await fetch(rpcUrl, {
+    redirect: "error",
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++requestId, method, params }),
@@ -77,6 +78,8 @@ async function rpc(method, params = []) {
   });
   assert.equal(response.status, 200, "Anvil JSON-RPC HTTP status");
   const payload = await response.json();
+  assert.equal(payload.jsonrpc, "2.0");
+  assert.equal(payload.id, requestId);
   if (payload.error) throw new Error(method + " failed: " + JSON.stringify(payload.error));
   return payload.result;
 }
@@ -258,6 +261,7 @@ async function main() {
       await delay(50);
     }
     assert.ok(ready, "disposable Anvil must become ready on chain 31337: " + childOutput);
+    await assert.rejects(rpc("a02a_invalidMethod"), /a02a_invalidMethod failed/);
     const accounts = await rpc("eth_accounts");
     assert.equal(accounts.length, 10);
     const deployer = lower(accounts[0]);
@@ -266,7 +270,8 @@ async function main() {
     const token = readJson("out/ComputeToken.sol/ComputeToken.json");
     const registry = readJson("out/GPURegistry.sol/GPURegistry.json");
     const anchor = readJson("out/ResultAnchor.sol/ResultAnchor.json");
-    const artifacts = { ComputeToken: token, GPURegistry: registry, ResultAnchor: anchor };
+    const escrow = readJson("out/JobEscrow.sol/JobEscrow.json");
+    const artifacts = { JobEscrow: escrow, ComputeToken: token, GPURegistry: registry, ResultAnchor: anchor };
     const delaySeconds = fixture.contracts.ComputeToken.provenance.constructorArgs.initialAdminDelay;
     const tokenConfig = fixture.config.token;
     const faucetConfig = fixture.config.faucet;
@@ -280,6 +285,10 @@ async function main() {
     deployed.GPURegistry = await deploy("GPURegistry", registry, [deploymentId, delaySeconds, governance], deployer, child);
     deployed.ResultAnchor = await deploy("ResultAnchor", anchor, [deploymentId, delaySeconds, governance], deployer, child);
 
+    const ttl = fixture.config.escrow.maxQuoteTtlSeconds;
+    deployed.JobEscrow = await deploy("JobEscrow", escrow, [
+      deployed.ComputeToken.address, deployed.GPURegistry.address, deploymentId, ttl, delaySeconds, governance,
+    ], deployer, child);
     const chainId = await rpc("eth_chainId");
     assert.equal(chainId, "0x7a69");
     const current = await rpc("eth_getBlockByNumber", ["latest", false]);
@@ -289,11 +298,17 @@ async function main() {
       foundry: execFileSync("forge", ["--version"], { encoding: "utf8" }).trim().split("\n")[0],
     };
 
-    for (const name of ["ComputeToken", "GPURegistry", "ResultAnchor"]) {
+    for (const name of Object.keys(artifacts)) {
       assertRuntimeMatchesArtifact(name, artifacts[name], deployed[name].code);
     }
 
     const getters = {
+      JobEscrow: {
+        deploymentId: await call(deployed.JobEscrow.address, escrow, "deploymentId"),
+        token: await call(deployed.JobEscrow.address, escrow, "token"),
+        registry: await call(deployed.JobEscrow.address, escrow, "registry"),
+        maxQuoteTtl: await call(deployed.JobEscrow.address, escrow, "maxQuoteTtl"),
+      },
       ComputeToken: {
         deploymentId: await call(deployed.ComputeToken.address, token, "deploymentId"),
         name: await call(deployed.ComputeToken.address, token, "name"),
@@ -310,6 +325,10 @@ async function main() {
       },
     };
     assert.equal(lower(getters.ComputeToken.deploymentId), lower(deploymentId));
+    assert.equal(lower(getters.JobEscrow.deploymentId), lower(deploymentId));
+    assert.equal(getters.JobEscrow.token, lower(deployed.ComputeToken.address));
+    assert.equal(getters.JobEscrow.registry, lower(deployed.GPURegistry.address));
+    assert.equal(getters.JobEscrow.maxQuoteTtl, BigInt(ttl));
     assert.equal(getters.ComputeToken.name, tokenConfig.name);
     assert.equal(getters.ComputeToken.symbol, tokenConfig.symbol);
     assert.equal(getters.ComputeToken.decimals, BigInt(tokenConfig.decimals));
@@ -350,7 +369,7 @@ async function main() {
       }
     }
     const defaultAdmin = zero32;
-    for (const name of ["ComputeToken", "GPURegistry", "ResultAnchor"]) {
+    for (const name of Object.keys(artifacts)) {
       for (const account of accounts) {
         const expected = lower(account) === governance;
         assert.equal(
@@ -402,13 +421,13 @@ async function main() {
     const reset = await rpc("anvil_reset", []);
     // Foundry exposes anvil_reset as Result<()>; JSON-RPC encodes unit as null.
     assert.equal(reset, null, "Anvil reset must return the unit result");
-    for (const name of ["ComputeToken", "GPURegistry", "ResultAnchor"]) {
+    for (const name of Object.keys(artifacts)) {
       assert.equal(await rpc("eth_getCode", [deployed[name].address, "latest"]), "0x", name + " must disappear after chain reset");
     }
 
     const manifestBlockers = [];
     if (!freezeRecordIsFrozen) manifestBlockers.push("C_ABI_NOT_FROZEN");
-    if (anvilProfile.missingImplementations.includes("JobEscrow")) manifestBlockers.push("MISSING_JOB_ESCROW");
+    if (anvilProfile.missingImplementations.includes("JobEscrow")) manifestBlockers.push("STALE_PROFILE_INVENTORY");
     const manifestValidation = manifestBlockers.length
       ? "BLOCKED_" + manifestBlockers.join("_AND_") + "; no verified four-contract manifest produced"
       : "NOT_ESTABLISHED_BY_THIS_RUNNER; no verified four-contract manifest produced";
@@ -421,7 +440,7 @@ async function main() {
       && anvilProfile.missingImplementations.length === 0;
 
     const report = {
-      result: "THREE_OF_FOUR_CONTRACTS_VERIFIED",
+      result: "FOUR_CONTRACTS_VERIFIED_LOCALLY",
       source,
       chainId: Number(BigInt(chainId)),
       deploymentId,
@@ -448,7 +467,7 @@ async function main() {
         missingImplementations: anvilProfile.missingImplementations,
         deploymentAllowedByProfile: effectiveDeploymentAllowed,
       },
-      contracts: Object.fromEntries(["ComputeToken", "GPURegistry", "ResultAnchor"].map((name) => [
+      contracts: Object.fromEntries(Object.keys(artifacts).map((name) => [
         name,
         {
           ...artifactRecord(name, artifacts[name], deployed[name], source),
@@ -462,9 +481,9 @@ async function main() {
         blockNoLongerCanonical: true,
         orphanBlockLookupAvailable: orphanBlockLookup !== null,
         actionDigestCleared: true,
-        chainResetRemovedAllThreeDeployments: true,
+        chainResetRemovedAllFourDeployments: true,
       },
-      missingContract: "JobEscrow",
+      missingContract: null,
       deploymentAllowed: false,
     };
     // Regression guard: a profile pin cannot overrule the authoritative freeze record.

@@ -766,7 +766,7 @@ jobs:
       - name: Recompute every action digest vector independently
         run: node tools/check_digests.mjs
         working-directory: contracts
-      - name: Verify three landed contracts on disposable Anvil
+      - name: Verify four landed contracts on disposable Anvil
         run: node tools/verify_a02a_anvil.mjs
         working-directory: contracts
       - name: Upload disposable A-RPC Anvil evidence
