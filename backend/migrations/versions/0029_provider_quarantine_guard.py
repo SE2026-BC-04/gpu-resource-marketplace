@@ -30,6 +30,7 @@ import sqlalchemy as sa
 from alembic import context, op
 
 from gpu_marketplace.common import rollout_readiness
+from gpu_marketplace.common.db_roles import role_definition_problems
 
 revision: str = "0029_provider_quarantine_guard"
 # Provisional: the landing order is #292 (landed, ``0026``), #290, #291, #324, #293, so the real parent is the revision
@@ -98,6 +99,67 @@ def _check_privileges(bind: sa.engine.Connection, script, *, granted: bool) -> N
     )
 
 
+def _verify_parent(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
+    """The state of ``0026``, judged as ``0026._verify`` judges ``0025`` plus the guards and objects ``0026`` added.
+
+    ``0026._verify`` is not reused: its guard pass lists the guards of ``0025`` and earlier, so on a database that already
+    holds ``0026`` the three admission triggers on ``escrow_intents`` and ``jobs`` read as ``UNEXPECTED_TRIGGER``.
+    """
+    admission = script.get_revision(PARENT).module
+    provider = script.get_revision(PROVIDER).module
+    admin = script.get_revision(admission.ADMIN).module
+    parent = script.get_revision(admin.PARENT).module
+    matrix = script.get_revision(parent.MATRIX).module
+    _check_privileges(bind, script, granted=False)
+    keys = script.get_revision(parent.KEYS).module
+    hold = script.get_revision(parent.HOLD).module
+    keys.check_provisioning(bind, matrix, keys.PROVISION_GRANTS + hold.PROVISION_GRANTS, granted=True)
+    found: list[str] = []
+    drift = role_definition_problems(bind)
+    if drift:
+        found.append("roles differ from the approved definition: " + matrix.report(drift))
+    found += script.get_revision(parent.RECOVERY).module.recovery_problems(bind)
+    found += [
+        str(problem)
+        for problem in rollout_readiness.guard_problems(
+            bind,
+            rollout_readiness.GUARDS
+            + rollout_readiness.LISTING_VERSION_GUARDS
+            + rollout_readiness.QUOTE_GUARDS
+            + rollout_readiness.PROVIDER_GUARDS
+            + rollout_readiness.ADMISSION_GUARDS,
+        )
+        + rollout_readiness.unique_key_problems(bind)
+        + rollout_readiness.hold_problems(bind)
+    ]
+    found += script.get_revision(admin.PURGE).module.purge_problems(bind, script, granted=True)
+    found += [str(problem) for problem in rollout_readiness.dispute_problems(bind)]
+    found += [str(problem) for problem in rollout_readiness.admin_view_problems(bind)]
+    found += [str(problem) for problem in rollout_readiness.listing_version_problems(bind)]
+    found += [str(problem) for problem in rollout_readiness.provider_registration_problems(bind)]
+    found += [str(problem) for problem in rollout_readiness.admission_problems(bind)]
+    chain = script.get_revision(admission.CHAIN).module
+    chain_keys = script.get_revision(chain.KEYS).module
+    indexer = list(
+        bind.execute(
+            sa.text("SELECT rolname FROM pg_roles WHERE rolname = ANY(:names) ORDER BY rolname"),
+            {"names": [chain.GROUP, chain.LOGIN]},
+        ).scalars()
+    )
+    expected = {
+        (privilege, table, column)
+        for _, privilege, table, columns in (
+            chain.INDEXER_GRANTS
+            + script.get_revision(admission.WALLET).module.INDEXER_GRANTS
+            + provider.INDEXER_GRANTS
+        )
+        for column in columns
+    }
+    found += chain_keys.effective_findings(bind, indexer, expected) + chain_keys.ownership_findings(bind, indexer)
+    if found:
+        raise refuse("privileges or guards differ from the matrix: " + matrix.report(found))
+
+
 def upgrade() -> None:
     if context.is_offline_mode():
         raise RuntimeError("This revision needs a live connection for its preflight; offline SQL is refused")
@@ -111,10 +173,7 @@ def upgrade() -> None:
     heads = script.get_heads()
     if len(heads) != 1 or heads[0] not in APPROVED_HEADS:
         raise refuse(f"the migration graph must have one approved head {APPROVED_HEADS!r}, found {sorted(heads)!r}")
-    script.get_revision(PARENT).module._verify(bind, script)  # the predecessor state, judged as 0026 judges it
-    problems = rollout_readiness.provider_registration_problems(bind) + rollout_readiness.admission_problems(bind)
-    if problems:
-        raise refuse("the 0025 or 0026 objects differ from the reviewed definition: " + ", ".join(map(str, problems)))
+    _verify_parent(bind, script)  # every check of 0026 on the state 0026 left, including the admission guards
 
     op.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
     for group, privilege, table, columns in RUNTIME_GRANTS:
