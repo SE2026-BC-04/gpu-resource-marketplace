@@ -176,6 +176,75 @@ describe("Listings UI with injected session and test API", () => {
     await waitFor(() => expect(api.list).toHaveBeenLastCalledWith(expect.objectContaining({ cursor: undefined }), expect.anything()));
   });
 
+  it("closes stale Listing details when the status filter or page changes", async () => {
+    const api = fakeApi();
+    vi.mocked(api.list).mockResolvedValue({ items: [sample()], next_cursor: "opaque-next-page" });
+    render(<ListingsPage session={worker} api={api} initialScope="mine" />);
+    await screen.findByText("A100 simulated");
+    fireEvent.click(screen.getByRole("button", { name: "View details" }));
+    await screen.findByRole("heading", { name: "Listing details" });
+
+    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "PAUSED" } });
+    expect(screen.queryByRole("heading", { name: "Listing details" })).not.toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole("button", { name: "View details" }));
+    await screen.findByRole("heading", { name: "Listing details" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Next page" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    expect(screen.queryByRole("heading", { name: "Listing details" })).not.toBeInTheDocument();
+  });
+
+  it("closes Listing details when returning to the previous page", async () => {
+    const api = fakeApi();
+    vi.mocked(api.list).mockResolvedValue({ items: [sample()], next_cursor: "opaque-next-page" });
+    render(<ListingsPage session={worker} api={api} />);
+    await screen.findByText("A100 simulated");
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    await waitFor(() => expect(api.list).toHaveBeenLastCalledWith(expect.objectContaining({ cursor: "opaque-next-page" }), expect.anything()));
+    fireEvent.click(await screen.findByRole("button", { name: "View details" }));
+    await screen.findByRole("heading", { name: "Listing details" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Previous page" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
+    expect(screen.queryByRole("heading", { name: "Listing details" })).not.toBeInTheDocument();
+  });
+
+  it.each(["GPU model on this page", "Provider on this page"])("does not reopen hidden details after a delayed Pause when %s changes", async filter => {
+    const api = fakeApi();
+    let finish!: (value: Listing) => void;
+    vi.mocked(api.pause).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    render(<ListingsPage session={worker} api={api} initialScope="mine" />);
+    fireEvent.click(await screen.findByRole("button", { name: "View details" }));
+    await screen.findByRole("heading", { name: "Listing details" });
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    expect(api.pause).toHaveBeenCalledOnce();
+    fireEvent.change(screen.getByLabelText(filter), { target: { value: "not on this page" } });
+    expect(screen.queryByRole("heading", { name: "Listing details" })).not.toBeInTheDocument();
+    finish(sample({ status: "PAUSED", accepting_jobs: false }));
+    await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+    await screen.findByText("No matching Listing on this page. Clear the filters or switch pages.");
+    expect(screen.queryByRole("heading", { name: "Listing details" })).not.toBeInTheDocument();
+  });
+
+  it("opens updated details after Pause when the user has not changed selection", async () => {
+    const api = fakeApi();
+    let finish!: (value: Listing) => void;
+    vi.mocked(api.pause).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    render(<ListingsPage session={worker} api={api} initialScope="mine" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Pause" }));
+    finish(sample({ status: "PAUSED", accepting_jobs: false }));
+    await screen.findByRole("heading", { name: "Listing details" });
+    expect(api.get).toHaveBeenCalledWith(LISTING_ID, expect.anything());
+  });
+
+  it.each(["GPU model on this page", "Provider on this page"])("closes hidden Listing details when %s changes", async filter => {
+    const api = fakeApi();
+    render(<ListingsPage session={worker} api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "View details" }));
+    await screen.findByRole("heading", { name: "Listing details" });
+    fireEvent.change(screen.getByLabelText(filter), { target: { value: "not on this page" } });
+    expect(screen.queryByRole("heading", { name: "Listing details" })).not.toBeInTheDocument();
+  });
+
   it("does not restore stale data after a scope change or logout", async () => {
     const api = fakeApi();
     let finishFirst!: (value: ListingPage) => void;
