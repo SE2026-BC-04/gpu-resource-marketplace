@@ -5,8 +5,8 @@ read-only), the error envelope and headers and the generic codes of API Contract
 service calls of C-ABI ``SIGNING.md`` section 2.
 
 What they do not fix is required from the composition, with no default and no value in this package:
-``WalletTransport`` (PENDING_CONTRACT: paths, DTOs, success statuses, refusal codes) and ``WalletRateLimit``
-(PENDING_PARAMS). Lifetime, domain, URI, chain and body limit are arguments too.
+``WalletTransport`` (paths, DTOs, success statuses, refusal codes; approved in DEC-P3-CWALLET-HTTP-01, not implemented
+here) and ``WalletRateLimit`` (PENDING_PARAMS for its numbers). Lifetime, domain, URI, chain and body limit are arguments too.
 
 A log record holds the server request id only: never a body, message, signature or exception.
 """
@@ -73,7 +73,7 @@ class WalletProof:
 
 
 class WalletTransport(Protocol):
-    """PENDING_CONTRACT. No implementation belongs in this package until the wire contract is approved.
+    """The wire contract of DEC-P3-CWALLET-HTTP-01. This package has no implementation yet.
 
     The parsers get the decoded JSON object and raise ``WalletRequestRefused`` for one they do not accept.
     """

@@ -1,7 +1,7 @@
 """C-WALLET HTTP layer over the STUB store of ``test_wallet_service``.
 
-``FixtureTransport`` is test data, not a contract: no wallet path, DTO, success status or refusal code is approved, so
-its ``/api/v1/test-only/...`` paths, field names and ``FIXTURE_*`` codes exist in this file only.
+The paths, DTOs, statuses and codes are those of ``wallet_doubles.ContractTransport``, the test double of the contract
+approved in DEC-P3-CWALLET-HTTP-01.
 """
 
 from __future__ import annotations
@@ -24,51 +24,21 @@ from test_wallet_service import (
     StubWalletStore,
     _sign,
 )
+from wallet_doubles import CHALLENGE_PATH, PROOF_PATH, ContractTransport, CountingLimiter
 
-from gpu_marketplace.chain_accounts.ports import Binding, BindResult, IssuedChallenge
-from gpu_marketplace.chain_accounts.siwe_v1 import ProofRefusal
+from gpu_marketplace.chain_accounts.ports import Binding, BindResult
+from gpu_marketplace.chain_accounts.siwe_v1 import ProofRefusal, to_eip55
 from gpu_marketplace.chain_accounts.wallet_router import (
     Refusal,
     WalletOperation,
-    WalletProof,
-    WalletRequestRefused,
     create_wallet_router,
 )
 from gpu_marketplace.chain_accounts.wallet_service import ProofOutcome
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 
-CHALLENGE_PATH = "/api/v1/test-only/challenge"
-PROOF_PATH = "/api/v1/test-only/proof"
 BODY_LIMIT = 4096
 MARKER = "SECRET-MARKER-7f3a"
-
-
-class FixtureTransport:
-    challenge_path = CHALLENGE_PATH
-    proof_path = PROOF_PATH
-    challenge_status = 201
-    bound_status = 200
-    unauthenticated_code = "FIXTURE_UNAUTHENTICATED"
-
-    def parse_challenge(self, body: dict[str, Any]) -> bytes:
-        if set(body) != {"a"}:
-            raise WalletRequestRefused(Refusal(422, "VALIDATION_ERROR", "Invalid."))
-        return bytes.fromhex(body["a"])
-
-    def parse_proof(self, body: dict[str, Any]) -> WalletProof:
-        return WalletProof(UUID(body["c"]), body["m"], bytes.fromhex(body["s"]))
-
-    def render_challenge(self, issued: IssuedChallenge) -> dict[str, Any]:
-        return {"c": str(issued.challenge_id), "m": issued.message}
-
-    def render_bound(self, outcome: ProofOutcome) -> dict[str, Any]:
-        return {"v": outcome.version}
-
-    def refuse_outcome(self, status: BindResult | ProofRefusal) -> Refusal:
-        return Refusal(409, f"FIXTURE_{status.value}", "Refused.")
-
-    def refuse_rate_limited(self) -> Refusal:
-        return Refusal(418, "FIXTURE_LIMITED", "Limited.")
+WALLET = {"address": to_eip55(ADDRESS)}
 
 
 class Limiter:
@@ -109,17 +79,21 @@ class Harness:
             "clock": self.clock,
             "principal_dependency": authenticate,
             "rate_limit": self.limiter,
-            "transport": FixtureTransport(),
+            "transport": ContractTransport(),
             "max_body_bytes": BODY_LIMIT,
         } | changes
 
     def challenge(self) -> dict[str, str]:
-        response = self.client.post(CHALLENGE_PATH, json={"a": ADDRESS.hex()})
+        response = self.client.post(CHALLENGE_PATH, json=WALLET)
         assert response.status_code == 201, response.text
         return response.json()
 
     def prove(self, issued: dict[str, str], signature: bytes, message: str | None = None):
-        body = {"c": issued["c"], "m": issued["m"] if message is None else message, "s": signature.hex()}
+        body = {
+            "challenge_id": issued["challenge_id"],
+            "message": issued["message"] if message is None else message,
+            "signature": "0x" + signature.hex(),
+        }
         return self.client.post(PROOF_PATH, json=body)
 
 
@@ -144,9 +118,12 @@ def test_challenge_and_proof_bind_the_wallet_of_the_principal(harness: Harness, 
     harness.principal = AuthenticatedPrincipal(user_id=uuid4(), role=role)  # type: ignore[arg-type]
     issued = harness.challenge()
 
-    response = harness.prove(issued, _sign(issued["m"]))
+    response = harness.prove(issued, _sign(issued["message"]))
 
-    assert (response.status_code, response.json()) == (200, {"v": 1})
+    assert response.status_code == 200, response.text
+    bound = response.json()
+    assert set(bound) == {"binding_id", "version", "purpose"}
+    assert (bound["version"], bound["purpose"]) == (1, "BIND")
     assert response.headers["Cache-Control"] == "no-store"
     assert UUID(response.headers["X-Request-ID"]).version == 4
     assert harness.store.requests[0].user_id == harness.principal.user_id
@@ -165,7 +142,7 @@ def test_admin_is_forbidden_before_limit_body_and_store(harness: Harness, path: 
     assert harness.limiter.calls == harness.store.calls == []
 
 
-@pytest.mark.parametrize(("status", "code"), [(401, "FIXTURE_UNAUTHENTICATED"), (503, "DEPENDENCY_UNAVAILABLE")])
+@pytest.mark.parametrize(("status", "code"), [(401, "UNAUTHORIZED"), (503, "DEPENDENCY_UNAVAILABLE")])
 def test_authentication_failure_is_mapped_and_reaches_nothing(harness: Harness, status: int, code: str) -> None:
     harness.auth_status = status
 
@@ -180,7 +157,7 @@ def test_authentication_failure_is_mapped_and_reaches_nothing(harness: Harness, 
 def test_a_refusing_limiter_answers_the_transport_refusal_and_writes_nothing(harness: Harness, path: str) -> None:
     harness.limiter.answer = False
 
-    _assert_error(harness.client.post(path, json={}), 418, "FIXTURE_LIMITED")
+    _assert_error(harness.client.post(path, json={}), 429, "RATE_LIMITED")
 
     assert harness.store.calls == []
 
@@ -192,7 +169,7 @@ def test_a_limiter_without_a_boolean_answer_fails_closed(harness: Harness, answe
     else:
         harness.limiter.answer = answer
 
-    response = harness.client.post(CHALLENGE_PATH, json={"a": ADDRESS.hex()})
+    response = harness.client.post(CHALLENGE_PATH, json=WALLET)
 
     _assert_error(response, 503, "DEPENDENCY_UNAVAILABLE")
     assert MARKER not in response.text
@@ -204,12 +181,13 @@ def test_a_limiter_without_a_boolean_answer_fails_closed(harness: Harness, answe
     [
         (b"{}", "text/plain", 400, "INVALID_JSON"),
         (b"{", "application/json", 400, "INVALID_JSON"),
-        (b'{"a":"01","a":"02"}', "application/json", 400, "INVALID_JSON"),
+        (b'{"address":"01","address":"02"}', "application/json", 400, "INVALID_JSON"),
         (b" " * (BODY_LIMIT + 1), "application/json", 413, "PAYLOAD_TOO_LARGE"),
         (b"[]", "application/json", 422, "VALIDATION_ERROR"),
-        (b'{"x":1}', "application/json", 422, "VALIDATION_ERROR"),
-        (b'{"a":"0102"}', "application/json", 422, "VALIDATION_ERROR"),
-        (json.dumps({"a": "00" * 20}).encode(), "application/json", 422, "VALIDATION_ERROR"),
+        (b'{"x":1}', "application/json", 400, "UNKNOWN_FIELD"),
+        (b"{}", "application/json", 422, "VALIDATION_ERROR"),
+        (b'{"address":"0x0102"}', "application/json", 422, "VALIDATION_ERROR"),
+        (json.dumps({"address": "0x" + "00" * 20}).encode(), "application/json", 422, "VALIDATION_ERROR"),
     ],
 )
 def test_a_bad_body_is_refused_before_the_store(
@@ -224,23 +202,23 @@ def test_a_bad_body_is_refused_before_the_store(
 def test_a_proof_refusal_and_a_store_refusal_use_the_transport_code(harness: Harness) -> None:
     issued = harness.challenge()
 
-    _assert_error(harness.prove(issued, _sign(issued["m"], OTHER_KEY)), 409, "FIXTURE_SIGNER_MISMATCH")
-    assert harness.prove(issued, _sign(issued["m"])).status_code == 200
-    _assert_error(harness.prove(issued, _sign(issued["m"])), 409, "FIXTURE_CONSUMED")
+    _assert_error(harness.prove(issued, _sign(issued["message"], OTHER_KEY)), 422, "WALLET_PROOF_INVALID")
+    assert harness.prove(issued, _sign(issued["message"])).status_code == 200
+    _assert_error(harness.prove(issued, _sign(issued["message"])), 409, "WALLET_CHALLENGE_CONSUMED")
 
 
 def test_expiry_follows_the_injected_clock(harness: Harness) -> None:
     issued = harness.challenge()
     harness.clock.now += CONFIG.challenge_ttl
 
-    _assert_error(harness.prove(issued, _sign(issued["m"])), 409, "FIXTURE_CHALLENGE_EXPIRED")
+    _assert_error(harness.prove(issued, _sign(issued["message"])), 409, "WALLET_CHALLENGE_EXPIRED")
 
 
 @pytest.mark.parametrize("operation", ["read_binding", "issue_challenge"])
 def test_an_unavailable_store_is_503_without_detail(harness: Harness, operation: str) -> None:
     harness.store.failures[operation] = RuntimeError(MARKER)
 
-    response = harness.client.post(CHALLENGE_PATH, json={"a": ADDRESS.hex()})
+    response = harness.client.post(CHALLENGE_PATH, json=WALLET)
 
     _assert_error(response, 503, "DEPENDENCY_UNAVAILABLE")
     assert MARKER not in response.text
@@ -251,21 +229,21 @@ def test_no_log_or_answer_carries_the_message_signature_or_exception(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     issued = harness.challenge()
-    signature = _sign(issued["m"])
+    signature = _sign(issued["message"])
 
-    def explode(self: FixtureTransport, outcome: ProofOutcome) -> dict[str, Any]:
+    def explode(self: ContractTransport, outcome: ProofOutcome) -> dict[str, Any]:
         raise RuntimeError(MARKER)
 
-    monkeypatch.setattr(FixtureTransport, "render_bound", explode)
+    monkeypatch.setattr(ContractTransport, "render_bound", explode)
     mismatch = harness.prove(issued, signature, message=MARKER)
     fault = harness.prove(issued, signature)
 
-    _assert_error(mismatch, 409, "FIXTURE_MESSAGE_MISMATCH")
+    _assert_error(mismatch, 422, "WALLET_PROOF_INVALID")
     _assert_error(fault, 500, "INTERNAL_ERROR")
     records = [repr(record.__dict__) for record in caplog.records]
     assert any("wallet_request_failed" in record for record in records)
     for text in (mismatch.text, fault.text, *records):
-        for secret in (MARKER, signature.hex(), issued["m"].splitlines()[-1]):
+        for secret in (MARKER, signature.hex(), issued["message"].splitlines()[-1]):
             assert secret not in text
 
 
@@ -289,7 +267,7 @@ def test_the_body_limit_must_be_a_positive_integer(limit: object) -> None:
 
 @pytest.mark.parametrize("name", ["challenge_path", "proof_path"])
 def test_a_path_outside_the_public_base_is_refused(name: str) -> None:
-    transport = FixtureTransport()
+    transport = ContractTransport()
     setattr(transport, name, "/wallet")
 
     with pytest.raises(ValueError):
@@ -297,7 +275,7 @@ def test_a_path_outside_the_public_base_is_refused(name: str) -> None:
 
 
 def test_a_transport_that_leaves_an_outcome_unmapped_is_refused_at_build_time() -> None:
-    class Partial(FixtureTransport):
+    class Partial(ContractTransport):
         def refuse_outcome(self, status: BindResult | ProofRefusal) -> Refusal:
             if status is ProofRefusal.SIGNER_MISMATCH:
                 return None  # type: ignore[return-value]
@@ -309,11 +287,11 @@ def test_a_transport_that_leaves_an_outcome_unmapped_is_refused_at_build_time() 
 
 def test_another_account_cannot_use_a_challenge(harness: Harness) -> None:
     issued = harness.challenge()
-    signature = _sign(issued["m"])
+    signature = _sign(issued["message"])
     owner = harness.principal
     harness.principal = AuthenticatedPrincipal(user_id=uuid4(), role="CLIENT")
 
-    _assert_error(harness.prove(issued, signature), 409, "FIXTURE_NOT_FOUND")
+    _assert_error(harness.prove(issued, signature), 404, "WALLET_CHALLENGE_NOT_FOUND")
 
     assert "consume_and_bind" not in harness.store.calls
     harness.principal = owner
@@ -325,7 +303,7 @@ def test_a_stale_version_from_the_store_uses_the_transport_code(harness: Harness
     issued = harness.challenge()
     harness.store.answer = Binding(BindResult.STALE_VERSION, None, None)
 
-    _assert_error(harness.prove(issued, _sign(issued["m"])), 409, "FIXTURE_STALE_VERSION")
+    _assert_error(harness.prove(issued, _sign(issued["message"])), 409, "WALLET_BINDING_STALE")
 
 
 @pytest.mark.parametrize("path", [CHALLENGE_PATH, PROOF_PATH])
@@ -334,7 +312,7 @@ def test_both_routes_require_authentication(harness: Harness, path: str) -> None
 
     response = harness.client.post(path, json={})
 
-    _assert_error(response, 401, "FIXTURE_UNAUTHENTICATED")
+    _assert_error(response, 401, "UNAUTHORIZED")
     assert harness.limiter.calls == harness.store.calls == []
 
 
@@ -342,7 +320,7 @@ def test_both_routes_require_authentication(harness: Harness, path: str) -> None
     ("content", "status", "code"),
     [
         (b"{", 400, "INVALID_JSON"),
-        (b'{"c":1,"c":2}', 400, "INVALID_JSON"),
+        (b'{"message":1,"message":2}', 400, "INVALID_JSON"),
         (b" " * (BODY_LIMIT + 1), 413, "PAYLOAD_TOO_LARGE"),
         (b"[]", 422, "VALIDATION_ERROR"),
     ],
@@ -359,36 +337,22 @@ def test_a_malformed_signature_consumes_nothing(harness: Harness) -> None:
 
     response = harness.prove(issued, b"\x01" * 64)
 
-    assert response.status_code == 409, response.text
+    _assert_error(response, 422, "VALIDATION_ERROR")  # the DTO refuses 64 bytes before the service
     assert "consume_and_bind" not in harness.store.calls
-    assert harness.prove(issued, _sign(issued["m"])).status_code == 200
-
-
-class TestOnlyInMemoryLimiter:
-    """TEST ONLY. One call per account and operation, for ever: not a proposed algorithm, key or number."""
-
-    __test__ = False
-
-    def __init__(self) -> None:
-        self.seen: set[tuple[UUID, WalletOperation]] = set()
-
-    def admit(self, user_id: UUID, operation: WalletOperation) -> bool:
-        first = (user_id, operation) not in self.seen
-        self.seen.add((user_id, operation))
-        return first
+    assert harness.prove(issued, _sign(issued["message"])).status_code == 200
 
 
 def test_the_limiter_is_asked_per_account_and_operation() -> None:
     harness = Harness()
     app = FastAPI()
-    app.include_router(create_wallet_router(**harness.arguments(rate_limit=TestOnlyInMemoryLimiter())))
+    app.include_router(create_wallet_router(**harness.arguments(rate_limit=CountingLimiter(1))))
     with TestClient(app) as client:
         harness.client = client
         issued = harness.challenge()
 
-        _assert_error(client.post(CHALLENGE_PATH, json={"a": ADDRESS.hex()}), 418, "FIXTURE_LIMITED")
+        _assert_error(client.post(CHALLENGE_PATH, json=WALLET), 429, "RATE_LIMITED")
         assert harness.store.calls.count("issue_challenge") == 1
-        assert harness.prove(issued, _sign(issued["m"])).status_code == 200
+        assert harness.prove(issued, _sign(issued["message"])).status_code == 200
 
         harness.principal = AuthenticatedPrincipal(user_id=uuid4(), role="WORKER")
         harness.challenge()
