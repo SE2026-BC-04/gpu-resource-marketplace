@@ -134,6 +134,10 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
     setReload((value) => value + 1);
   }
 
+  function disputeExpandedFor(jobId: string): boolean {
+    return disputeLookup?.ownerId === user.id && disputeLookup.jobId === jobId;
+  }
+
   return (
     <div className="job-history">
       <PageIntro
@@ -187,13 +191,25 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
                   <div className="job-history__dispute">
                     <button
                       type="button"
-                      aria-expanded={disputeLookup?.ownerId === user.id && disputeLookup.jobId === job.id}
+                      aria-expanded={disputeExpandedFor(job.id)}
                       aria-controls={`job-dispute-${job.id}`}
-                      onClick={() => checkDispute(job.id)}
-                    >{disputeLookup?.ownerId === user.id && disputeLookup.jobId === job.id ? "Refresh dispute status" : "Check dispute status"}</button>
-                    <div id={`job-dispute-${job.id}`} className="job-history__dispute-result" hidden={disputeLookup?.ownerId !== user.id || disputeLookup.jobId !== job.id} aria-live="polite">
-                      {disputeLookup?.ownerId === user.id && disputeLookup.jobId === job.id && !currentDisputeResult && <p role="status">Loading dispute record…</p>}
-                      {disputeLookup?.ownerId === user.id && disputeLookup.jobId === job.id && currentDisputeResult?.dispute && (
+                      onClick={() => {
+                        if (disputeExpandedFor(job.id)) {
+                          setDisputeLookup(null);
+                          setDisputeResult(null);
+                        } else {
+                          checkDispute(job.id);
+                        }
+                      }}
+                    >{disputeExpandedFor(job.id) ? "Hide dispute status" : "Check dispute status"}</button>
+                    <div id={`job-dispute-${job.id}`} className="job-history__dispute-result" hidden={!disputeExpandedFor(job.id)} aria-live="polite">
+                      {disputeExpandedFor(job.id) && !currentDisputeResult && <p role="status">Loading dispute record…</p>}
+                      {disputeExpandedFor(job.id) && currentDisputeResult && (
+                        (currentDisputeResult.dispute !== null ||
+                          (currentDisputeResult.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND")) &&
+                        <button type="button" onClick={() => checkDispute(job.id)}>Refresh dispute status</button>
+                      )}
+                      {disputeExpandedFor(job.id) && currentDisputeResult?.dispute && (
                         <>
                           <p className="job-history__dispute-heading">Persisted dispute record</p>
                           <dl>
@@ -210,10 +226,10 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
                           </dl>
                         </>
                       )}
-                      {disputeLookup?.ownerId === user.id && disputeLookup.jobId === job.id && currentDisputeResult?.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND" && (
+                      {disputeExpandedFor(job.id) && currentDisputeResult?.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND" && (
                         <p role="status">No visible dispute record exists for this Job.</p>
                       )}
-                      {disputeLookup?.ownerId === user.id && disputeLookup.jobId === job.id && currentDisputeResult?.error !== null && currentDisputeResult?.error !== undefined &&
+                      {disputeExpandedFor(job.id) && currentDisputeResult?.error !== null && currentDisputeResult?.error !== undefined &&
                         !(currentDisputeResult.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND") && (
                           <div role="alert">
                             <span>{safeDisputeError(currentDisputeResult.error)}</span>
