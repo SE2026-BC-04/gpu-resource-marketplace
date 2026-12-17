@@ -101,7 +101,7 @@ def _int_bytes(value):
     return b"" if value == 0 else value.to_bytes((value.bit_length() + 7) // 8, "big")
 
 
-def _sign_tx(lane, action, nonce, previous):
+def _sign_tx(lane, action, nonce, previous, *, access_list=None):
     previous_tx = _decode_type2(previous.signed_tx) if previous is not None else None
     gas = 100_000
     fee = 100 if previous_tx is None else previous_tx.fee + 1
@@ -115,7 +115,7 @@ def _sign_tx(lane, action, nonce, previous):
         action.deployment.contract,
         b"",
         action.calldata,
-        [],
+        access_list or [],
     ]
     digest = _keccak(b"\x02" + _rlp_encode(fields))
     signature = _SIGNING_KEY.sign_recoverable(digest, hasher=None)
@@ -347,6 +347,24 @@ def test_duplicate_signer_binding_refuses_before_state_or_send(relay):
     assert candidate.step(ITEM, VIEW) == "VALIDATION_REFUSED"
     assert relay.store.open_attempt.call_count == 0
     assert relay.store.authorize_send.call_count == 0
+    relay.send.assert_not_called()
+
+
+def test_replacement_with_invalid_previous_access_list_does_not_advance_state(relay):
+    db = relay.store
+    old_raw = _sign_tx(LANE, ITEM.action, 4, None, access_list=[[LANE.signer, []]])
+    previous = p.StoredAttempt(
+        UUID(int=31), ITEM.action_ref, 4, old_raw, transaction_hash(old_raw),
+        "UNRESOLVED", None, None, None, None, None, None, None,
+    )
+    before = replace(STATE, open_nonce=4, open_action_ref=ITEM.action_ref, next_nonce=5)
+    db.read_lane.return_value = before
+    db.read_attempts.return_value = (previous,)
+
+    assert relay.step(ITEM, VIEW, replace_hash=previous.tx_hash) == "VALIDATION_REFUSED"
+    assert db.open_attempt.call_count == 0
+    assert db.read_lane.return_value == before
+    db.authorize_send.assert_not_called()
     relay.send.assert_not_called()
 
 def test_persisted_rebroadcast_is_revalidated_before_fresh_authorization(relay):
