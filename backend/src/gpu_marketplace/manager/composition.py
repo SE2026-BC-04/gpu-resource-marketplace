@@ -2963,13 +2963,33 @@ class _ManagerOwnedChainIndexStore:
         if stream != self._stream:
             raise ValueError("a Manager-owned chain-index adapter is bound to one deployment stream")
 
-    async def _run_one(self, operation):
+    async def observe(self, stream, *, block_number, block_hash, generation) -> None:
+        from gpu_marketplace.repositories.provider_registrations import PostgresProviderProjection
+
+        self._require_stream(stream)
+        await self._run_one(
+            lambda projection: projection.observe(
+                stream, block_number=block_number, block_hash=block_hash, generation=generation,
+            ),
+            provider=PostgresProviderProjection,
+        )
+
+    async def reconcile_pending(self, stream) -> int:
+        from gpu_marketplace.repositories.provider_registrations import PostgresProviderProjection
+
+        self._require_stream(stream)
+        return await self._run_one(
+            lambda projection: projection.reconcile_pending(stream),
+            provider=PostgresProviderProjection,
+        )
+
+    async def _run_one(self, operation, *, provider=None):
         from gpu_marketplace.repositories.chain_index import PostgresChainIndexStore
 
+        store_type = PostgresChainIndexStore if provider is None else provider
+
         def run(report_sink):
-            store = PostgresChainIndexStore(
-                _OperationBoundReadUnitOfWork(self._unit_of_work, report_sink)
-            )
+            store = store_type(_OperationBoundReadUnitOfWork(self._unit_of_work, report_sink))
             return operation(store)
 
         loop = asyncio.get_running_loop()
