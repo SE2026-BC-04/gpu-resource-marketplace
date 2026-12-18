@@ -44,6 +44,8 @@ def test_create_app_mounts_listings_on_the_shared_principal_dependency() -> None
         (PREFIX, "POST"),
         (f"{PREFIX}/{{listing_id}}", "GET"),
         (f"{PREFIX}/{{listing_id}}", "PATCH"),
+        (f"{PREFIX}/{{listing_id}}/funded-price", "GET"),
+        (f"{PREFIX}/{{listing_id}}/funded-price", "PATCH"),
         (f"{PREFIX}/{{listing_id}}/pause", "POST"),
         (f"{PREFIX}/{{listing_id}}/resume", "POST"),
     }

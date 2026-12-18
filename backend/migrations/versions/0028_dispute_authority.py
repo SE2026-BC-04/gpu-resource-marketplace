@@ -65,7 +65,7 @@ CHAIN_PARENTS = (
 
 LOCK_TIMEOUT = "10s"
 # A later revision adds its exact id here; no descendant is accepted automatically.
-APPROVED_HEADS = (revision,)
+APPROVED_HEADS = (revision, "0029_provider_quarantine_guard")
 API_GROUP = "gpm_api_rw"
 MANAGER_GROUP = "gpm_manager_rw"
 
