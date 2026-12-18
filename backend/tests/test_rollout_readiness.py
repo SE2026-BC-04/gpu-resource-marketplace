@@ -90,8 +90,11 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0023_escrow_intent_schema",
         "0024_listing_versions",
         "0025_provider_registrations",
+        "0026_b_admit_admission",
+        "0027_settlement_obligation",
+        "0028_dispute_authority",
     )
-    assert script.get_heads() == ["0025_provider_registrations"]
+    assert script.get_heads() == ["0028_dispute_authority"]
     graph = readiness.load_rollout_graph(script)
     assert graph is not None
     dispute = script.get_revision("0016_dispute_schema").module.RUNTIME_GRANTS
@@ -104,6 +107,10 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
     intent = script.get_revision("0023_escrow_intent_schema").module.RUNTIME_GRANTS
     listing = script.get_revision("0024_listing_versions").module.RUNTIME_GRANTS
     provider = script.get_revision("0025_provider_registrations").module.RUNTIME_GRANTS
+    admission = script.get_revision("0026_b_admit_admission").module.RUNTIME_GRANTS
+    assert admission == ()
+    settlement = script.get_revision("0027_settlement_obligation").module.RUNTIME_GRANTS
+    authority = script.get_revision("0028_dispute_authority").module.RUNTIME_GRANTS
     assert graph.descendants == {
         "0016_dispute_schema": dispute,
         "0017_admin_aggregate_grants": dispute + admin,
@@ -115,6 +122,23 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0023_escrow_intent_schema": dispute + admin + receipt + storage + chain_index + wallet + relay + intent,
         "0024_listing_versions": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing,
         "0025_provider_registrations": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing + provider,
+        "0026_b_admit_admission": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing
+        + provider + admission,
+        "0027_settlement_obligation": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing
+        + provider + admission + settlement,
+        "0028_dispute_authority": dispute
+        + admin
+        + receipt
+        + storage
+        + chain_index
+        + wallet
+        + relay
+        + intent
+        + listing
+        + provider
+        + admission
+        + settlement
+        + authority,
     }
     assert script.get_revision("0016_dispute_schema").down_revision == PHASE2_ROLLOUT_REVISION
 
@@ -203,7 +227,24 @@ def test_the_provider_registration_fingerprints_match_the_reviewed_migration() -
     ):
         assert re.search(rf"\${tag}\$(.*?)\${tag}\$", statement, re.DOTALL).group(1) == bodies[name]
     assert {guard[2] for guard in readiness.PROVIDER_GUARDS} == set(bodies)
-    assert provider.APPROVED_HEADS == ("0025_provider_registrations",)
+    assert provider.APPROVED_HEADS == ("0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority")
+
+
+def test_the_dispute_authority_fingerprints_match_the_reviewed_migration() -> None:
+    authority = repository_script().get_revision("0028_dispute_authority").module
+    bodies = {name: body for name, (_, body) in authority.BODIES.items()}
+
+    assert set(readiness.AUTHORITY_FINGERPRINTS) == set(bodies) == set(authority.FUNCTIONS)
+    for name, body in bodies.items():
+        assert "\\" not in body, name
+        assert readiness.AUTHORITY_FINGERPRINTS[name] == hashlib.sha256(body.encode("utf-8")).hexdigest(), name
+    # the SQL the migration runs carries exactly those bodies
+    for statement, (name, (tag, _)) in zip(authority.FUNCTION_SQL, authority.BODIES.items(), strict=True):
+        assert re.search(rf"\${tag}\$(.*?)\${tag}\$", statement, re.DOTALL).group(1) == bodies[name]
+    # the four triggers the migration creates are exactly the four the probe expects
+    expected = {(table, trigger, function) for table, trigger, function, _ in authority.GUARD_DEFINITIONS}
+    pinned = {(guard[0], guard[1], guard[2]) for guard in readiness.AUTHORITY_GUARDS + readiness.AUTHORITY_DISPUTE_GUARDS}
+    assert expected == pinned
 
 
 def test_the_pinned_recovery_function_fingerprints_match_the_reviewed_migration() -> None:
@@ -394,3 +435,40 @@ def test_the_dispute_guard_fingerprints_are_those_of_revision_0016() -> None:
     )
     assert {guard[2] for guard in readiness.DISPUTE_GUARDS} == set(rendered)
     assert {guard[:3] for guard in readiness.DISPUTE_GUARDS} == {trigger[:3] for trigger in module.GUARD_TRIGGERS}
+
+
+def test_the_admission_fingerprints_match_the_reviewed_capability_module() -> None:
+    from gpu_marketplace.common import admission_capability as capability
+
+    def body(block: str, tag: str) -> str:
+        return re.search(rf"\${tag}\$(.*?)\${tag}\$", block, re.DOTALL).group(1)
+
+    bodies = {
+        "fn_escrow_intents_guard_decision": body(capability.DECISION_GUARD, "decision"),
+        "fn_escrow_intents_admitted_consistency": body(capability.ADMITTED_CONSISTENCY, "consistency"),
+        "fn_jobs_funded_consistency": body(capability.FUNDED_JOB_CONSISTENCY, "funded"),
+    }
+    assert set(readiness.ADMISSION_FINGERPRINTS) == set(bodies)
+    for name, text_ in bodies.items():
+        assert readiness.ADMISSION_FINGERPRINTS[name] == hashlib.sha256(text_.encode("utf-8")).hexdigest(), name
+    decisions = {
+        "fn_admit_intent": body(capability.ADMIT_FUNCTION, "admit"),
+        "fn_abort_intent": body(capability.ABORT_FUNCTION, "abort"),
+    }
+    for name, text_ in decisions.items():
+        assert readiness.ADMISSION_FUNCTIONS[name][0] == hashlib.sha256(text_.encode("utf-8")).hexdigest(), name
+    assert {guard[2] for guard in readiness.ADMISSION_GUARDS} == set(bodies)
+    migration = repository_script().get_revision("0026_b_admit_admission").module
+    assert migration.down_revision == "0025_provider_registrations" and migration.RUNTIME_GRANTS == ()
+
+
+def test_the_settlement_fingerprints_match_the_reviewed_migration() -> None:
+    migration = repository_script().get_revision("0027_settlement_obligation").module
+    body = re.search(r"\$settle\$(.*?)\$settle\$", migration.FUNCTION_SQL, re.DOTALL).group(1)
+    assert readiness.SETTLEMENT_BACKSTOP_FINGERPRINT == hashlib.sha256(body.encode("utf-8")).hexdigest()
+    assert migration.down_revision == "0026_b_admit_admission" and migration.APPROVED_HEADS == (migration.revision, "0028_dispute_authority")
+    assert (readiness.SETTLEMENT_FUNCTION_NAME, readiness.SETTLEMENT_TRIGGER_NAME, readiness.SETTLEMENT_POLICY_NAME) == (
+        migration.FUNCTION, migration.TRIGGER, migration.POLICY,
+    )
+    assert readiness.SETTLEMENT_INDEX_NAME == migration.INDEX and readiness.SETTLEMENT_REVISION == migration.revision
+    assert set(readiness.SETTLEMENT_INPUTS) == {migration.BOUND_FUNCTION, migration.BIND_DIGEST_FUNCTION}
