@@ -85,7 +85,7 @@ class ProviderActionBuilder:
         require_bytes(action_id, 32, "action_id", nonzero=True)
         require(isinstance(obligation_id, UUID), "obligation_id")
         if kind is ProviderKind.REGISTER:
-            require(expected_version == 0, "expected_version")
+            require(type(expected_version) is int and expected_version == 0, "expected_version")
         else:
             require_int(expected_version, "expected_version", minimum=1, maximum=MAX_BIGINT)
         if kind is ProviderKind.DEACTIVATE:
