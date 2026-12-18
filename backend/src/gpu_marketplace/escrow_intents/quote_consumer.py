@@ -1,9 +1,9 @@
 """TV5 orchestration over the canonical quote mapper, signer, and intent store.
 
 This service is deliberately not wired into the API composition root. The
-current intent-store implementation does not yet fence provider/payee
-currentness; quote issuance must remain inert until that provider fence and the
-runtime composition gates are present.
+intent store fences provider/payee currentness for a NEW commit; quote issuance
+must remain inert until runtime composition and the approved freshness bound
+are present.
 
 The only route to a usable signature is a successful ``publish_quote`` or
 ``release_quote`` result. ``IntentRecord`` is signature-free and is used only
@@ -60,7 +60,7 @@ def _mapper_refusal_result(refusal: QuoteTermsRefusal) -> QuoteResult | None:
     try:
         return QuoteResult(name)
     except ValueError:
-        # PROVIDER_STALE is mapped once that canonical QuoteResult lands.
+        # Preserve the mapper refusal when a reason is not present in this port version.
         return None
 
 
