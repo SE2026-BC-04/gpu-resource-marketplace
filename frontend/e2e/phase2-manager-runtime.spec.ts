@@ -54,10 +54,10 @@ test("T16: browser Worker listing reaches a committed Manager terminal outcome",
     response.request().method() === "POST" &&
     new URL(response.url()).pathname === "/api/v1/jobs",
   );
-  await page.getByLabel("Listing có thể nhận Job").selectOption(listing.id);
-  await page.getByLabel("Số GPU").fill("1");
-  await page.getByLabel("Thời lượng (giây)").fill("60");
-  await page.getByRole("button", { name: "Gửi công việc" }).click();
+  await page.getByLabel("Accepting Listings").selectOption(listing.id);
+  await page.getByLabel("GPU count").fill("1");
+  await page.getByLabel("Duration (seconds)").fill("60");
+  await page.getByRole("button", { name: "Submit Job" }).click();
   const submitResponse = await submitResponsePromise;
   expect(submitResponse.status()).toBe(201);
   const jobRequestId = submitResponse.headers()["x-request-id"];

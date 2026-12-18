@@ -128,7 +128,7 @@ describe("JobHistoryPage", () => {
     />);
 
     fireEvent.click(await screen.findByRole("button", { name: "Check dispute status" }));
-    expect(await screen.findByText("Persisted dispute record")).toBeInTheDocument();
+    expect(await screen.findByText(/Persisted dispute record/)).toBeInTheDocument();
     expect(screen.getByText("Capacity was not available")).toBeInTheDocument();
     expect(screen.getByText("No decision recorded")).toBeInTheDocument();
     expect(getForJob).toHaveBeenCalledWith(completed.id, expect.any(AbortSignal));
@@ -149,9 +149,9 @@ describe("JobHistoryPage", () => {
     />);
 
     fireEvent.click(await screen.findByRole("button", { name: "Check dispute status" }));
-    expect(await screen.findByText("Persisted dispute record")).toBeInTheDocument();
+    expect(await screen.findByText(/Persisted dispute record/)).toBeInTheDocument();
     const jobRow = screen.getByRole("listitem");
-    expect(within(jobRow).getByRole("status")).toHaveClass("job-status--completed");
+    expect(jobRow.querySelector(".job-status")).toHaveClass("job-status--completed");
     expect(within(jobRow).getByText("Resolved", { selector: "dd" })).toBeInTheDocument();
     expect(within(jobRow).getByText("Rejected", { selector: "dd" })).toBeInTheDocument();
     expect(within(jobRow).getByRole("link", { name: `View details for Job ${completed.id}` })).toHaveAttribute("href", `#/jobs/${completed.id}`);
@@ -184,6 +184,110 @@ describe("JobHistoryPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry dispute lookup" }));
     expect(await screen.findByText("Resolved", { selector: "dd" })).toBeInTheDocument();
     expect(screen.getByText("Upheld")).toBeInTheDocument();
+    expect(getForJob).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not let a late dispute response replace the currently selected Job", async () => {
+    const firstJob = job("33333333-3333-4333-8333-333333333361", "COMPLETED");
+    const secondJob = job("33333333-3333-4333-8333-333333333362", "FAILED");
+    const pending = new Map<string, (value: DisputeReadResponse) => void>();
+    const getForJob = vi.fn<DisputesApi["getForJob"]>((jobId) => new Promise((resolve) => {
+      pending.set(jobId, resolve);
+    }));
+    render(<JobHistoryPage
+      api={apiWith(vi.fn().mockResolvedValue({ items: [firstJob, secondJob], next_cursor: null }))}
+      disputesApi={disputesApiWith(getForJob)}
+      user={CLIENT}
+    />);
+
+    const firstRow = (await screen.findByRole("link", { name: `View details for Job ${firstJob.id}` })).closest("li")!;
+    const secondRow = (await screen.findByRole("link", { name: `View details for Job ${secondJob.id}` })).closest("li")!;
+    fireEvent.click(await within(firstRow).findByRole("button", { name: "Check dispute status" }));
+    await waitFor(() => expect(pending.has(firstJob.id)).toBe(true));
+    fireEvent.click(within(secondRow).getByRole("button", { name: "Check dispute status" }));
+    await waitFor(() => expect(pending.has(secondJob.id)).toBe(true));
+
+    await act(async () => pending.get(secondJob.id)!(dispute(secondJob.id, { reason: "Current Job dispute" })));
+    expect(await screen.findByText("Current Job dispute")).toBeInTheDocument();
+    await act(async () => pending.get(firstJob.id)!(dispute(firstJob.id, { reason: "Stale Job dispute" })));
+
+    expect(screen.getByText("Current Job dispute")).toBeInTheDocument();
+    expect(screen.queryByText("Stale Job dispute")).not.toBeInTheDocument();
+  });
+
+  it("aborts a pending lookup when collapsed and ignores it after reopening the same Job", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333364", "COMPLETED");
+    const pending: Array<{ signal: AbortSignal; resolve: (value: DisputeReadResponse) => void }> = [];
+    const getForJob = vi.fn<DisputesApi["getForJob"]>((_jobId, signal) => new Promise((resolve) => {
+      pending.push({ signal: signal!, resolve });
+    }));
+    render(<JobHistoryPage
+      api={apiWith(vi.fn().mockResolvedValue({ items: [completed], next_cursor: null }))}
+      disputesApi={disputesApiWith(getForJob)}
+      user={CLIENT}
+    />);
+    const row = (await screen.findByRole("link", { name: `View details for Job ${completed.id}` })).closest("li")!;
+    const panel = document.getElementById(`job-dispute-${completed.id}`)!;
+
+    fireEvent.click(within(row).getByRole("button", { name: "Check dispute status" }));
+    await waitFor(() => expect(pending).toHaveLength(1));
+    expect(within(row).getByRole("button", { name: "Hide dispute status" })).toHaveAttribute("aria-expanded", "true");
+    expect(panel).toBeVisible();
+
+    fireEvent.click(within(row).getByRole("button", { name: "Hide dispute status" }));
+    expect(pending[0].signal.aborted).toBe(true);
+    expect(within(row).getByRole("button", { name: "Check dispute status" })).toHaveAttribute("aria-expanded", "false");
+    expect(panel).not.toBeVisible();
+
+    fireEvent.click(within(row).getByRole("button", { name: "Check dispute status" }));
+    await waitFor(() => expect(pending).toHaveLength(2));
+    expect(pending[1].signal.aborted).toBe(false);
+    expect(getForJob).toHaveBeenCalledTimes(2);
+    expect(getForJob).toHaveBeenNthCalledWith(1, completed.id, pending[0].signal);
+    expect(getForJob).toHaveBeenNthCalledWith(2, completed.id, pending[1].signal);
+
+    await act(async () => pending[0].resolve(dispute(completed.id, { reason: "Stale collapsed lookup" })));
+    expect(within(panel).getByRole("status")).toHaveTextContent("Loading dispute record");
+    expect(screen.queryByText("Stale collapsed lookup")).not.toBeInTheDocument();
+
+    await act(async () => pending[1].resolve(dispute(completed.id, { reason: "Current reopened lookup" })));
+    expect(await screen.findByText("Current reopened lookup")).toBeInTheDocument();
+    expect(screen.queryByText("Stale collapsed lookup")).not.toBeInTheDocument();
+  });
+
+  it("allows the dispute projection to collapse and reopen without losing refresh access", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333363", "COMPLETED");
+    const getForJob = vi.fn<DisputesApi["getForJob"]>()
+      .mockResolvedValueOnce(dispute(completed.id))
+      .mockResolvedValueOnce(dispute(completed.id, { status: "RESOLVED", decision: "REJECTED", resolved_at: "2026-12-01T11:00:00.000000Z" }))
+      .mockResolvedValueOnce(dispute(completed.id));
+    render(<JobHistoryPage
+      api={apiWith(vi.fn().mockResolvedValue({ items: [completed], next_cursor: null }))}
+      disputesApi={disputesApiWith(getForJob)}
+      user={CLIENT}
+    />);
+    const row = (await screen.findByRole("link", { name: `View details for Job ${completed.id}` })).closest("li")!;
+
+    const toggle = within(row).getByRole("button", { name: "Check dispute status" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(await screen.findByText(/Persisted dispute record/)).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "Hide dispute status" })).toHaveAttribute("aria-expanded", "true");
+    const panel = document.getElementById(`job-dispute-${completed.id}`)!;
+    expect(panel).not.toHaveAttribute("aria-live");
+    expect(within(panel).getAllByRole("status")).toHaveLength(1);
+
+    fireEvent.click(within(panel).getByRole("button", { name: "Refresh dispute status" }));
+    expect(await within(panel).findByText("Resolved", { selector: "dd" })).toBeInTheDocument();
+    expect(within(panel).getByText("Rejected")).toBeInTheDocument();
+    expect(getForJob).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(within(row).getByRole("button", { name: "Hide dispute status" }));
+    expect(within(row).getByRole("button", { name: "Check dispute status" })).toHaveAttribute("aria-expanded", "false");
+    expect(panel).not.toBeVisible();
+
+    fireEvent.click(within(row).getByRole("button", { name: "Check dispute status" }));
+    expect(await within(panel).findByText(/Persisted dispute record/)).toBeInTheDocument();
     expect(getForJob).toHaveBeenCalledTimes(3);
   });
 

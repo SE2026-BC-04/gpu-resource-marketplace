@@ -74,9 +74,36 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   expect(listingResponse.status()).toBe(201);
   const listing = await listingResponse.json() as { id: string; status: string };
   expect(listing.status).toBe("ACTIVE");
+  const listingCard = page.locator(".listings-grid article").filter({
+    has: page.getByRole("heading", { name: "E2E Browser GPU" }),
+  });
   await expect(
     page.locator(".listings-grid").getByRole("heading", { name: "E2E Browser GPU" }),
   ).toBeVisible();
+  await expect(listingCard).toContainText("4 free (snapshot)");
+  await expect(listingCard).toContainText("Unavailable to shoppers");
+  await expect(listingCard).toContainText("Not confirmed");
+
+  // Exercise the real owner read and the inert funded write against PostgreSQL.
+  const fundedPath = `/api/v1/gpu-listings/${listing.id}/funded-price`;
+  const fundedRead = page.waitForResponse(response =>
+    response.request().method() === "GET" && new URL(response.url()).pathname === fundedPath);
+  await listingCard.getByRole("button", { name: "Funded price" }).click();
+  expect((await fundedRead).status()).toBe(200);
+  const fundedEditor = page.getByRole("region", { name: "Funded price editor" });
+  await expect(fundedEditor).toContainText("Listing version: 1");
+  await fundedEditor.getByLabel("Price per GPU second (base units)").fill("7");
+  const fundedWrite = page.waitForResponse(response =>
+    response.request().method() === "PATCH" && new URL(response.url()).pathname === fundedPath);
+  const fundedReadback = page.waitForResponse(response =>
+    response.request().method() === "GET" && new URL(response.url()).pathname === fundedPath);
+  await fundedEditor.getByRole("button", { name: "Set price" }).click();
+  expect((await fundedWrite).status()).toBe(503);
+  const readback = await fundedReadback;
+  expect(readback.status()).toBe(200);
+  expect(await readback.json()).toMatchObject({ price_per_gpu_second_base_units: null, listing_version: "1", price_version: "1" });
+  await expect(fundedEditor.getByRole("alert")).toContainText("Current stored values were reloaded");
+  await fundedEditor.getByRole("button", { name: "Close", exact: true }).click();
 
   // D-ACC/U01 preparation: exercise the real Provider Listing at mobile widths.
   // These are viewport/touch/browser assertions, not funded Quote acceptance.
@@ -98,9 +125,6 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   await page.setViewportSize({ width: 1440, height: 900 });
 
   // Exercise the actual owner transitions before the Client submits a Job.
-  const listingCard = page.locator(".listings-grid article").filter({
-    has: page.getByRole("heading", { name: "E2E Browser GPU" }),
-  });
   for (const [action, expectedStatus, nextAction] of [
     ["pause", "PAUSED", "Resume"],
     ["resume", "ACTIVE", "Pause"],
@@ -115,6 +139,7 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
     expect((await response.json() as { status: string }).status).toBe(expectedStatus);
     await expect(listingCard.getByRole("button", { name: nextAction })).toBeVisible();
     await expect(listingCard).toContainText(expectedStatus);
+    await expect(listingCard).toContainText(action === "pause" ? "Paused for new jobs" : "4 free (snapshot)");
     const refreshResponsePromise = page.waitForResponse((candidate) =>
       candidate.request().method() === "GET" &&
       new URL(candidate.url()).pathname === "/api/v1/gpu-listings" &&
@@ -178,6 +203,36 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   const clientCard = page.locator(".listings-grid article").filter({
     has: page.getByRole("heading", { name: "E2E Browser GPU" }),
   });
+  await expect(clientCard).toContainText("4 free (snapshot)");
+  await expect(clientCard).toContainText("Unavailable to shoppers");
+  await expect(clientCard).toContainText("Not confirmed");
+  await clientCard.getByRole("button", { name: "View details" }).click();
+  const detail = page.locator(".listings-panel");
+  await expect(detail).toContainText("4 free (snapshot)");
+  await expect(detail).toContainText("Unavailable to shoppers");
+  await expect(detail).toContainText("Not confirmed");
+  await detail.getByRole("button", { name: "Close details" }).click();
+
+  // Test-only response substitution checks the zero-free browser state. The
+  // real API/DB journey above and below remains authoritative for Listing data.
+  const catalogPattern = "**/api/v1/gpu-listings?*";
+  await page.route(catalogPattern, async route => {
+    const response = await route.fetch();
+    const payload = await response.json() as { items: Record<string, unknown>[] };
+    await route.fulfill({ response, json: {
+      ...payload,
+      items: payload.items.map(item => item.id === listing.id
+        ? { ...item, allocated_gpu_count: 4, available_gpu_count: 0 }
+        : item),
+    } });
+  });
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(clientCard).toContainText("No free GPUs");
+  await expect(clientCard).toContainText("Unavailable to shoppers");
+  await expect(clientCard).toContainText("Not confirmed");
+  await page.unroute(catalogPattern);
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(clientCard).toContainText("4 free (snapshot)");
   await expect(clientCard.getByRole("button", { name: "Edit" })).toHaveCount(0);
   await expect(clientCard.getByRole("button", { name: "Pause" })).toHaveCount(0);
   await expect(clientCard.getByRole("button", { name: "Resume" })).toHaveCount(0);
@@ -197,14 +252,14 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   await page.getByRole("link", { name: "My Jobs" }).click();
   await expect(page).toHaveURL(/#\/jobs$/);
   await expect(page.getByRole("heading", { name: "My Jobs" })).toBeVisible();
-  await page.getByLabel("Listing có thể nhận Job").selectOption(listing.id);
-  await page.getByLabel("Số GPU").fill("1");
-  await page.getByLabel("Thời lượng (giây)").fill("60");
+  await page.getByLabel("Accepting Listings").selectOption(listing.id);
+  await page.getByLabel("GPU count").fill("1");
+  await page.getByLabel("Duration (seconds)").fill("60");
   const submitResponsePromise = page.waitForResponse((response) =>
     response.request().method() === "POST" &&
     new URL(response.url()).pathname === "/api/v1/jobs",
   );
-  await page.getByRole("button", { name: "Gửi công việc" }).click();
+  await page.getByRole("button", { name: "Submit Job" }).click();
   const submitResponse = await submitResponsePromise;
   expect(submitResponse.status()).toBe(201);
   const job = await submitResponse.json() as { id: string; status: string; listing_id: string };
@@ -212,21 +267,21 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   expect(job.listing_id).toBe(listing.id);
   await expect(page).toHaveURL(/#\/jobs$/);
 
-  await expect(page.getByText(new RegExp(`Đã gửi công việc ${job.id}`))).toBeVisible();
+  await expect(page.getByText(new RegExp(`Job ${job.id} submitted`))).toBeVisible();
   const jobListItem = page.getByRole("button", { name: new RegExp(job.id) });
   await expect(jobListItem).toBeVisible();
-  await expect(jobListItem.getByRole("status")).toHaveText("Đang chờ");
-  await expect(page.locator(".job-detail").getByRole("status")).toHaveText("Đang chờ");
+  await expect(jobListItem.getByRole("status")).toHaveText("Queued");
+  await expect(page.locator(".job-detail").getByRole("status")).toHaveText("Queued");
 
   const cancelResponsePromise = page.waitForResponse((response) =>
     response.request().method() === "POST" &&
     new URL(response.url()).pathname === `/api/v1/jobs/${job.id}/cancel`,
   );
-  await page.getByRole("button", { name: "Hủy công việc" }).click();
+  await page.getByRole("button", { name: "Cancel Job" }).click();
   const cancelResponse = await cancelResponsePromise;
   expect(cancelResponse.status()).toBe(200);
   expect((await cancelResponse.json() as { status: string }).status).toBe("CANCELLED");
-  await expect(page.locator(".job-detail").getByRole("status")).toHaveText("Đã hủy");
+  await expect(page.locator(".job-detail").getByRole("status")).toHaveText("Cancelled");
 
   writeFileSync(resultPath, JSON.stringify({ listingId: listing.id, jobId: job.id }), "utf8");
 });

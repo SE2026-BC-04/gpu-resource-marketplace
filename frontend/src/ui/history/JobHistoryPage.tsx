@@ -119,6 +119,15 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
     setDisputeLookup({ jobId, generation: ++disputeGeneration.current, ownerId: user.id });
   }
 
+  function toggleDispute(jobId: string) {
+    if (disputeLookup?.ownerId === user.id && disputeLookup.jobId === jobId) {
+      setDisputeLookup(null);
+      setDisputeResult(null);
+      return;
+    }
+    checkDispute(jobId);
+  }
+
   function changeFilter(value: HistoryFilter) {
     setFilter(value);
     setCursor(undefined);
@@ -176,71 +185,68 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
         )}
         {matchingJobs.length > 0 && (
           <ul className="job-history__list" aria-label="Job history results">
-            {matchingJobs.map((job) => (
-              <li key={job.id}>
-                <div className="job-history__identity">
-                  <a href={`#/jobs/${job.id}`} aria-label={`View details for Job ${job.id}`}>{job.id}</a>
-                  <span>Listing {job.listing_id}</span>
-                </div>
-                <div className="job-history__meta">
-                  <JobStatusBadge status={job.status} />
-                  <span>{job.gpu_count} GPU · {job.duration_seconds}s</span>
-                  <time dateTime={job.terminal_at ?? job.submitted_at}>{new Date(job.terminal_at ?? job.submitted_at).toLocaleString()}</time>
-                </div>
-                {user.role === "CLIENT" && (
-                  <div className="job-history__dispute">
-                    <button
-                      type="button"
-                      aria-expanded={disputeExpandedFor(job.id)}
-                      aria-controls={`job-dispute-${job.id}`}
-                      onClick={() => {
-                        if (disputeExpandedFor(job.id)) {
-                          setDisputeLookup(null);
-                          setDisputeResult(null);
-                        } else {
-                          checkDispute(job.id);
-                        }
-                      }}
-                    >{disputeExpandedFor(job.id) ? "Hide dispute status" : "Check dispute status"}</button>
-                    <div id={`job-dispute-${job.id}`} className="job-history__dispute-result" hidden={!disputeExpandedFor(job.id)} aria-live="polite">
-                      {disputeExpandedFor(job.id) && !currentDisputeResult && <p role="status">Loading dispute record…</p>}
-                      {disputeExpandedFor(job.id) && currentDisputeResult && (
-                        (currentDisputeResult.dispute !== null ||
-                          (currentDisputeResult.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND")) &&
-                        <button type="button" onClick={() => checkDispute(job.id)}>Refresh dispute status</button>
-                      )}
-                      {disputeExpandedFor(job.id) && currentDisputeResult?.dispute && (
-                        <>
-                          <p className="job-history__dispute-heading">Persisted dispute record</p>
-                          <dl>
-                            <div><dt>Status</dt><dd>{disputeStatusLabels[currentDisputeResult.dispute.status]}</dd></div>
-                            <div><dt>Decision</dt><dd>{currentDisputeResult.dispute.decision
-                              ? disputeDecisionLabels[currentDisputeResult.dispute.decision]
-                              : "No decision recorded"}</dd></div>
-                            <div><dt>Reason</dt><dd>{currentDisputeResult.dispute.reason ?? "Not provided"}</dd></div>
-                            <div><dt>Decision reason</dt><dd>{currentDisputeResult.dispute.decision_reason ?? "Not provided"}</dd></div>
-                            <div><dt>Filed</dt><dd><time dateTime={currentDisputeResult.dispute.filed_at}>{new Date(currentDisputeResult.dispute.filed_at).toLocaleString()}</time></dd></div>
-                            {currentDisputeResult.dispute.resolved_at !== null && <div>
-                              <dt>Resolved</dt><dd><time dateTime={currentDisputeResult.dispute.resolved_at}>{new Date(currentDisputeResult.dispute.resolved_at).toLocaleString()}</time></dd>
-                            </div>}
-                          </dl>
-                        </>
-                      )}
-                      {disputeExpandedFor(job.id) && currentDisputeResult?.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND" && (
-                        <p role="status">No visible dispute record exists for this Job.</p>
-                      )}
-                      {disputeExpandedFor(job.id) && currentDisputeResult?.error !== null && currentDisputeResult?.error !== undefined &&
-                        !(currentDisputeResult.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND") && (
-                          <div role="alert">
-                            <span>{safeDisputeError(currentDisputeResult.error)}</span>
-                            <button type="button" onClick={() => checkDispute(job.id)}>Retry dispute lookup</button>
-                          </div>
-                        )}
-                    </div>
+            {matchingJobs.map((job) => {
+              const isDisputeOpen = disputeExpandedFor(job.id);
+              return (
+                <li key={job.id}>
+                  <div className="job-history__identity">
+                    <a href={`#/jobs/${job.id}`} aria-label={`View details for Job ${job.id}`}>{job.id}</a>
+                    <span>Listing {job.listing_id}</span>
                   </div>
-                )}
-              </li>
-            ))}
+                  <div className="job-history__meta">
+                    <JobStatusBadge status={job.status} />
+                    <span>{job.gpu_count} GPU · {job.duration_seconds}s</span>
+                    <time dateTime={job.terminal_at ?? job.submitted_at}>{new Date(job.terminal_at ?? job.submitted_at).toLocaleString()}</time>
+                  </div>
+                  {user.role === "CLIENT" && (
+                    <div className="job-history__dispute">
+                      <button
+                        type="button"
+                        aria-expanded={isDisputeOpen}
+                        aria-controls={`job-dispute-${job.id}`}
+                        onClick={() => toggleDispute(job.id)}
+                      >{isDisputeOpen ? "Hide dispute status" : "Check dispute status"}</button>
+                      <div id={`job-dispute-${job.id}`} className="job-history__dispute-result" hidden={!isDisputeOpen}>
+                        {isDisputeOpen && !currentDisputeResult && <p role="status">Loading dispute record…</p>}
+                        {isDisputeOpen && currentDisputeResult?.dispute && (
+                          <>
+                            <p className="job-history__dispute-heading" role="status">
+                              Persisted dispute record. Status: {disputeStatusLabels[currentDisputeResult.dispute.status]}.
+                            </p>
+                            <dl>
+                              <div><dt>Status</dt><dd>{disputeStatusLabels[currentDisputeResult.dispute.status]}</dd></div>
+                              <div><dt>Decision</dt><dd>{currentDisputeResult.dispute.decision
+                                ? disputeDecisionLabels[currentDisputeResult.dispute.decision]
+                                : "No decision recorded"}</dd></div>
+                              <div><dt>Reason</dt><dd>{currentDisputeResult.dispute.reason ?? "Not provided"}</dd></div>
+                              <div><dt>Decision reason</dt><dd>{currentDisputeResult.dispute.decision_reason ?? "Not provided"}</dd></div>
+                              <div><dt>Filed</dt><dd><time dateTime={currentDisputeResult.dispute.filed_at}>{new Date(currentDisputeResult.dispute.filed_at).toLocaleString()}</time></dd></div>
+                              {currentDisputeResult.dispute.resolved_at !== null && <div>
+                                <dt>Resolved</dt><dd><time dateTime={currentDisputeResult.dispute.resolved_at}>{new Date(currentDisputeResult.dispute.resolved_at).toLocaleString()}</time></dd>
+                              </div>}
+                            </dl>
+                            <button type="button" onClick={() => checkDispute(job.id)}>Refresh dispute status</button>
+                          </>
+                        )}
+                        {isDisputeOpen && currentDisputeResult?.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND" && (
+                          <p role="status">No visible dispute record exists for this Job.</p>
+                        )}
+                        {isDisputeOpen && currentDisputeResult?.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND" && (
+                          <button type="button" onClick={() => checkDispute(job.id)}>Refresh dispute status</button>
+                        )}
+                        {isDisputeOpen && currentDisputeResult?.error !== null && currentDisputeResult?.error !== undefined &&
+                          !(currentDisputeResult.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND") && (
+                            <div role="alert">
+                              <span>{safeDisputeError(currentDisputeResult.error)}</span>
+                              <button type="button" onClick={() => checkDispute(job.id)}>Retry dispute lookup</button>
+                            </div>
+                          )}
+                    </div>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
 

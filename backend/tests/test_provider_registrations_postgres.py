@@ -44,6 +44,8 @@ from test_schema_constraints import add_worker, violated
 
 PARENT_REVISION = "0024_listing_versions"
 REVISION = "0025_provider_registrations"
+HEAD = "0029_provider_quarantine_guard"  # the quarantine revision; the database fixture advances to 0030
+CURRENT_HEAD = "0030_c_faucet_store"
 
 CHAIN = 11155111
 REGISTRY = b"\x66" * 20
@@ -509,12 +511,16 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
 ) -> None:
     owner = scene.owner
     script = ScriptDirectory.from_config(alembic_config)
-    assert script.get_heads() == [REVISION]
+    assert script.get_heads() == ["0030_c_faucet_store"]
+    assert script.get_revision(HEAD).down_revision == "0028_dispute_authority"
+    assert script.get_revision("0027_settlement_obligation").down_revision == "0026_b_admit_admission"
+    assert script.get_revision("0026_b_admit_admission").down_revision == REVISION
+    assert script.get_revision("0028_dispute_authority").down_revision == "0027_settlement_obligation"
     assert script.get_revision(REVISION).down_revision == PARENT_REVISION
     with owner.connect() as connection:
         for table in TABLES:
             assert connection.execute(text(f"SELECT count(*) FROM {table}")).scalar_one() == 0
-        assert readiness.provider_registration_problems(connection) == []
+        assert readiness.provider_quarantine_problems(connection) == []
     scene.registered()
 
     # the downgrade preserves stored rows: it refuses as a whole while any exists
@@ -522,7 +528,8 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
         command.downgrade(alembic_config, PARENT_REVISION)
     with owner.connect() as connection:
         assert connection.execute(text("SELECT count(*) FROM provider_registrations")).scalar_one() == 1
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == REVISION
+        # The refused downgrade leaves the fixture's head intact.
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == CURRENT_HEAD
 
     with owner.begin() as connection:
         connection.execute(text("DELETE FROM provider_registrations"))
@@ -548,9 +555,10 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
 
     command.upgrade(alembic_config, "head")  # and the revision installs again, with nothing left over
     with owner.connect() as connection:
-        assert readiness.provider_registration_problems(connection) == []
+        assert readiness.provider_quarantine_problems(connection) == []
         assert "user_id" in held(connection, MANAGER, "workers", "SELECT")
         assert "precondition_code" in held(connection, MANAGER, "chain_actions", "SELECT")
+        assert "quarantine_reason" in held(connection, MANAGER, "chain_actions", "SELECT")
 
 
 # --- BP-02 -------------------------------------------------------------------------------
@@ -1695,12 +1703,12 @@ def test_r295_05_no_role_clears_a_pending_action_without_its_event(registered: S
 )
 def test_r295_06_readiness_names_each_same_name_drift(database: Engine, statement: str, code: ProblemCode) -> None:
     with database.connect() as connection:
-        assert readiness.provider_registration_problems(connection) == []
+        assert readiness.provider_quarantine_problems(connection) == []
     with database.connect() as connection:
         transaction = connection.begin()
         try:
             connection.execute(text(statement))
-            assert code in {problem.code for problem in readiness.provider_registration_problems(connection)}, statement
+            assert code in {problem.code for problem in readiness.provider_quarantine_problems(connection)}, statement
         finally:
             transaction.rollback()
 
