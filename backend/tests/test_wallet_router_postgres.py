@@ -30,10 +30,11 @@ from test_wallet_store_postgres import (  # noqa: F401 - database, make_store an
     new_user,
     user,
 )
-from wallet_doubles import CHALLENGE_PATH, PROOF_PATH, AlwaysAdmitLimiter, ContractTransport, CountingLimiter
+from wallet_doubles import CHALLENGE_PATH, CURRENT_PATH, PROOF_PATH, AlwaysAdmitLimiter, ContractTransport
 
 from gpu_marketplace.chain_accounts.recovery_adapter import CoincurveAddressRecovery
 from gpu_marketplace.chain_accounts.siwe_v1 import erc191_digest, keccak256, to_eip55
+from gpu_marketplace.chain_accounts.wallet_limiter import InProcessWalletRateLimit
 from gpu_marketplace.chain_accounts.wallet_router import WalletRateLimit, create_wallet_router
 from gpu_marketplace.chain_accounts.wallet_service import WalletConfig
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
@@ -72,6 +73,9 @@ class Api:
             "signature": "0x" + (signature[:64] + bytes([signature[64] + 27])).hex(),
         }
         return self.client.post(PROOF_PATH, json=body)
+
+    def current(self):
+        return self.client.get(CURRENT_PATH)
 
 
 Build = Callable[..., Api]
@@ -187,12 +191,120 @@ def test_a_rolled_back_unknown_commit_is_503_and_can_be_retried(api: Build, data
     assert _bound(retry.prove(issued)) == (1, "BIND")
 
 
+class _Time:
+    def __init__(self) -> None:
+        self.now = 500.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _limiter(time_source: _Time, *, requests: int = 1, entries: int = 2) -> InProcessWalletRateLimit:
+    return InProcessWalletRateLimit(
+        window=timedelta(seconds=60), max_requests=requests, max_entries=entries, monotonic=time_source
+    )
+
+
 def test_a_refused_rate_limit_writes_no_row(api: Build, database: Engine) -> None:  # noqa: F811
-    wallet = api(limiter=CountingLimiter(1))
+    wallet = api(limiter=_limiter(_Time()))
     wallet.issued()
 
-    _refused(wallet.challenge(), 429, "RATE_LIMITED")
+    response = wallet.challenge()
+
+    _refused(response, 429, "RATE_LIMITED")
+    assert "Retry-After" not in response.headers
     assert count(database, "wallet_challenges") == 1
+
+
+def test_limiter_bounds_hold_over_many_accounts_without_reopening_a_blocked_one(
+    api: Build,
+    database: Engine,  # noqa: F811
+) -> None:
+    time_source = _Time()
+    wallet = api(limiter=_limiter(time_source, requests=1, entries=2))
+    owner_id, second, third = wallet.who, new_user(database), new_user(database)
+    wallet.issued()
+    _refused(wallet.challenge(), 429, "RATE_LIMITED")  # the owner is blocked for this window
+
+    wallet.who = second
+    wallet.issued()  # the table now holds two live entries
+    wallet.who = third
+    _refused(wallet.challenge(), 429, "RATE_LIMITED")  # no room: refused, no live entry was evicted
+    wallet.who = owner_id
+    _refused(wallet.challenge(), 429, "RATE_LIMITED")  # pressure did not reopen the blocked account
+
+    assert count(database, "wallet_challenges") == 2
+    time_source.now += 60
+    assert wallet.challenge().status_code == 201  # only the end of the window reopens it
+
+
+def test_the_current_binding_is_read_from_the_database(api: Build, database: Engine) -> None:  # noqa: F811
+    wallet = api()
+    _refused(wallet.current(), 404, "NOT_FOUND")
+
+    assert _bound(wallet.prove(wallet.issued())) == (1, "BIND")
+    first = wallet.current()
+    assert first.status_code == 200, first.text
+    assert first.headers["Cache-Control"] == "no-store"
+    assert set(first.json()) == {"binding_id", "version", "address", "chain_id"}
+    assert (first.json()["version"], first.json()["address"], first.json()["chain_id"]) == (1, _address(KEY), CHAIN)
+
+    assert _bound(wallet.prove(wallet.issued(OTHER_KEY), OTHER_KEY)) == (2, "REBIND")
+    second = wallet.current().json()
+    assert (second["version"], second["address"]) == (2, _address(OTHER_KEY))
+    assert second["binding_id"] != first.json()["binding_id"]
+
+
+def test_another_account_reads_its_own_binding_only(api: Build, database: Engine) -> None:  # noqa: F811
+    wallet = api()
+    owner_id, stranger = wallet.who, new_user(database)
+    assert _bound(wallet.prove(wallet.issued())) == (1, "BIND")
+
+    wallet.who = stranger
+    response = wallet.current()
+    _refused(response, 404, "NOT_FOUND")
+    assert _address(KEY) not in response.text
+
+    wallet.who = owner_id
+    assert wallet.current().json()["address"] == _address(KEY)
+
+
+def test_after_an_unknown_commit_the_current_binding_is_the_authority(
+    api: Build,
+    database: Engine,  # noqa: F811
+) -> None:
+    lost, retry = api(_LostWithRollback), api()
+    issued = retry.issued()
+
+    _refused(lost.prove(issued), 503, "DEPENDENCY_UNAVAILABLE")
+    _refused(retry.current(), 404, "NOT_FOUND")  # the rollback is visible to the owner
+    assert _bound(retry.prove(issued)) == (1, "BIND")
+
+    committed = api(_LostAfterCommit)
+    other = committed.issued(OTHER_KEY)
+    assert _bound(committed.prove(other, OTHER_KEY)) == (2, "REBIND")
+    assert committed.current().json()["address"] == _address(OTHER_KEY)
+    # CONSUMED alone does not say which wallet is current: the read does
+    _refused(committed.prove(other, OTHER_KEY), 409, "WALLET_CHALLENGE_CONSUMED")
+    assert committed.current().json()["version"] == 2
+
+
+def test_the_current_binding_response_is_not_logged(
+    api: Build,
+    database: Engine,  # noqa: F811
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    wallet = api()
+    assert _bound(wallet.prove(wallet.issued())) == (1, "BIND")
+    caplog.set_level(logging.DEBUG)
+    caplog.clear()
+
+    response = wallet.current()
+
+    records = [repr(record.__dict__) for record in caplog.records if record.name.startswith("gpu_marketplace")]
+    assert response.status_code == 200
+    for text in records:
+        assert _address(KEY) not in text and response.json()["binding_id"] not in text
 
 
 def test_logs_and_refusals_carry_no_message_signature_or_address(

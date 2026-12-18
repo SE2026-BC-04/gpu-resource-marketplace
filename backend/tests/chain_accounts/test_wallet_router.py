@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import timedelta
 from collections.abc import Iterator
 from typing import Any
 from uuid import UUID, uuid4
@@ -18,21 +19,23 @@ from fastapi.testclient import TestClient
 from test_wallet_service import (
     ADDRESS,
     CONFIG,
+    OTHER_ADDRESS,
     OTHER_KEY,
     RECOVERY,
     Clock,
     StubWalletStore,
     _sign,
 )
-from wallet_doubles import CHALLENGE_PATH, PROOF_PATH, ContractTransport, CountingLimiter
+from wallet_doubles import CHALLENGE_PATH, CURRENT_PATH, PROOF_PATH, ContractTransport, CountingLimiter
 
-from gpu_marketplace.chain_accounts.ports import Binding, BindResult
+from gpu_marketplace.chain_accounts.ports import Binding, BindResult, CurrentBinding
 from gpu_marketplace.chain_accounts.siwe_v1 import ProofRefusal, to_eip55
 from gpu_marketplace.chain_accounts.wallet_router import (
     Refusal,
     WalletOperation,
     create_wallet_router,
 )
+from gpu_marketplace.chain_accounts.wallet_limiter import InProcessWalletRateLimit
 from gpu_marketplace.chain_accounts.wallet_service import ProofOutcome
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 
@@ -82,6 +85,11 @@ class Harness:
             "transport": ContractTransport(),
             "max_body_bytes": BODY_LIMIT,
         } | changes
+
+    def challenge_for(self, address: bytes) -> dict[str, str]:
+        response = self.client.post(CHALLENGE_PATH, json={"address": to_eip55(address)})
+        assert response.status_code == 201, response.text
+        return response.json()
 
     def challenge(self) -> dict[str, str]:
         response = self.client.post(CHALLENGE_PATH, json=WALLET)
@@ -356,6 +364,151 @@ def test_the_limiter_is_asked_per_account_and_operation() -> None:
 
         harness.principal = AuthenticatedPrincipal(user_id=uuid4(), role="WORKER")
         harness.challenge()
+
+
+def _bound(harness: Harness) -> dict[str, str]:
+    issued = harness.challenge()
+    assert harness.prove(issued, _sign(issued["message"])).status_code == 200
+    return issued
+
+
+@pytest.mark.parametrize("role", ["CLIENT", "WORKER"])
+def test_the_current_binding_is_the_owners_with_four_fields(harness: Harness, role: str) -> None:
+    harness.principal = AuthenticatedPrincipal(user_id=uuid4(), role=role)  # type: ignore[arg-type]
+    _bound(harness)
+
+    response = harness.client.get(CURRENT_PATH)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {"binding_id", "version", "address", "chain_id"}
+    assert (body["version"], body["address"], body["chain_id"]) == (1, to_eip55(ADDRESS), CONFIG.chain_id)
+    assert UUID(body["binding_id"]).version == 4
+    assert response.headers["Cache-Control"] == "no-store"
+    assert UUID(response.headers["X-Request-ID"]).version == 4
+    assert harness.store.calls[-1] == "read_binding"
+
+
+def test_there_is_no_current_binding_before_a_bind(harness: Harness) -> None:
+    _assert_error(harness.client.get(CURRENT_PATH), 404, "NOT_FOUND")
+
+
+def test_the_current_binding_follows_a_rebind(harness: Harness) -> None:
+    _bound(harness)
+    issued = harness.challenge_for(OTHER_ADDRESS)
+    assert harness.prove(issued, _sign(issued["message"], OTHER_KEY)).status_code == 200
+
+    body = harness.client.get(CURRENT_PATH).json()
+
+    assert (body["version"], body["address"]) == (2, to_eip55(OTHER_ADDRESS))
+
+
+def test_another_account_never_reads_the_current_binding_of_the_owner(harness: Harness) -> None:
+    _bound(harness)
+    harness.principal = AuthenticatedPrincipal(user_id=uuid4(), role="CLIENT")
+
+    response = harness.client.get(CURRENT_PATH)
+
+    _assert_error(response, 404, "NOT_FOUND")
+    assert to_eip55(ADDRESS) not in response.text
+
+
+def test_the_current_binding_needs_authentication_and_a_wallet_role(harness: Harness) -> None:
+    _bound(harness)
+    harness.auth_status = 401
+    _assert_error(harness.client.get(CURRENT_PATH), 401, "UNAUTHORIZED")
+    harness.auth_status = None
+    harness.principal = AuthenticatedPrincipal(user_id=harness.principal.user_id, role="ADMIN")
+    calls = list(harness.store.calls)
+
+    _assert_error(harness.client.get(CURRENT_PATH), 403, "FORBIDDEN")
+
+    assert harness.store.calls == calls
+
+
+def test_reading_the_current_binding_is_not_a_limited_operation(harness: Harness) -> None:
+    _bound(harness)
+    harness.limiter.answer = False
+    before = list(harness.limiter.calls)
+
+    assert harness.client.get(CURRENT_PATH).status_code == 200
+    assert harness.limiter.calls == before
+
+
+@pytest.mark.parametrize("fault", ["raises", "short_address", "wrong_type"])
+def test_a_failing_or_malformed_read_is_503_without_detail(harness: Harness, fault: str) -> None:
+    _bound(harness)
+    if fault == "raises":
+        harness.store.failures["read_binding"] = RuntimeError(MARKER)
+    elif fault == "short_address":
+        harness.store.bindings[harness.principal.user_id, CONFIG.chain_id] = CurrentBinding(uuid4(), b"\x01" * 19, 1)
+    else:
+        harness.store.bindings[harness.principal.user_id, CONFIG.chain_id] = "binding"  # type: ignore[assignment]
+
+    response = harness.client.get(CURRENT_PATH)
+
+    _assert_error(response, 503, "DEPENDENCY_UNAVAILABLE")
+    assert MARKER not in response.text
+
+
+def test_after_a_lost_commit_answer_the_binding_is_read_not_assumed(harness: Harness) -> None:
+    issued = harness.challenge()
+    harness.store.lost["consume_and_bind"] = "rolled_back"
+    _assert_error(harness.prove(issued, _sign(issued["message"])), 503, "DEPENDENCY_UNAVAILABLE")
+
+    _assert_error(harness.client.get(CURRENT_PATH), 404, "NOT_FOUND")  # nothing was written
+
+
+def test_the_in_process_limiter_answers_429_without_a_retry_hint_and_without_a_write() -> None:
+    harness, now = Harness(), [100.0]
+    limiter = InProcessWalletRateLimit(
+        window=timedelta(seconds=30), max_requests=1, max_entries=4, monotonic=lambda: now[0]
+    )
+    app = FastAPI()
+    app.include_router(create_wallet_router(**harness.arguments(rate_limit=limiter)))
+    with TestClient(app) as client:
+        harness.client = client
+        harness.challenge()
+
+        response = client.post(CHALLENGE_PATH, json=WALLET)
+
+        _assert_error(response, 429, "RATE_LIMITED")
+        assert "Retry-After" not in response.headers
+        assert harness.store.calls.count("issue_challenge") == 1
+        now[0] += 30
+        assert client.post(CHALLENGE_PATH, json=WALLET).status_code == 201
+
+
+def test_a_limiter_that_fails_closed_is_503_not_an_admission() -> None:
+    harness, now = Harness(), [100.0]
+    limiter = InProcessWalletRateLimit(
+        window=timedelta(seconds=30), max_requests=5, max_entries=4, monotonic=lambda: now[0]
+    )
+    app = FastAPI()
+    app.include_router(create_wallet_router(**harness.arguments(rate_limit=limiter)))
+    with TestClient(app) as client:
+        harness.client = client
+        harness.challenge()
+        now[0] -= 1  # a clock that goes backwards
+
+        _assert_error(client.post(CHALLENGE_PATH, json=WALLET), 503, "DEPENDENCY_UNAVAILABLE")
+        assert harness.store.calls.count("issue_challenge") == 1
+
+
+def test_the_current_path_must_be_under_the_public_base() -> None:
+    transport = ContractTransport()
+    transport.current_path = "/wallet/current"
+
+    with pytest.raises(ValueError):
+        create_wallet_router(**Harness().arguments(transport=transport))
+
+
+def test_a_transport_without_a_current_binding_renderer_is_refused() -> None:
+    class NoCurrent(ContractTransport):
+        render_current = None  # type: ignore[assignment]
+
+    with pytest.raises(TypeError):
+        create_wallet_router(**Harness().arguments(transport=NoCurrent()))
 
 
 def test_the_api_application_does_not_mount_the_wallet_router() -> None:
