@@ -92,8 +92,10 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0025_provider_registrations",
         "0026_b_admit_admission",
         "0027_settlement_obligation",
+        "0028_dispute_authority",
+        "0029_provider_quarantine_guard",
     )
-    assert script.get_heads() == ["0027_settlement_obligation"]
+    assert script.get_heads() == ["0029_provider_quarantine_guard"]
     graph = readiness.load_rollout_graph(script)
     assert graph is not None
     dispute = script.get_revision("0016_dispute_schema").module.RUNTIME_GRANTS
@@ -109,6 +111,8 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
     admission = script.get_revision("0026_b_admit_admission").module.RUNTIME_GRANTS
     assert admission == ()
     settlement = script.get_revision("0027_settlement_obligation").module.RUNTIME_GRANTS
+    authority = script.get_revision("0028_dispute_authority").module.RUNTIME_GRANTS
+    quarantine = script.get_revision("0029_provider_quarantine_guard").module.RUNTIME_GRANTS
     assert graph.descendants == {
         "0016_dispute_schema": dispute,
         "0017_admin_aggregate_grants": dispute + admin,
@@ -124,6 +128,21 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         + provider + admission,
         "0027_settlement_obligation": dispute + admin + receipt + storage + chain_index + wallet + relay + intent + listing
         + provider + admission + settlement,
+        "0028_dispute_authority": dispute
+        + admin
+        + receipt
+        + storage
+        + chain_index
+        + wallet
+        + relay
+        + intent
+        + listing
+        + provider
+        + admission
+        + settlement
+        + authority,
+        "0029_provider_quarantine_guard": dispute + admin + receipt + storage + chain_index + wallet + relay + intent
+        + listing + provider + admission + settlement + authority + quarantine,
     }
     assert script.get_revision("0016_dispute_schema").down_revision == PHASE2_ROLLOUT_REVISION
 
@@ -212,7 +231,47 @@ def test_the_provider_registration_fingerprints_match_the_reviewed_migration() -
     ):
         assert re.search(rf"\${tag}\$(.*?)\${tag}\$", statement, re.DOTALL).group(1) == bodies[name]
     assert {guard[2] for guard in readiness.PROVIDER_GUARDS} == set(bodies)
-    assert provider.APPROVED_HEADS == ("0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation")
+    assert provider.APPROVED_HEADS == ("0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard")
+
+
+def test_the_dispute_authority_fingerprints_match_the_reviewed_migration() -> None:
+    authority = repository_script().get_revision("0028_dispute_authority").module
+    bodies = {name: body for name, (_, body) in authority.BODIES.items()}
+
+    assert set(readiness.AUTHORITY_FINGERPRINTS) == set(bodies) == set(authority.FUNCTIONS)
+    for name, body in bodies.items():
+        assert "\\" not in body, name
+        assert readiness.AUTHORITY_FINGERPRINTS[name] == hashlib.sha256(body.encode("utf-8")).hexdigest(), name
+    # the SQL the migration runs carries exactly those bodies
+    for statement, (name, (tag, _)) in zip(authority.FUNCTION_SQL, authority.BODIES.items(), strict=True):
+        assert re.search(rf"\${tag}\$(.*?)\${tag}\$", statement, re.DOTALL).group(1) == bodies[name]
+    # the four triggers the migration creates are exactly the four the probe expects
+    expected = {(table, trigger, function) for table, trigger, function, _ in authority.GUARD_DEFINITIONS}
+    pinned = {(guard[0], guard[1], guard[2]) for guard in readiness.AUTHORITY_GUARDS + readiness.AUTHORITY_DISPUTE_GUARDS}
+    assert expected == pinned
+
+
+def test_the_quarantine_guard_fingerprint_is_the_0025_body_with_the_one_added_condition() -> None:
+    script = repository_script()
+    provider = script.get_revision("0025_provider_registrations").module
+    quarantine = script.get_revision("0029_provider_quarantine_guard").module
+    body = quarantine.new_body(provider.PROVIDER_BODY)
+
+    assert set(readiness.PROVIDER_QUARANTINE_FINGERPRINTS) == {"fn_provider_registrations_guard"}
+    assert (
+        readiness.PROVIDER_QUARANTINE_FINGERPRINTS["fn_provider_registrations_guard"]
+        == hashlib.sha256(body.encode("utf-8")).hexdigest()
+    )
+    # the 0025 pin is unchanged, so a database at 0025 and one at 0029 are told apart
+    assert (
+        readiness.PROVIDER_FINGERPRINTS["fn_provider_registrations_guard"]
+        == hashlib.sha256(provider.PROVIDER_BODY.encode("utf-8")).hexdigest()
+    )
+    assert body != provider.PROVIDER_BODY and body.count("a.quarantine_reason IS NULL") == 1
+    assert body.replace("\n                    AND a.quarantine_reason IS NULL", "") == provider.PROVIDER_BODY
+    assert quarantine.RUNTIME_GRANTS == (("gpm_manager_rw", "SELECT", "chain_actions", ("quarantine_reason",)),)
+    assert quarantine.down_revision == "0028_dispute_authority"
+    assert quarantine.APPROVED_HEADS == ("0029_provider_quarantine_guard",)
 
 
 def test_the_pinned_recovery_function_fingerprints_match_the_reviewed_migration() -> None:
@@ -434,7 +493,8 @@ def test_the_settlement_fingerprints_match_the_reviewed_migration() -> None:
     migration = repository_script().get_revision("0027_settlement_obligation").module
     body = re.search(r"\$settle\$(.*?)\$settle\$", migration.FUNCTION_SQL, re.DOTALL).group(1)
     assert readiness.SETTLEMENT_BACKSTOP_FINGERPRINT == hashlib.sha256(body.encode("utf-8")).hexdigest()
-    assert migration.down_revision == "0026_b_admit_admission" and migration.APPROVED_HEADS == (migration.revision,)
+    assert migration.down_revision == "0026_b_admit_admission"
+    assert migration.APPROVED_HEADS == (migration.revision, "0028_dispute_authority", "0029_provider_quarantine_guard")
     assert (readiness.SETTLEMENT_FUNCTION_NAME, readiness.SETTLEMENT_TRIGGER_NAME, readiness.SETTLEMENT_POLICY_NAME) == (
         migration.FUNCTION, migration.TRIGGER, migration.POLICY,
     )
