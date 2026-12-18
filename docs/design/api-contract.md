@@ -1,6 +1,6 @@
 # GPU Resource Marketplace - API Contract Design
 
-**Document version:** v0.10 — owner-approved Listings request-body bounds (`CR-GPU-004-BODY-01`, §14.6), added on top of v0.9 Auth bounds; Markdown design record<br>
+**Document version:** v0.11 — adds the Phase 3 C-WALLET public wire (`DEC-P3-CWALLET-HTTP-01`, §14.7) on top of v0.10 Listings request-body bounds (`CR-GPU-004-BODY-01`, §14.6); Markdown design record<br>
 **Date:** 2026-10-25<br>
 **Status:** **APPROVED_DESIGN** for the described API routes/DTOs, the 100 API contract-test IDs, and the owner-approved scope of `API-OPEN-01`, `API-OPEN-02`, and `API-OPEN-06` (2026-10-18). The additional JWT claim/header profile, fractional NumericDate representation and login-normalization repertoire were **owner-approved as `DEC-P1-03` on 2026-10-21** (recorded in [Phase 1 §6](../architecture/phases/phase1_project_foundation.md)) and are synchronized in §§4.5 and 14.3. The L2 change `CR-GPU-003-UNICODE-01` (rejection of U+0000 and surrogate code points in `login_name`, safe Unicode password handling) was **owner-approved on 2026-10-24** ([#16](https://github.com/SE2026-BC-04/gpu-resource-marketplace/issues/16)) and is recorded in §§4.2, 4.5, 6 and 14.4. The Auth request-body bounds and the `D-C1`/`D-C2` error decisions directed by the team lead in the PR #23 review (2026-10-24) are recorded in §§3.3, 4.2–4.4, 6 and 14.5; they become approved with the L2 review of PR #23. ADR-008 Option B is **ACCEPTED** (2026-10-18). All implementation/API/database tests remain `NOT_RUN`; this document makes no claim that application code or migrations exist.
 **Target repository path:** `docs/design/api-contract.md`  
@@ -48,6 +48,7 @@ Define a reviewable API interface against the **approved 18-table Database Desig
 | Client Jobs and cancellation | Public API | Backend API / Jobs | **APPROVED_DESIGN** in Section 8 |
 | Signed Result viewing | Public read-only API | Backend API / Results | **APPROVED_DESIGN** in Section 9 |
 | Disputes and decisions | Public API and Manager-internal work | Backend API / Disputes; Manager adjudicates | **APPROVED_DESIGN** in Section 10 |
+| Wallet challenge, proof and current binding (Phase 3) | Public API | Backend API / C-WALLET | Wire approved by `DEC-P3-CWALLET-HTTP-01` (§14.7); router **not mounted**, activation HOLD |
 | Worker Reputation / dashboards | Public read-only API | Backend API / Reporting | **APPROVED_DESIGN** in Sections 11-12 |
 | Manager -> Simulator dispatch | Internal HTTP | Manager sends; Simulator receives | ADR-003/005 accepted; **APPROVED_DESIGN** wire DTO and exact `simulation_input` allowlist in Section 13 |
 | Simulator -> API signed callback | Internal HTTP | Simulator sends; API durably stores Inbox | ADR-003/004/005 accepted; **APPROVED_DESIGN** wire DTO in Section 13 |
@@ -964,6 +965,56 @@ A reverse-proxy or server-wide request-size limit is useful as an additional def
 
 Reuse reviewed bounded-reader/strict-parser helpers where appropriate; the Listings byte limit is independently specified even though it matches Login today. No new API test ID is introduced: extend the existing POST/PATCH/common oracles above. Actual tests must identify their code HEAD and distinguish HTTP/persistence doubles from real PostgreSQL, audit, races and browser E2E. R1–R4 and the final human review gate remain open until their own evidence/actions are accepted.
 
+### 14.7. Phase 3 C-WALLET public wire (`DEC-P3-CWALLET-HTTP-01`)
+
+Source: [#325 decision](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/325#issuecomment-7811006055) accepting the proposal in comment 7807550253, (a) to (c) and decisions 1 to 9. This section is the normative wire for the wallet routes; the signed text, verification and rebind rules stay in C-ABI `SIGNING.md` section 2. It is **a contract decision, not merge approval**: the router is not mounted, the pull request stays Draft and the values in the last table are `PENDING_PARAMS`.
+
+**Routes.** Bearer user JWT; roles `CLIENT` and `WORKER`; `ADMIN` gets `403 FORBIDDEN`. Every response, success or error, carries `X-Request-ID` and `Cache-Control: no-store`. A `401` is `UNAUTHORIZED` with `WWW-Authenticate: Bearer`.
+
+| Method and path | Request | Success |
+|---|---|---|
+| `POST /api/v1/wallet/challenges` | `{"address"}`: exact EIP-55 spelling of a non-zero address | `201` `{"challenge_id","message","expires_at"}`: `message` is the ERC-4361 text to sign with `personal_sign` (it has line feeds); `expires_at` is UTC with six fractional digits and equals the message's `Expiration Time` (the text states milliseconds, so the last three digits are `000`) |
+| `POST /api/v1/wallet/bindings` | `{"challenge_id","message","signature"}`: lowercase hyphenated UUIDv4, the issued `message` byte for byte, `0x` and 130 hex characters (`r \|\| s \|\| v`, `v` 27 or 28) | `200` `{"binding_id","version","purpose"}`, `purpose` `BIND` or `REBIND` |
+| `GET /api/v1/wallet/bindings/current` | none; the owner is the principal, no identifier is accepted | `200` `{"binding_id","version","address","chain_id"}` with the ACTIVE binding, `address` in EIP-55 spelling; `404 NOT_FOUND` when the account has none |
+
+The server chooses `BIND` or `REBIND` from the current binding; no request has a purpose field. DTOs are strict: an unknown field is `400 UNKNOWN_FIELD`; a missing field, a wrong type or format is `422 VALIDATION_ERROR`. The `message` is compared and signed as received: it is never trimmed, normalized or re-encoded. The read has no body and no limiter operation, and reads the canonical store port (`read_binding`); there is no second repository.
+
+**Refusals.** Envelope as §3.3. Messages are fixed public text.
+
+| Condition | Status | Code |
+|---|---|---|
+| Not an object, wrong media type, bad UTF-8 or JSON, duplicate key, constant, nesting over 8 | `400` / `422` | `INVALID_JSON` (not an object: `VALIDATION_ERROR`) |
+| Body over the configured limit | `413` | `PAYLOAD_TOO_LARGE` |
+| Unknown challenge, another account's, account not active, or issued for another chain, domain or URI | `404` | `WALLET_CHALLENGE_NOT_FOUND` |
+| Challenge already used | `409` | `WALLET_CHALLENGE_CONSUMED` |
+| Challenge expired (service clock or database clock) | `409` | `WALLET_CHALLENGE_EXPIRED` |
+| Binding changed since the challenge, or purpose no longer fits | `409` | `WALLET_BINDING_STALE` |
+| Address already actively bound to another account (reached only after a valid signature from that address) | `409` | `WALLET_ADDRESS_IN_USE` |
+| Message differs, signature form, `v`, scalar, high `s`, recovery failure or signer mismatch | `422` | `WALLET_PROOF_INVALID` (one code and one message for all of them) |
+| Per-account, per-operation limit | `429` | `RATE_LIMITED`; **no** `Retry-After` header |
+| Store unavailable, result unknown, limiter fault or limiter clock fault | `503` | `DEPENDENCY_UNAVAILABLE` |
+| Any other fault | `500` | `INTERNAL_ERROR` |
+
+Order of checks: authentication, role, rate limit, media type, body size, JSON, object shape, DTO, service. A proof refusal consumes nothing and is never `401`, so a client does not read it as an expired session. There is no attempt counter.
+
+**After an ambiguous proof answer.** After `503`, or a lost response, a client reads `GET /api/v1/wallet/bindings/current`. `WALLET_CHALLENGE_CONSUMED` alone does not show that the intended wallet is the current one (another request may have changed the binding since). There is no automatic rebind: a new challenge is a new user action.
+
+**Rate limit (decision 7, R2).** A bounded in-process counter per account and operation (`CHALLENGE`, `PROOF`), implemented by `InProcessWalletRateLimit`. It is explicitly **not a distributed quota**: each API process counts alone and a restart resets it, so with N replicas an account can reach N times the count. A shared quota (R3) is a separate change-control item. The table holds at most a configured number of keys. An entry is evicted only after its window has ended; when the table is full of live windows a new key is refused with `429` and nothing is evicted, so memory pressure never reopens a blocked account. A limiter fault, a clock that goes backwards and a malformed answer fail closed as `503`.
+
+**Activation (decision 8).** The router is built only with explicit configuration, none of it defaulted in code, and a missing or invalid value refuses to build it. The values are `PENDING_PARAMS` until the deployment configuration is approved; tests use explicit test values only.
+
+| Parameter | Where it is given | Status |
+|---|---|---|
+| Challenge lifetime | `WalletConfig.challenge_ttl` | `PENDING_PARAMS` (SIGNING 2.1 names 5 minutes as a candidate, not adopted) |
+| SIWE domain | `WalletConfig.domain` | `PENDING_PARAMS` |
+| URI | `WalletConfig.uri` | `PENDING_PARAMS` |
+| Statement text | `STATEMENT_V1` | `PENDING_PARAMS` (marked PROPOSED) |
+| Request body limit | `max_body_bytes` | `PENDING_PARAMS`; must fit a proof request |
+| Limiter window, count and table size | `InProcessWalletRateLimit(window, max_requests, max_entries)` | `PENDING_PARAMS` |
+| Chain ID | `WalletConfig.chain_id`, from the deployment manifest | deployment configuration |
+
+Native PostgreSQL route tests (cross-account, replay, expiry, stale version, unknown commit, limiter bounds, redaction) are recorded in the pull request, not here; this section claims no `PASS` for them.
+
 ## 15. Traceability: API contract → requirements → storage/transactions → test evidence
 
 | Requirements / policy | API section(s) | Owning database/transaction | Proposed validation |
@@ -975,6 +1026,7 @@ Reuse reviewed bounded-reader/strict-parser helpers where appropriate; the Listi
 | FR-DP-01..03; ADR-006 | §10 Disputes | `disputes`, `simulation_references`, `retention_exceptions`; TX-DISPUTE/RETENTION | `API-DSP-01..12`, DAT, DBTX |
 | FR-RP-01/02 | §11 Reputation | `job_reputation_contributions`, lifetime aggregates; TX-FINALIZE/RESOLVE | `API-REP-01..05`, SEC, REL |
 | FR-DB-01/02 | §12 Dashboard | Read-only role-filtered projections; `audit_events` separate TTL | `API-DASH-01..09`, OBS |
+| Phase 3 C-WALLET (`DEC-P3-CWALLET-HTTP-01`) | §14.7 | `wallet_challenges`, `wallet_bindings` (0021); C-ABI SIGNING 2 | `backend/tests/chain_accounts/test_wallet_{transport,limiter,router}.py`; `backend/tests/test_wallet_router_postgres.py` |
 | NFR-R01..08, S01..07 | §3, §13-14 | Protected DB transactions & service auth; no direct Simulator DB | `API-COM-01..08`, COM, AUTH, DBTX |
 | NFR-P01..05, QA-PER/SCA | §7/8/12 read+submit routes | ADR-007 fixed 736 VU configuration | `PER-01..06`, `SCA-01..06`, `LDCFG-01..09` (all `NOT_RUN`) |
 
@@ -992,6 +1044,7 @@ Reuse reviewed bounded-reader/strict-parser helpers where appropriate; the Listi
 | Auth request-body bounds; `D-C1`, `D-C2` | **Owner-directed in the PR #23 review (2026-10-24)**; recorded in §§3.3, 4.2–4.4, 6 and 14.5 at v0.9; approved with the L2 review of PR #23; route tests with test doubles only |
 | Listings request-body bounds | **APPROVED_FOR_IMPLEMENTATION**, `CR-GPU-004-BODY-01` (§14.6), 16,384 bytes / depth 8, Auth/WORKER-before-body; atomic L2 design+implementation in #17, required final human reviews/integration gates unchanged |
 | ADR-008 technology stack | **ACCEPTED (2026-10-18)** in its own ADR; no implementation/test evidence |
+| Phase 3 C-WALLET public wire | **APPROVED** `DEC-P3-CWALLET-HTTP-01` (#325, 2026-12-17), recorded in §14.7; router not mounted, activation HOLD, values `PENDING_PARAMS` |
 | Actual API code, DB migrations, test runners, benchmarks | **NOT_STARTED / NOT_RUN**; this document records design only |
 
 **Handoff:** `API-OPEN-01/02/06` are resolved at the owner-approved scope in §14.2, and the extra Auth profile details in §§4.5 and 14.3 are resolved by `DEC-P1-03`; `CR-GPU-003-UNICODE-01` (§14.4) adds the approved NUL/surrogate validation. Any implementation must follow a separately authorized coding slice and the normal branch/PR gates. This document approval validates design text, not executable behavior or measured performance.

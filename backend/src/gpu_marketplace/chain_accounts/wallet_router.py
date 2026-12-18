@@ -5,8 +5,12 @@ read-only), the error envelope and headers and the generic codes of API Contract
 service calls of C-ABI ``SIGNING.md`` section 2.
 
 What they do not fix is required from the composition, with no default and no value in this package:
-``WalletTransport`` (paths, DTOs, success statuses, refusal codes; approved in DEC-P3-CWALLET-HTTP-01, not implemented
-here) and ``WalletRateLimit`` (PENDING_PARAMS for its numbers). Lifetime, domain, URI, chain and body limit are arguments too.
+``WalletTransport`` (``wallet_transport.WalletHttpTransport`` is the one of DEC-P3-CWALLET-HTTP-01) and
+``WalletRateLimit`` (``wallet_limiter.InProcessWalletRateLimit`` is its R2 implementation; every number is PENDING_PARAMS).
+Lifetime, domain, URI, chain and body limit are arguments too.
+
+Three routes: issue a challenge, prove and bind, and read the current binding of the principal. The read has no body and
+no limiter operation; the owner is the principal, so no identifier of another account can be asked for.
 
 A log record holds the server request id only: never a body, message, signature or exception.
 """
@@ -25,7 +29,7 @@ from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from gpu_marketplace.chain_accounts.ports import BindResult, IssuedChallenge, WalletStore
+from gpu_marketplace.chain_accounts.ports import BindResult, CurrentBinding, IssuedChallenge, WalletStore
 from gpu_marketplace.chain_accounts.siwe_v1 import AddressRecovery, ProofRefusal
 from gpu_marketplace.chain_accounts.wallet_service import (
     ProofOutcome,
@@ -80,6 +84,7 @@ class WalletTransport(Protocol):
 
     challenge_path: str
     proof_path: str
+    current_path: str
     challenge_status: int
     bound_status: int
     unauthenticated_code: str  # API groups differ on this code and none is named for wallets
@@ -93,6 +98,8 @@ class WalletTransport(Protocol):
     def render_challenge(self, issued: IssuedChallenge) -> dict[str, Any]: ...
 
     def render_bound(self, outcome: ProofOutcome) -> dict[str, Any]: ...
+
+    def render_current(self, binding: CurrentBinding, chain_id: int) -> dict[str, Any]: ...
 
     def refuse_outcome(self, status: BindResult | ProofRefusal) -> Refusal:
         """Every status except ``BOUND``."""
@@ -140,6 +147,7 @@ def _error(request_id: str, refusal: Refusal, extra: dict[str, str] | None = Non
     )
 
 
+_NOT_FOUND = Refusal(404, "NOT_FOUND", "Resource not found.")
 _FORBIDDEN = Refusal(403, "FORBIDDEN", "This operation is not permitted.")
 _INVALID_JSON = Refusal(400, "INVALID_JSON", "The request body is not valid JSON.")
 _TOO_LARGE = Refusal(413, "PAYLOAD_TOO_LARGE", "The request body is too large.")
@@ -186,10 +194,12 @@ def create_wallet_router(
     transport: WalletTransport,
     max_body_bytes: int,
 ) -> APIRouter:
-    """Build the two wallet routes. Mounting them needs an approved transport, limiter and configuration."""
+    """Build the three wallet routes. Mounting them needs the approved limiter numbers and configuration."""
     if type(max_body_bytes) is not int or max_body_bytes <= 0:
         raise ValueError("max_body_bytes must be a positive integer")
-    for path in (transport.challenge_path, transport.proof_path):
+    if not callable(getattr(transport, "render_current", None)):
+        raise TypeError("the transport has no renderer for the current binding")
+    for path in (transport.challenge_path, transport.proof_path, transport.current_path):
         if not path.startswith(_PUBLIC_BASE):
             raise ValueError("wallet paths must be under the public API base")
     for status in (*(result for result in BindResult if result is not BindResult.BOUND), *ProofRefusal):
@@ -258,5 +268,16 @@ def create_wallet_router(
             status_code=transport.bound_status,
             headers=_headers(_request_id(request)),
         )
+
+    @router.get(transport.current_path)
+    async def current_binding(
+        request: Request, principal: Annotated[AuthenticatedPrincipal, Depends(principal_dependency)]
+    ) -> JSONResponse:
+        if principal.role not in _WALLET_ROLES:
+            raise WalletRequestRefused(_FORBIDDEN)
+        binding = await run_in_threadpool(service.current_binding, principal.user_id)
+        if binding is None:
+            raise WalletRequestRefused(_NOT_FOUND)
+        return JSONResponse(transport.render_current(binding, config.chain_id), headers=_headers(_request_id(request)))
 
     return router

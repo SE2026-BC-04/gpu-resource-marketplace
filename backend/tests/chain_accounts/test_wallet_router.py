@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import timedelta
 from collections.abc import Iterator
+from datetime import timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -30,12 +30,12 @@ from wallet_doubles import CHALLENGE_PATH, CURRENT_PATH, PROOF_PATH, ContractTra
 
 from gpu_marketplace.chain_accounts.ports import Binding, BindResult, CurrentBinding
 from gpu_marketplace.chain_accounts.siwe_v1 import ProofRefusal, to_eip55
+from gpu_marketplace.chain_accounts.wallet_limiter import InProcessWalletRateLimit
 from gpu_marketplace.chain_accounts.wallet_router import (
     Refusal,
     WalletOperation,
     create_wallet_router,
 )
-from gpu_marketplace.chain_accounts.wallet_limiter import InProcessWalletRateLimit
 from gpu_marketplace.chain_accounts.wallet_service import ProofOutcome
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 

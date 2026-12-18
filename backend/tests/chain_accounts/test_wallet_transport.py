@@ -169,10 +169,12 @@ def test_every_outcome_has_the_approved_status_and_code(status: BindResult | Pro
 
 
 def test_every_proof_refusal_is_mapped_and_all_bad_proofs_share_one_public_message() -> None:
-    mapped = {status: TRANSPORT.refuse_outcome(status) for status in (*ProofRefusal, *BindResult) if status is not BindResult.BOUND}
-    invalid = {
-        refusal.message for status, refusal in mapped.items() if refusal.code == "WALLET_PROOF_INVALID"
+    mapped = {
+        status: TRANSPORT.refuse_outcome(status)
+        for status in (*ProofRefusal, *BindResult)
+        if status is not BindResult.BOUND
     }
+    invalid = {refusal.message for status, refusal in mapped.items() if refusal.code == "WALLET_PROOF_INVALID"}
 
     assert all(isinstance(refusal, Refusal) for refusal in mapped.values())
     assert len(invalid) == 1  # the response never tells which check failed

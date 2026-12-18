@@ -21,6 +21,7 @@ from gpu_marketplace.chain_accounts.ports import (
     BindResult,
     ChallengePurpose,
     ChallengeState,
+    CurrentBinding,
     IssuedChallenge,
     NewChallenge,
     StoredChallenge,
@@ -174,6 +175,26 @@ class WalletService:
 
         _checked(isinstance(issued, IssuedChallenge) and _NONCE_LINE.findall(issued.message) == [nonce])
         return issued
+
+    def current_binding(self, user_id: UUID) -> CurrentBinding | None:
+        """The ACTIVE binding of the account on the configured chain, read from the store; ``None`` if it has none.
+
+        Raises ``WalletUnavailable`` when the store fails and ``WalletStoreConflict`` when its answer cannot be true.
+        """
+        require(isinstance(user_id, UUID), "user_id")
+        found = _call(lambda: self._wallets.read_binding(user_id, self._config.chain_id))
+        if found is None:
+            return None
+        _checked(
+            isinstance(found, CurrentBinding)
+            and isinstance(found.binding_id, UUID)
+            and type(found.address) is bytes
+            and len(found.address) == 20
+            and any(found.address)
+            and type(found.version) is int
+            and found.version >= 1
+        )
+        return found
 
     def prove_and_bind(self, user_id: UUID, challenge_id: UUID, message: str, signature: bytes) -> ProofOutcome:
         """Bind the challenged wallet if ``signature`` proves it over the stored ``message``.

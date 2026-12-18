@@ -1,6 +1,7 @@
 /**
- * Wallet challenge and proof DTOs of DEC-P3-CWALLET-HTTP-01 (#325). Types only: the API does not mount these routes
- * yet, so nothing here calls it. Errors use the shared `{ error: { code, message, request_id } }` envelope.
+ * Wallet challenge, proof and current-binding DTOs of DEC-P3-CWALLET-HTTP-01 (#325). Types only: the API does not
+ * mount these routes yet, so nothing here calls it. Errors use the shared `{ error: { code, message, request_id } }`
+ * envelope.
  */
 
 export interface WalletChallengeRequest {
@@ -29,8 +30,22 @@ export interface WalletProofResponse {
   purpose: "BIND" | "REBIND";
 }
 
+/**
+ * `GET /api/v1/wallet/bindings/current`: the caller's own ACTIVE binding. `404 NOT_FOUND` when there is none.
+ * After a proof whose answer is lost or ambiguous (`503`), read this: `WALLET_CHALLENGE_CONSUMED` alone does not say
+ * that the intended wallet is the current one.
+ */
+export interface WalletCurrentBindingResponse {
+  binding_id: string;
+  version: number;
+  /** EIP-55 spelling. */
+  address: string;
+  chain_id: number;
+}
+
 export type WalletErrorCode =
   | "UNAUTHORIZED"
+  | "NOT_FOUND"
   | "FORBIDDEN"
   | "INVALID_JSON"
   | "UNKNOWN_FIELD"
