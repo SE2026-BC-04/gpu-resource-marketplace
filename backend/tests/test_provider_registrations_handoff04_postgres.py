@@ -54,7 +54,14 @@ CLEAR = (
 )
 
 
-def close_action(scene: Scene, action_id: bytes, *, state: str = "NOT_APPLICABLE", code: str | None = "PROVIDER_VERSION_PASSED") -> None:
+def close_action(
+    scene: Scene,
+    action_id: bytes,
+    *,
+    state: str = "NOT_APPLICABLE",
+    code: str | None = "PROVIDER_VERSION_PASSED",
+    quarantine: str | None = None,
+) -> None:
     """The relay's close of one action, as a fixture: a verified close block at the current head."""
     conflict = state == "CONFLICT"
     with scene.owner.begin() as connection:
@@ -72,7 +79,7 @@ def close_action(scene: Scene, action_id: bytes, *, state: str = "NOT_APPLICABLE
                 "n": scene.head,
                 "hash": h(scene.head),
                 "digest": h(0xEEEE) if conflict else b"\x00" * 32,
-                "quarantine": "TEST_CONFLICT" if conflict else None,
+                "quarantine": "TEST_CONFLICT" if conflict else quarantine,  # the reason of a quarantined action is kept
                 "action": action_id,
             },
         )
