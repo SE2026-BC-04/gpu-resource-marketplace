@@ -25,5 +25,7 @@ export function fakeApi(): ListingsApi {
     patch: vi.fn(async (id, input) => sample({ id, ...input })),
     pause: vi.fn(async id => sample({ id, status: "PAUSED", accepting_jobs: false })),
     resume: vi.fn(async id => sample({ id, status: "ACTIVE", accepting_jobs: true })),
+    readFundedPrice: vi.fn(async () => ({ listing_version: "1", price_version: "1", price_per_gpu_second_base_units: null })),
+    setFundedPrice: vi.fn(async (_id, _version, price) => ({ listing_version: "2", price_version: "2", price_per_gpu_second_base_units: price })),
   };
 }
