@@ -1,10 +1,6 @@
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 import logging
-import hashlib
-import hmac
-
-import rfc8785
 import time
 from typing import Any
 from uuid import uuid4
@@ -15,9 +11,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from gpu_marketplace.api.deployment_context import FundedPriceAuthorization, ValidatedDeploymentContext
-from gpu_marketplace.common.a_rpc_chain_verifier import _thaw
-from gpu_marketplace.common.a_rpc_manifest import ManifestValidationResult
+from gpu_marketplace.api.deployment_context import ValidatedDeploymentContext, validated_funded_cap
 from gpu_marketplace.common.config import Settings
 from gpu_marketplace.common.database import authentication_schema_is_ready, create_engine, database_is_ready
 from gpu_marketplace.common.logging import configure_logging
@@ -59,33 +53,6 @@ from gpu_marketplace.result_ingress.callback_router import make_callback_router
 from gpu_marketplace.workers import create_worker_reputation_router
 
 logger = logging.getLogger(__name__)
-
-
-def _validated_funded_cap(context: ValidatedDeploymentContext | None) -> str | None:
-    if type(context) is not ValidatedDeploymentContext:
-        return None
-    if type(context.validation) is not ManifestValidationResult:
-        return None
-    manifest = context.validation.manifest
-    try:
-        cap = manifest["config"]["token"]["supplyCapBaseUnits"]
-        deployment_id = manifest["deploymentId"]
-        digest = hashlib.sha256(rfc8785.dumps(_thaw(manifest))).hexdigest()
-    except (KeyError, TypeError, ValueError):
-        return None
-    authorization = context.authorization
-    if (
-        context.validation.readiness.value == "never-ready"
-        or type(authorization) is not FundedPriceAuthorization
-        or authorization.purpose != "funded-listing-price-cap"
-        or cap != context.funded_token_cap_base_units
-        or deployment_id.lower() != context.deployment_id.lower()
-        or not hmac.compare_digest(digest, context.manifest_sha256)
-        or authorization.deployment_id.lower() != deployment_id.lower()
-        or not hmac.compare_digest(digest, authorization.manifest_sha256)
-    ):
-        return None
-    return cap
 
 
 def create_app(
@@ -164,7 +131,7 @@ def create_app(
             resolved_settings.listing_cursor_secret.get_secret_value().encode("utf-8")
         ),
         audit_writer=audit_writer,
-        funded_token_cap_base_units=_validated_funded_cap(deployment_manifest_context),
+        funded_token_cap_base_units=validated_funded_cap(deployment_manifest_context),
     )
     jobs_read_service = JobsReadService(
         reader=PostgresJobReader(account_sessions),
