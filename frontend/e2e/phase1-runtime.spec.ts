@@ -84,6 +84,27 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   await expect(listingCard).toContainText("Unavailable to shoppers");
   await expect(listingCard).toContainText("Not confirmed");
 
+  // Exercise the real owner read and the inert funded write against PostgreSQL.
+  const fundedPath = `/api/v1/gpu-listings/${listing.id}/funded-price`;
+  const fundedRead = page.waitForResponse(response =>
+    response.request().method() === "GET" && new URL(response.url()).pathname === fundedPath);
+  await listingCard.getByRole("button", { name: "Funded price" }).click();
+  expect((await fundedRead).status()).toBe(200);
+  const fundedEditor = page.getByRole("region", { name: "Funded price editor" });
+  await expect(fundedEditor).toContainText("Listing version: 1");
+  await fundedEditor.getByLabel("Price per GPU second (base units)").fill("7");
+  const fundedWrite = page.waitForResponse(response =>
+    response.request().method() === "PATCH" && new URL(response.url()).pathname === fundedPath);
+  const fundedReadback = page.waitForResponse(response =>
+    response.request().method() === "GET" && new URL(response.url()).pathname === fundedPath);
+  await fundedEditor.getByRole("button", { name: "Set price" }).click();
+  expect((await fundedWrite).status()).toBe(503);
+  const readback = await fundedReadback;
+  expect(readback.status()).toBe(200);
+  expect(await readback.json()).toMatchObject({ price_per_gpu_second_base_units: null, listing_version: "1", price_version: "1" });
+  await expect(fundedEditor.getByRole("alert")).toContainText("Current stored values were reloaded");
+  await fundedEditor.getByRole("button", { name: "Close", exact: true }).click();
+
   // D-ACC/U01 preparation: exercise the real Provider Listing at mobile widths.
   // These are viewport/touch/browser assertions, not funded Quote acceptance.
   for (const width of [390, 320]) {

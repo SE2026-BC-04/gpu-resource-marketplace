@@ -66,6 +66,8 @@ function listingsApi(list: ListingsApi["list"]): ListingsApi {
     patch: vi.fn(),
     pause: vi.fn(),
     resume: vi.fn(),
+    readFundedPrice: vi.fn(),
+    setFundedPrice: vi.fn(),
   };
 }
 
