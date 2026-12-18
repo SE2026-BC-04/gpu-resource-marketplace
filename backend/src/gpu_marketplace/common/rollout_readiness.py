@@ -48,7 +48,7 @@ PHASE2_ROLLOUT_REVISION = "0015_job_purge"
 # Approved descendants of the Phase 2 pin. The pin and the Phase 2 matrix stay as they are: a descendant is accepted
 # only by its exact id, in an unbroken chain from the pin, and adds the ``RUNTIME_GRANTS`` of the chain so far (TV2 owner
 # decision for B-DIS-SCHEMA, 2026-12-09). Nothing here lets a later revision in without review.
-APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard")
+APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard", "0030_c_faucet_store")
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
@@ -142,6 +142,8 @@ CONDITIONAL_GUARDS = frozenset(
         "trg_escrow_intents_guard_decision",
         "trg_escrow_intents_admitted_consistency",
         "trg_jobs_funded_consistency",
+        "trg_chain_actions_settle_backstop",
+        "ctrg_chain_actions_mint_claim_reserved",
     }
 )  # BEFORE UPDATE ... WHEN (...)
 # The guards that exist only from the approved descendant 0025 (B04B-P provider registration projection).
@@ -173,6 +175,18 @@ PROVIDER_QUARANTINE_REVISION = "0029_provider_quarantine_guard"
 PROVIDER_QUARANTINE_FINGERPRINTS = {
     "fn_provider_registrations_guard": "dc1cde7888285272685e47669dcf96a30bd64c4e962d19547814d0342ef88088",
 }
+# Revision 0030's claim guard and the deferred orphan check. The deferred trigger is on chain_actions, whose unrelated
+# relay/settlement triggers are validated by their own owners; its targeted check below pins only this named trigger.
+FAUCET_REVISION = "0030_c_faucet_store"
+FAUCET_GUARDS = (
+    ("faucet_claims", "trg_faucet_claims_guard", "fn_faucet_claims_guard", "INSERT_UPDATE"),
+    ("chain_actions", "ctrg_chain_actions_mint_claim_reserved", "fn_chain_actions_mint_claim_reserved", "DEFERRED_INSERT"),
+)
+FAUCET_FINGERPRINTS = {
+    "fn_faucet_claims_guard": "5a2f5245109735773af304ac35f163b7cebeb88935cdf82c45131a201fc955b8",
+    "fn_chain_actions_mint_claim_reserved": "6d12b5316645a827e7517b5730ad9e34013afe74904b6eeb7385b4426935900d",
+}
+FAUCET_RESERVED_PREDICATE = "new.kind = 'mint_claim'"
 LISTING_VERSION_FINGERPRINTS = {
     "fn_gpu_listings_versions": "c51511f5a9d016dc6243330bc88d298a90b919f22f543fd83f2ee1dade715520",
     "fn_escrow_intents_guard_listing": "330074dd2472b0f9ca4fa0fe27b84fbc0ba533fdcdc4d9177289d658fe4b5a91",
@@ -305,6 +319,12 @@ class ProblemCode(StrEnum):
     PROVIDER_CONSTRAINT_MISSING = "PROVIDER_CONSTRAINT_MISSING"
     PROVIDER_CONSTRAINT_SHAPE = "PROVIDER_CONSTRAINT_SHAPE"
     PROVIDER_INDEX_SHAPE = "PROVIDER_INDEX_SHAPE"
+    FAUCET_COLUMN_MISSING = "FAUCET_COLUMN_MISSING"
+    FAUCET_COLUMN_SHAPE = "FAUCET_COLUMN_SHAPE"
+    FAUCET_CONSTRAINT_MISSING = "FAUCET_CONSTRAINT_MISSING"
+    FAUCET_CONSTRAINT_SHAPE = "FAUCET_CONSTRAINT_SHAPE"
+    FAUCET_INDEX_MISSING = "FAUCET_INDEX_MISSING"
+    FAUCET_INDEX_SHAPE = "FAUCET_INDEX_SHAPE"
 
 
 @dataclass(frozen=True)
@@ -493,12 +513,20 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     provider = _has_provider_registrations(deployed)
     admitted = _has_admission(deployed)
     authorized = _at_or_after(deployed, AUTHORITY_REVISION)
+    faucet = _has_faucet(deployed)
     guards = GUARDS + LISTING_VERSION_GUARDS + QUOTE_GUARDS if versioned else GUARDS
     guards = guards + PROVIDER_GUARDS if provider else guards
     guards = guards + ADMISSION_GUARDS if admitted else guards
     guards = guards + AUTHORITY_GUARDS if authorized else guards
-    pins = PROVIDER_QUARANTINE_FINGERPRINTS if _has_provider_quarantine(deployed) else None
-    _guard_checks(connection, found, guards, pins)
+    if faucet:
+        # The deferred orphan guard is checked by name below because chain_actions already owns other triggers.
+        guards += tuple(guard for guard in FAUCET_GUARDS if guard[0] == "faucet_claims")
+    pins: dict[str, str] = {}
+    if _has_provider_quarantine(deployed):
+        pins.update(PROVIDER_QUARANTINE_FINGERPRINTS)
+    if faucet:
+        pins.update(FAUCET_FINGERPRINTS)
+    _guard_checks(connection, found, guards, pins or None)
     _unique_key_checks(connection, found)
     _hold_checks(connection, found)
     _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
@@ -516,6 +544,9 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
         _admission_shape(connection, found)
     if _has_settlement(deployed):  # the SETTLE policy, backstop, index and owner functions of 0027
         found.extend(settlement_problems(connection))
+    if faucet:
+        found.extend(faucet_deferred_trigger_problems(connection))
+        found.extend(faucet_claims_shape_problems(connection))
 
 
 def _has_provider_quarantine(deployed: str | None) -> bool:
@@ -536,6 +567,11 @@ def _has_settlement(deployed: str | None) -> bool:
 def _has_admission(deployed: str | None) -> bool:
     order = APPROVED_DESCENDANT_REVISIONS
     return deployed in order and order.index(deployed) >= order.index(ADMISSION_REVISION)
+
+
+def _has_faucet(deployed: str | None) -> bool:
+    order = APPROVED_DESCENDANT_REVISIONS
+    return deployed in order and order.index(deployed) >= order.index(FAUCET_REVISION)
 
 
 def _at_or_after(deployed: str | None, revision: str) -> bool:
@@ -710,6 +746,20 @@ _TRIGGER_QUERY = text("""
     WHERE c.relnamespace = 'public'::pg_catalog.regnamespace AND c.relname = ANY(CAST(:tables AS text[]))
         AND NOT t.tgisinternal
 """)
+_FAUCET_DEFERRED_QUERY = text(
+    _TRIGGER_QUERY.text.replace(
+        "c.relname = ANY(CAST(:tables AS text[]))",
+        "c.relname = 'chain_actions' AND t.tgname = 'ctrg_chain_actions_mint_claim_reserved'",
+    )
+)
+_FAUCET_DEFERRED_PREDICATE_QUERY = text("""
+    SELECT pg_catalog.substring(pg_catalog.pg_get_triggerdef(t.oid), ' WHEN (.*) EXECUTE (FUNCTION|PROCEDURE) ')
+    FROM pg_catalog.pg_trigger AS t
+    JOIN pg_catalog.pg_class AS c ON c.oid = t.tgrelid
+    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relname = 'chain_actions'
+      AND t.tgname = 'ctrg_chain_actions_mint_claim_reserved' AND NOT t.tgisinternal
+""")
 
 
 # Revision 0011: one public key is registered once, across all Workers and retired rows.
@@ -753,10 +803,14 @@ def _unique_key_checks(connection: Connection, found: list[Problem]) -> None:
         found.append(Problem(ProblemCode.UNIQUE_KEY_SHAPE, UNIQUE_KEY_CONSTRAINT))
 
 
-def guard_problems(connection: Connection, guards: Sequence[tuple[str, str, str, str]] = GUARDS) -> list[Problem]:
+def guard_problems(
+    connection: Connection,
+    guards: Sequence[tuple[str, str, str, str]] = GUARDS,
+    pins: Mapping[str, str] | None = None,
+) -> list[Problem]:
     """Judge ``guards`` (default: every mandatory guard); a migration passes the guards of its predecessors."""
     found: list[Problem] = []
-    _guard_checks(connection, found, guards)
+    _guard_checks(connection, found, guards, pins)
     return found
 
 
@@ -1062,6 +1116,19 @@ def _guard_checks(
     found.extend(Problem(ProblemCode.UNEXPECTED_TRIGGER, table) for table in sorted({key[0] for key in rows}))
 
 
+def faucet_deferred_trigger_problems(connection: Connection) -> list[Problem]:
+    """Pin only FaucetStore's deferred action trigger; other chain_actions triggers have separate owners."""
+    _, trigger, function, event_name = FAUCET_GUARDS[1]
+    row = connection.execute(_FAUCET_DEFERRED_QUERY).mappings().one_or_none()
+    if row is None:
+        return [Problem(ProblemCode.GUARD_MISSING, trigger)]
+    found = [Problem(code, trigger) for code in _guard_problems(row, function, event_name, FAUCET_FINGERPRINTS)]
+    predicate = connection.execute(_FAUCET_DEFERRED_PREDICATE_QUERY).scalar_one_or_none()
+    if predicate is not None and _bare(predicate) != FAUCET_RESERVED_PREDICATE:
+        found.append(Problem(ProblemCode.GUARD_SHAPE, trigger))
+    return found
+
+
 def _guard_problems(
     row: RowMapping, function: str, event_name: str, pins: Mapping[str, str] | None = None
 ) -> list[ProblemCode]:
@@ -1090,6 +1157,7 @@ def _guard_problems(
         or AUTHORITY_FINGERPRINTS.get(function)
         or LISTING_VERSION_FINGERPRINTS.get(function)
         or PROVIDER_FINGERPRINTS.get(function)
+        or FAUCET_FINGERPRINTS.get(function)
         or ADMISSION_FINGERPRINTS[function]
     )
     if hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != pinned:
@@ -1739,3 +1807,157 @@ def _provider_registration_shape(connection: Connection, found: list[Problem]) -
             or predicate != "pending_action_idISNOTNULL"
         ):
             found.append(Problem(ProblemCode.PROVIDER_INDEX_SHAPE, PROVIDER_PENDING_INDEX))
+
+
+# Revision 0030: C-FAUCET durable reservations. Exact columns, constraints and indexes are part of readiness as well as
+# the migration tests; only the two guard functions are mutable PostgreSQL code and are pinned by SHA-256.
+FAUCET_COLUMNS = {
+    "id": ("uuid", True, None),
+    "user_id": ("uuid", True, None),
+    "request_key": ("uuid", True, None),
+    "request_fingerprint": ("bytea", True, None),
+    "wallet_binding_id": ("uuid", True, None),
+    "chain_id": ("bigint", True, None),
+    "token_contract": ("bytea", True, None),
+    "deployment_id": ("bytea", True, None),
+    "claim_id": ("bytea", True, None),
+    "recipient": ("bytea", True, None),
+    "amount": ("numeric", True, None),
+    "claim_epoch": ("bigint", True, None),
+    "expires_at": ("bigint", True, None),
+    "state": ("character varying(8)", True, "'RESERVED'::character varying"),
+    "created_at": ("timestamp(6) with time zone", True, "clock_timestamp()"),
+    "version": ("bigint", True, "1"),
+}
+FAUCET_CONSTRAINTS = {
+    "pk_faucet_claims": ("p", ("id",), None, (), None),
+    "fk_faucet_claims_user": ("f", ("user_id",), "users", ("id",), "r"),
+    "fk_faucet_claims_binding": ("f", ("wallet_binding_id",), "wallet_bindings", ("id",), "r"),
+    "fk_faucet_claims_action": (
+        "f", ("chain_id", "token_contract", "deployment_id", "claim_id"), "chain_actions",
+        ("chain_id", "target_contract", "deployment_id", "action_id"), "r",
+    ),
+    "uq_faucet_claims_request_key": ("u", ("user_id", "request_key"), None, (), None),
+    "uq_faucet_claims_claim_id": ("u", ("claim_id",), None, (), None),
+    "ck_faucet_claims_values": (
+        "c", ("chain_id", "token_contract", "deployment_id", "claim_id", "request_fingerprint", "recipient", "amount", "claim_epoch", "version"), None, (), None
+    ),
+    "ck_faucet_claims_expiry": ("c", ("claim_epoch", "expires_at"), None, (), None),
+    "ck_faucet_claims_state": ("c", ("state",), None, (), None),
+}
+FAUCET_CHECK_DEFINITIONS: dict[str, str] = {
+    "ck_faucet_claims_values": (
+        "CHECK (((chain_id >= 0) AND (octet_length(token_contract) = 20) AND (token_contract <> decode(repeat('00'::text, 20), 'hex'::text)) AND (octet_length(deployment_id) = 32) AND (deployment_id <> decode(repeat('00'::text, 32), 'hex'::text)) AND (octet_length(claim_id) = 32) AND (claim_id <> decode(repeat('00'::text, 32), 'hex'::text)) AND (octet_length(request_fingerprint) = 32) AND (octet_length(recipient) = 20) AND (recipient <> decode(repeat('00'::text, 20), 'hex'::text)) AND (amount = trunc(amount)) AND (amount > (0)::numeric) AND (amount <= '115792089237316195423570985008687907853269984665640564039457584007913129639935'::numeric) AND (claim_epoch >= 0) AND (version >= 1)))"
+    ),
+    "ck_faucet_claims_expiry": (
+        "CHECK (((((claim_epoch)::numeric * (86400)::numeric) < (expires_at)::numeric) AND ((expires_at)::numeric <= (((claim_epoch)::numeric + (1)::numeric) * (86400)::numeric))))"
+    ),
+    "ck_faucet_claims_state": (
+        "CHECK (((state)::text = ANY ((ARRAY['RESERVED'::character varying, 'MINTED'::character varying, 'RELEASED'::character varying])::text[])))"
+    ),
+}
+FAUCET_INDEXES = {
+    "pk_faucet_claims": (True, ("id",), None, True),
+    "uq_faucet_claims_request_key": (True, ("user_id", "request_key"), None, False),
+    "uq_faucet_claims_claim_id": (True, ("claim_id",), None, False),
+    "ix_faucet_claims_account": (False, ("chain_id", "token_contract", "deployment_id", "user_id", "created_at"), "state <> 'released'", False),
+    "ix_faucet_claims_wallet": (False, ("chain_id", "token_contract", "deployment_id", "recipient", "created_at"), "state <> 'released'", False),
+    "ix_faucet_claims_epoch": (False, ("chain_id", "token_contract", "deployment_id", "claim_epoch"), "state <> 'released'", False),
+}
+_FAUCET_COLUMN_QUERY = text("""
+    SELECT a.attname AS name,
+           pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
+           a.attnotnull AS not_null,
+           pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_expression,
+           a.attgenerated = '' AND a.attidentity = '' AS plain
+    FROM pg_catalog.pg_attribute AS a
+    LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attrelid = pg_catalog.to_regclass('public.faucet_claims') AND a.attnum > 0 AND NOT a.attisdropped
+""")
+_FAUCET_CONSTRAINT_QUERY = text("""
+    SELECT c.conname AS name, c.contype AS kind, c.convalidated AS validated,
+           pg_catalog.pg_get_constraintdef(c.oid) AS definition,
+           NOT c.condeferrable AND c.confupdtype IN ('a', ' ') AND c.confmatchtype IN ('s', ' ') AS plain,
+           c.confdeltype AS delete_action, ref.relname AS ref_table,
+           ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(num, ord)
+                 JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.conrelid AND a.attnum = k.num
+                 ORDER BY k.ord) AS columns,
+           ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(c.confkey) WITH ORDINALITY AS k(num, ord)
+                 JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.confrelid AND a.attnum = k.num
+                 ORDER BY k.ord) AS ref_columns
+    FROM pg_catalog.pg_constraint AS c
+    LEFT JOIN pg_catalog.pg_class AS ref ON ref.oid = c.confrelid
+    WHERE c.conrelid = pg_catalog.to_regclass('public.faucet_claims')
+""")
+_FAUCET_INDEX_QUERY = text("""
+    SELECT x.relname AS name, i.indisunique AS is_unique, i.indisvalid AS valid, i.indisready AS ready,
+           i.indisprimary AS is_primary,
+           ARRAY(SELECT a.attname::pg_catalog.text FROM pg_catalog.unnest(i.indkey::pg_catalog.int2[])
+                 WITH ORDINALITY AS k(num, ord)
+                 JOIN pg_catalog.pg_attribute AS a ON a.attrelid = i.indrelid AND a.attnum = k.num
+                 WHERE k.ord <= i.indnkeyatts ORDER BY k.ord) AS columns,
+           pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate,
+           i.indexprs IS NULL AS plain
+    FROM pg_catalog.pg_index AS i
+    JOIN pg_catalog.pg_class AS t ON t.oid = i.indrelid
+    JOIN pg_catalog.pg_class AS x ON x.oid = i.indexrelid
+    JOIN pg_catalog.pg_namespace AS n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'public' AND t.relname = 'faucet_claims'
+""")
+
+
+def faucet_claims_shape_problems(connection: Connection) -> list[Problem]:
+    """Exact 0030 columns, constraints and indexes. Guard shape and body are checked separately."""
+    found: list[Problem] = []
+    columns = {row["name"]: row for row in connection.execute(_FAUCET_COLUMN_QUERY).mappings()}
+    for name, expected in FAUCET_COLUMNS.items():
+        row = columns.get(name)
+        if row is None:
+            found.append(Problem(ProblemCode.FAUCET_COLUMN_MISSING, name))
+        elif (row["type"], row["not_null"], row["default_expression"], row["plain"]) != (*expected, True):
+            found.append(Problem(ProblemCode.FAUCET_COLUMN_SHAPE, name))
+    found.extend(
+        Problem(ProblemCode.FAUCET_COLUMN_SHAPE, name) for name in sorted(set(columns) - set(FAUCET_COLUMNS))
+    )
+
+    constraints = {row["name"]: row for row in connection.execute(_FAUCET_CONSTRAINT_QUERY).mappings()}
+    for name, (kind, cols, ref_table, ref_cols, delete_action) in FAUCET_CONSTRAINTS.items():
+        row = constraints.pop(name, None)
+        if row is None:
+            found.append(Problem(ProblemCode.FAUCET_CONSTRAINT_MISSING, name))
+            continue
+        row_cols = tuple(row["columns"])
+        if kind == "c":
+            row_cols = tuple(sorted(row_cols))
+        if row["kind"] != kind or row_cols != (tuple(sorted(cols)) if kind == "c" else cols) or not row["validated"]:
+            found.append(Problem(ProblemCode.FAUCET_CONSTRAINT_SHAPE, name))
+        elif kind == "c" and squash(row["definition"]) != FAUCET_CHECK_DEFINITIONS[name]:
+            found.append(Problem(ProblemCode.FAUCET_CONSTRAINT_SHAPE, name))
+        elif kind == "f" and (
+            (row["ref_table"], tuple(row["ref_columns"]), row["delete_action"], row["plain"])
+            != (ref_table, ref_cols, delete_action, True)
+        ):
+            found.append(Problem(ProblemCode.FAUCET_CONSTRAINT_SHAPE, name))
+    found.extend(Problem(ProblemCode.FAUCET_CONSTRAINT_SHAPE, name) for name in sorted(constraints))
+
+    indexes = {row["name"]: row for row in connection.execute(_FAUCET_INDEX_QUERY).mappings()}
+    for name, (unique, cols, predicate, primary) in FAUCET_INDEXES.items():
+        row = indexes.pop(name, None)
+        if row is None:
+            found.append(Problem(ProblemCode.FAUCET_INDEX_MISSING, name))
+            continue
+        actual_predicate = row["predicate"]
+        if actual_predicate is not None:
+            actual_predicate = _bare(actual_predicate)
+        if (
+            row["is_unique"] != unique
+            or not row["valid"]
+            or not row["ready"]
+            or row["is_primary"] != primary
+            or tuple(row["columns"]) != cols
+            or actual_predicate != predicate
+            or not row["plain"]
+        ):
+            found.append(Problem(ProblemCode.FAUCET_INDEX_SHAPE, name))
+    found.extend(Problem(ProblemCode.FAUCET_INDEX_SHAPE, name) for name in sorted(indexes))
+    return found
