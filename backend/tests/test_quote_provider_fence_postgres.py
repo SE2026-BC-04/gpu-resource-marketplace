@@ -442,4 +442,3 @@ def test_an_unreadable_store_is_unavailable(database, store, market) -> None:  #
         holder.execute(text("LOCK TABLE provider_registrations IN ACCESS EXCLUSIVE MODE"))
         with pytest.raises(IntentStoreUnavailable):
             store.read_quote_preparation(intent_id=intent_id, client_id=client)
-
