@@ -1,0 +1,97 @@
+{
+  "meta": {
+    "source": "C-PREFLIGHT PV-002..PV-005 (PR #294 at 12f4584e), from C-ABI AD-002..AD-005",
+    "testInputsOnly": true
+  },
+  "deployment": {
+    "chainId": 31337,
+    "deploymentId": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "contract": "0x2222222222222222222222222222222222222222"
+  },
+  "cases": [
+    {
+      "id": "PV-002",
+      "adCase": "AD-002",
+      "kind": "REGISTER_PROVIDER",
+      "argumentOrder": [
+        "ref",
+        "wallet",
+        "actionId"
+      ],
+      "arguments": {
+        "ref": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "wallet": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "actionId": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+      },
+      "selector": "0xca027f5d",
+      "calldata": "0xca027f5d22222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bca1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "expectedDigest": "0x246daeab38d2842096cf299be85610ada66c7973c6dceeb0cfda978bbb42d4a3",
+      "businessId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+      "obligationId": "00000000-0000-4000-8000-000000000002"
+    },
+    {
+      "id": "PV-003",
+      "adCase": "AD-003",
+      "kind": "UPDATE_PROVIDER",
+      "argumentOrder": [
+        "ref",
+        "wallet",
+        "expectedVersion",
+        "actionId"
+      ],
+      "arguments": {
+        "ref": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "wallet": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "expectedVersion": 3,
+        "actionId": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+      },
+      "selector": "0x43f716d4",
+      "calldata": "0x43f716d422222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+      "expectedDigest": "0x6f295fe476d05827232db1cbc94f153edb57b67fccd3d60f9207dc0ce8b7b136",
+      "businessId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+      "obligationId": "00000000-0000-4000-8000-000000000003"
+    },
+    {
+      "id": "PV-004",
+      "adCase": "AD-004",
+      "kind": "DEACTIVATE_PROVIDER",
+      "argumentOrder": [
+        "ref",
+        "expectedVersion",
+        "actionId"
+      ],
+      "arguments": {
+        "ref": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "expectedVersion": 3,
+        "actionId": "0xa3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"
+      },
+      "selector": "0xbfaf3972",
+      "calldata": "0xbfaf397222222222222222222222222222222222222222222222222222222222222222220000000000000000000000000000000000000000000000000000000000000003a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+      "expectedDigest": "0x7603bdcb682ec2fd506ce15c544a288f3bfc02863486e1a5454e7c4e953b717b",
+      "businessId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+      "obligationId": "00000000-0000-4000-8000-000000000004"
+    },
+    {
+      "id": "PV-005",
+      "adCase": "AD-005",
+      "kind": "REACTIVATE_PROVIDER",
+      "argumentOrder": [
+        "ref",
+        "wallet",
+        "expectedVersion",
+        "actionId"
+      ],
+      "arguments": {
+        "ref": "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "wallet": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "expectedVersion": 3,
+        "actionId": "0xa4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4"
+      },
+      "selector": "0x609f33fb",
+      "calldata": "0x609f33fb22222222222222222222222222222222222222222222222222222222222222220000000000000000000000003c44cdddb6a900fa2b585dd299e03d12fa4293bc0000000000000000000000000000000000000000000000000000000000000003a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
+      "expectedDigest": "0x0e22b95b4542cc4f24bc659df1bc626372ced2043f08cf7fa1663d900c02ae72",
+      "businessId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+      "obligationId": "00000000-0000-4000-8000-000000000005"
+    }
+  ]
+}
