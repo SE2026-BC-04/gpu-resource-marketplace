@@ -226,6 +226,8 @@ def test_preflight_accepts_the_approved_graph(at_r2: Engine, script: ScriptDirec
         "0025_provider_registrations",
         "0026_b_admit_admission",
         "0027_settlement_obligation",
+        "0028_dispute_authority",
+        "0029_provider_quarantine_guard",
     )
     with at_r2.connect() as connection:
         module.run_preflight(connection, [REVISION], script.get_revision(R2_REVISION).module)
