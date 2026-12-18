@@ -48,7 +48,7 @@ PHASE2_ROLLOUT_REVISION = "0015_job_purge"
 # Approved descendants of the Phase 2 pin. The pin and the Phase 2 matrix stay as they are: a descendant is accepted
 # only by its exact id, in an unbroken chain from the pin, and adds the ``RUNTIME_GRANTS`` of the chain so far (TV2 owner
 # decision for B-DIS-SCHEMA, 2026-12-09). Nothing here lets a later revision in without review.
-APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation")
+APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard")
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
@@ -138,6 +138,7 @@ QUOTE_GUARDS = (
 CONDITIONAL_GUARDS = frozenset(
     {
         "trg_escrow_intents_guard_listing",
+        "trg_disputes_check_resolution",
         "trg_escrow_intents_guard_decision",
         "trg_escrow_intents_admitted_consistency",
         "trg_jobs_funded_consistency",
@@ -165,10 +166,49 @@ PROVIDER_FINGERPRINTS = {
     # the body of 0020 as created, unchanged by 0025
     "fn_indexer_checkpoints_guard": "8ca72551d9261d0f1f4d874c7e897800f4f1458eb18170671a36d8a9fd16e94e",
 }
+# From the approved descendant 0029 the provider guard also requires the closed action's ``quarantine_reason`` to be NULL
+# (``DEC-P3-B04BP-QUARANTINE-06``). The pin is revision-aware: a database at 0025 keeps the 0025 body, a database at 0029
+# must hold this one, and neither accepts the other.
+PROVIDER_QUARANTINE_REVISION = "0029_provider_quarantine_guard"
+PROVIDER_QUARANTINE_FINGERPRINTS = {
+    "fn_provider_registrations_guard": "dc1cde7888285272685e47669dcf96a30bd64c4e962d19547814d0342ef88088",
+}
 LISTING_VERSION_FINGERPRINTS = {
     "fn_gpu_listings_versions": "c51511f5a9d016dc6243330bc88d298a90b919f22f543fd83f2ee1dade715520",
     "fn_escrow_intents_guard_listing": "330074dd2472b0f9ca4fa0fe27b84fbc0ba533fdcdc4d9177289d658fe4b5a91",
     "fn_escrow_intents_guard_update": "a2aeb5f8d269ed085c19961f2ef31192b55554796e669e5ce16585f8cb4816ca",
+}
+
+# The guards that exist only from the approved descendant 0026 (B-DIS authority, TV2_B_DIS_IMPLEMENTATION.md 5.6).
+AUTHORITY_REVISION = "0028_dispute_authority"
+# Tables other than ``disputes``; ``disputes`` carries its one guard in ``AUTHORITY_DISPUTE_GUARDS`` because the Dispute
+# guards of 0016 are judged by ``dispute_problems``.
+AUTHORITY_GUARDS = (
+    (
+        "job_reputation_contributions",
+        "trg_job_reputation_contributions_guard_update",
+        "fn_job_reputation_contributions_guard_update",
+        "UPDATE",
+    ),
+    (
+        "job_reputation_contributions",
+        "trg_job_reputation_contributions_check_correction",
+        "fn_job_reputation_contributions_check_correction",
+        "DEFERRED_UPDATE",
+    ),
+    (
+        "worker_reputation_aggregates",
+        "trg_worker_reputation_aggregates_guard_update",
+        "fn_worker_reputation_aggregates_guard_update",
+        "UPDATE",
+    ),
+)
+AUTHORITY_DISPUTE_GUARDS = (("disputes", "trg_disputes_check_resolution", "fn_disputes_check_resolution", "DEFERRED_UPDATE"),)
+AUTHORITY_FINGERPRINTS = {
+    "fn_job_reputation_contributions_guard_update": "f905ec234171124dc2fa401ba1cadbf85e4f5a83737096e276152d04ce1a5993",
+    "fn_job_reputation_contributions_check_correction": "f479b5bff548a58150a92d2a3209838892296eafa4aa9095b0f52b7a02856c42",
+    "fn_disputes_check_resolution": "3e846a3a415275244fe2a697a1e6419245ca423645a8577f799e57ae8c5c6cdf",
+    "fn_worker_reputation_aggregates_guard_update": "6f66b4a45a05e3a863025e6b8bf850268d5d59858a90cecadc3d09b0c7e28115",
 }
 
 # SHA-256 of each function body (``pg_proc.prosrc``, UTF-8, no normalization) as the reviewed migration files define
@@ -452,16 +492,20 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     versioned = _has_listing_versions(deployed)
     provider = _has_provider_registrations(deployed)
     admitted = _has_admission(deployed)
+    authorized = _at_or_after(deployed, AUTHORITY_REVISION)
     guards = GUARDS + LISTING_VERSION_GUARDS + QUOTE_GUARDS if versioned else GUARDS
     guards = guards + PROVIDER_GUARDS if provider else guards
-    _guard_checks(connection, found, guards + ADMISSION_GUARDS if admitted else guards)
+    guards = guards + ADMISSION_GUARDS if admitted else guards
+    guards = guards + AUTHORITY_GUARDS if authorized else guards
+    pins = PROVIDER_QUARANTINE_FINGERPRINTS if _has_provider_quarantine(deployed) else None
+    _guard_checks(connection, found, guards, pins)
     _unique_key_checks(connection, found)
     _hold_checks(connection, found)
     _provisioning_checks(connection, graph.provisioning, graph.provision_grants, found)
     _recovery_checks(connection, graph.recovery, found)
     _purge_checks(connection, graph, found)
     if deployed in graph.descendants:  # every approved descendant keeps the Dispute guards of 0016
-        found.extend(dispute_problems(connection))
+        found.extend(dispute_problems(connection, authority=authorized))
     if any(grant[2] == ADMIN_VIEW for grant in added):
         found.extend(admin_view_problems(connection))
     if versioned:  # the Listing columns, CHECKs and the quote guards of 0024
@@ -472,6 +516,11 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
         _admission_shape(connection, found)
     if _has_settlement(deployed):  # the SETTLE policy, backstop, index and owner functions of 0027
         found.extend(settlement_problems(connection))
+
+
+def _has_provider_quarantine(deployed: str | None) -> bool:
+    order = APPROVED_DESCENDANT_REVISIONS
+    return deployed in order and order.index(deployed) >= order.index(PROVIDER_QUARANTINE_REVISION)
 
 
 def _has_provider_registrations(deployed: str | None) -> bool:
@@ -489,9 +538,13 @@ def _has_admission(deployed: str | None) -> bool:
     return deployed in order and order.index(deployed) >= order.index(ADMISSION_REVISION)
 
 
-def _has_listing_versions(deployed: str | None) -> bool:
+def _at_or_after(deployed: str | None, revision: str) -> bool:
     order = APPROVED_DESCENDANT_REVISIONS
-    return deployed in order and order.index(deployed) >= order.index(LISTING_VERSION_REVISION)
+    return deployed in order and order.index(deployed) >= order.index(revision)
+
+
+def _has_listing_versions(deployed: str | None) -> bool:
+    return _at_or_after(deployed, LISTING_VERSION_REVISION)
 
 
 def _session_checks(connection: Connection, found: list[Problem]) -> None:
@@ -642,6 +695,7 @@ _TRIGGER_QUERY = text("""
            p.proisstrict AS strict,
            p.proleakproof AS leakproof,
            p.prosecdef AS security_definer,
+           p.proowner = c.relowner AS owned_by_table_owner,
            p.proconfig AS config,
            p.prosrc AS body,
            EXISTS (
@@ -914,10 +968,12 @@ _DISPUTE_CONSTRAINT_QUERY = text("""
 """)
 
 
-def dispute_problems(connection: Connection) -> list[Problem]:
-    """The security boundary of 0016, for the probe and for that revision's readback (catalog reads only)."""
+def dispute_problems(connection: Connection, *, authority: bool = False) -> list[Problem]:
+    """The security boundary of 0016, for the probe and for that revision's readback (catalog reads only).
+
+    ``authority`` is True from the approved descendant 0026, which adds one deferred guard on ``disputes``."""
     found: list[Problem] = []
-    _guard_checks(connection, found, DISPUTE_GUARDS)
+    _guard_checks(connection, found, DISPUTE_GUARDS + AUTHORITY_DISPUTE_GUARDS if authority else DISPUTE_GUARDS)
     rows = {
         (row["table_name"], row["name"]): row
         for row in connection.execute(
@@ -934,7 +990,28 @@ def dispute_problems(connection: Connection) -> list[Problem]:
             or not row["public_reference"]
         ):
             found.append(Problem(ProblemCode.DISPUTE_CONSTRAINT_SHAPE, name))
+    if authority:
+        trigger = "trg_disputes_check_resolution"
+        predicate = connection.execute(_RESOLUTION_PREDICATE_QUERY, {"name": trigger}).scalar_one_or_none()
+        # A missing trigger is already reported by the guard pass; a present one must carry exactly the pinned WHEN.
+        if predicate is not None and _bare(predicate) != RESOLUTION_GUARD_PREDICATE:
+            found.append(Problem(ProblemCode.GUARD_SHAPE, trigger))
     return found
+
+
+def _bare(predicate: str) -> str:
+    """A WHEN predicate without type casts, grouping and case, so the pin does not depend on the column's text type."""
+    without_casts = re.sub(r"::(?:text|character varying)", "", predicate.lower())
+    return " ".join(without_casts.replace("(", " ").replace(")", " ").split())
+
+
+# The WHEN clause of ``trg_disputes_check_resolution``: only the OPEN to RESOLVED transition is judged at COMMIT.
+RESOLUTION_GUARD_PREDICATE = "old.status = 'open' and new.status = 'resolved'"
+_RESOLUTION_PREDICATE_QUERY = text("""
+    SELECT pg_catalog.substring(pg_catalog.pg_get_triggerdef(t.oid), ' WHEN (.*) EXECUTE (FUNCTION|PROCEDURE) ')
+    FROM pg_catalog.pg_trigger AS t
+    WHERE t.tgrelid = pg_catalog.to_regclass('public.disputes') AND t.tgname = :name AND NOT t.tgisinternal
+""")
 
 
 def admin_view_problems(connection: Connection) -> list[Problem]:
@@ -965,7 +1042,10 @@ def admin_view_problems(connection: Connection) -> list[Problem]:
 
 
 def _guard_checks(
-    connection: Connection, found: list[Problem], guards: Sequence[tuple[str, str, str, str]] = GUARDS
+    connection: Connection,
+    found: list[Problem],
+    guards: Sequence[tuple[str, str, str, str]] = GUARDS,
+    pins: Mapping[str, str] | None = None,
 ) -> None:
     tables = sorted({table for table, _, _, _ in guards})
     rows = {
@@ -977,12 +1057,14 @@ def _guard_checks(
         if row is None:
             found.append(Problem(ProblemCode.GUARD_MISSING, trigger))
         else:
-            found.extend(Problem(code, trigger) for code in _guard_problems(row, function, event_name))
+            found.extend(Problem(code, trigger) for code in _guard_problems(row, function, event_name, pins))
     # Another trigger on a guarded table could rewrite a row after its guard accepted it.
     found.extend(Problem(ProblemCode.UNEXPECTED_TRIGGER, table) for table in sorted({key[0] for key in rows}))
 
 
-def _guard_problems(row: RowMapping, function: str, event_name: str) -> list[ProblemCode]:
+def _guard_problems(
+    row: RowMapping, function: str, event_name: str, pins: Mapping[str, str] | None = None
+) -> list[ProblemCode]:
     codes: list[ProblemCode] = []
     if not row["enabled"]:
         codes.append(ProblemCode.GUARD_DISABLED)
@@ -999,9 +1081,13 @@ def _guard_problems(row: RowMapping, function: str, event_name: str) -> list[Pro
         codes.append(ProblemCode.GUARD_FUNCTION_CONFIG)
     if row["public_execute"]:
         codes.append(ProblemCode.GUARD_FUNCTION_PUBLIC)
+    if function in AUTHORITY_FINGERPRINTS and not row["owned_by_table_owner"]:
+        codes.append(ProblemCode.GUARD_FUNCTION)  # the 0026 guards are owned by the table owner, as the migration creates them
     pinned = (
-        GUARD_FINGERPRINTS.get(function)
+        (pins or {}).get(function)
+        or GUARD_FINGERPRINTS.get(function)
         or DISPUTE_GUARD_FINGERPRINTS.get(function)
+        or AUTHORITY_FINGERPRINTS.get(function)
         or LISTING_VERSION_FINGERPRINTS.get(function)
         or PROVIDER_FINGERPRINTS.get(function)
         or ADMISSION_FINGERPRINTS[function]
@@ -1590,6 +1676,14 @@ def provider_registration_problems(connection: Connection) -> list[Problem]:
     """Everything 0025 adds, for that revision's readback (catalog reads only)."""
     found: list[Problem] = []
     _guard_checks(connection, found, PROVIDER_GUARDS)
+    _provider_registration_shape(connection, found)
+    return found
+
+
+def provider_quarantine_problems(connection: Connection) -> list[Problem]:
+    """Everything 0025 adds, with the provider guard as 0029 replaced it (catalog reads only)."""
+    found: list[Problem] = []
+    _guard_checks(connection, found, PROVIDER_GUARDS, PROVIDER_QUARANTINE_FINGERPRINTS)
     _provider_registration_shape(connection, found)
     return found
 
