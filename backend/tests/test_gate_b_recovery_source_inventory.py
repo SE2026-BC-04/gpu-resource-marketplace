@@ -30,6 +30,7 @@ EXPECTED_WRITERS = {
     "repositories/allocation.py": {"allocations"},
     "repositories/deadline_fallback.py": {"allocations"},
     "repositories/finalization.py": {"allocations", "result_inbox", "signed_results", "job_reputation_contributions"},
+    "repositories/dispute_resolution.py": {"job_reputation_contributions"},  # B-DIS correction, once, after the locks
     "repositories/result_ingress.py": {"result_inbox"},
 }
 

@@ -123,7 +123,7 @@ def privilege_refusal(call) -> None:  # noqa: ANN001
 
 @pytest.fixture
 def database(owner: Engine, logins: Logins, alembic_config: Config) -> Engine:  # noqa: F811
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, REVISION)
     return owner
 
 
@@ -509,8 +509,9 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
 ) -> None:
     owner = scene.owner
     script = ScriptDirectory.from_config(alembic_config)
-    assert script.get_heads() == ["0027_settlement_obligation"]  # a later revision, approved by name
+    assert script.get_heads() == ["0028_dispute_authority"]  # a later revision, approved by name
     assert script.get_revision("0026_b_admit_admission").down_revision == REVISION
+    assert script.get_revision("0028_dispute_authority").down_revision == "0027_settlement_obligation"
     assert script.get_revision(REVISION).down_revision == PARENT_REVISION
     with owner.connect() as connection:
         for table in TABLES:
@@ -523,8 +524,8 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
         command.downgrade(alembic_config, PARENT_REVISION)
     with owner.connect() as connection:
         assert connection.execute(text("SELECT count(*) FROM provider_registrations")).scalar_one() == 1
-        # the refused downgrade rolls back as a whole, so the database stays at the head (a later revision sits on 0025)
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0027_settlement_obligation"
+        # The fixture upgraded only to 0025; its refused downgrade leaves that revision in place.
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == REVISION
 
     with owner.begin() as connection:
         connection.execute(text("DELETE FROM provider_registrations"))
@@ -548,7 +549,7 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
         assert "precondition_code" not in held(connection, MANAGER, "chain_actions", "SELECT")  # exactly that grant is revoked
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == PARENT_REVISION
 
-    command.upgrade(alembic_config, "head")  # and the revision installs again, with nothing left over
+    command.upgrade(alembic_config, REVISION)  # and the revision installs again, with nothing left over
     with owner.connect() as connection:
         assert readiness.provider_registration_problems(connection) == []
         assert "user_id" in held(connection, MANAGER, "workers", "SELECT")

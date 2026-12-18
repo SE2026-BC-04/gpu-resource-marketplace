@@ -46,7 +46,7 @@ PARENT_CHAIN = (
 )
 ADMIN = "0017_admin_aggregate_grants"
 LOCK_TIMEOUT = "10s"
-APPROVED_HEADS = (revision,)
+APPROVED_HEADS = (revision, "0028_dispute_authority")
 GROUP = "gpm_manager_rw"
 POLICY = "pl_chain_actions_manager_settle_insert"
 FUNCTION = "fn_chain_actions_settle_backstop"
