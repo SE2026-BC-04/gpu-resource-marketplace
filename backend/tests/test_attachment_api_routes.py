@@ -14,7 +14,6 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-
 from gpu_marketplace.api.attachments import (
     DownloadSpoolBudget,
     DownloadSpoolPolicy,
@@ -22,7 +21,10 @@ from gpu_marketplace.api.attachments import (
 )
 from gpu_marketplace.attachments.consumer import AttachmentConsumer
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
+from gpu_marketplace.storage.artifact_store import S3ArtifactStore
 from gpu_marketplace.storage.ports import (
+    DOWNLOAD_CHUNK_BYTES,
+    DOWNLOAD_PROVIDER_PEAK_BYTES,
     ArtifactError,
     ArtifactErrorCode,
     ArtifactPurpose,
@@ -30,6 +32,7 @@ from gpu_marketplace.storage.ports import (
     AttachmentRef,
     ObjectManifest,
 )
+from gpu_marketplace.storage.s3_store import S3ObjectStore
 
 _OWNER = UUID("11111111-1111-4111-8111-111111111111")
 _OBJECT = UUID("2a222222-2222-4222-8222-222222222222")
@@ -93,9 +96,12 @@ def _manifest(
     state: ArtifactState = ArtifactState.AVAILABLE,
     content_type: str = "application/octet-stream",
     created_at: datetime = _CREATED,
+    body: bytes = _BODY,
 ) -> ObjectManifest:
     return ObjectManifest(
-        ref=AttachmentRef(object_id, "opaque-version-7", _SHA256, len(_BODY)),
+        ref=AttachmentRef(
+            object_id, "opaque-version-7", sha256(body).hexdigest(), len(body)
+        ),
         owner_id=owner,
         purpose=ArtifactPurpose.DURABLE_USER,
         state=state,
@@ -111,7 +117,7 @@ def _budget(**overrides) -> DownloadSpoolBudget:
             DownloadSpoolPolicy(
                 max_file_bytes=1024,
                 memory_spool_bytes=8,
-                total_memory_bytes=256,
+                total_memory_bytes=256 * 1024,
                 total_disk_bytes=2048,
                 max_concurrent=2,
                 chunk_bytes=64,
@@ -411,8 +417,8 @@ class _TrackingIterator:
         self.closed.set()
 
 
-def _tracking_store(source):
-    store = MemoryArtifactStore(_manifest())
+def _tracking_store(source, manifest: ObjectManifest | None = None):
+    store = MemoryArtifactStore(manifest or _manifest())
 
     def download(**kwargs):
         store.download_calls += 1
@@ -512,6 +518,113 @@ def test_spool_resource_exhaustion_is_503_without_content(limit):
         assert source.close_calls == 1
 
 
+def test_provider_peak_is_reserved_before_the_first_read():
+    source = _TrackingIterator([_BODY])
+    store = _tracking_store(source)
+    per_download = (
+        DOWNLOAD_PROVIDER_PEAK_BYTES
+        + DOWNLOAD_CHUNK_BYTES
+        + _budget().policy.chunk_bytes
+    )
+    messages = []
+
+    asyncio.run(
+        _capture(
+            _client(
+                store,
+                budget=_budget(total_memory_bytes=per_download - 1),
+            ).app,
+            messages,
+        )
+    )
+
+    _assert_503(messages)
+    assert store.download_calls == 0
+    assert not source.entered.is_set()
+
+
+def test_aggregate_provider_peak_reservation_blocks_a_second_read():
+    policy = _budget().policy
+    per_download = (
+        DOWNLOAD_PROVIDER_PEAK_BYTES + DOWNLOAD_CHUNK_BYTES + policy.chunk_bytes
+    )
+    budget = _budget(
+        max_concurrent=2,
+        total_memory_bytes=2 * per_download - 1,
+    )
+    first = _TrackingIterator([_BODY], block=True)
+    second = _TrackingIterator([_BODY])
+    first_store = _tracking_store(first)
+    second_store = _tracking_store(second)
+
+    async def scenario():
+        first_messages = []
+        first_task = asyncio.create_task(
+            _capture(
+                _client(first_store, budget=budget).app,
+                first_messages,
+            )
+        )
+        await _wait_for_event(first.entered)
+        second_messages = []
+        try:
+            await _capture(
+                _client(second_store, budget=budget).app,
+                second_messages,
+            )
+            _assert_503(second_messages)
+            assert second_store.download_calls == 0
+            assert not second.entered.is_set()
+        finally:
+            first.release.set()
+            await asyncio.wait_for(first_task, 2)
+        assert [
+            message["status"]
+            for message in first_messages
+            if message["type"] == "http.response.start"
+        ] == [200]
+        assert first.close_calls == 1
+
+    asyncio.run(scenario())
+
+
+def test_provider_chunk_limit_is_independent_of_spool_send_size():
+    body = b"z" * DOWNLOAD_CHUNK_BYTES
+    manifest = _manifest(body=body)
+    source = _TrackingIterator([body])
+    store = _tracking_store(source, manifest)
+    budget = _budget(
+        max_file_bytes=len(body) + 1,
+        total_disk_bytes=len(body) + 1,
+        total_memory_bytes=2
+        * (DOWNLOAD_PROVIDER_PEAK_BYTES + DOWNLOAD_CHUNK_BYTES + 16 * 1024),
+        chunk_bytes=16 * 1024,
+    )
+    messages = []
+
+    asyncio.run(
+        _capture(
+            _client(store, budget=budget).app,
+            messages,
+        )
+    )
+
+    assert [
+        message["status"]
+        for message in messages
+        if message["type"] == "http.response.start"
+    ] == [200]
+    assert (
+        b"".join(
+            message.get("body", b"")
+            for message in messages
+            if message["type"] == "http.response.body"
+        )
+        == body
+    )
+    assert source.close_calls == 1
+
+
 def test_temporary_spool_creation_failure_is_503_and_closes_iterator(monkeypatch):
     source = _TrackingIterator([_BODY])
 
@@ -555,7 +668,8 @@ def test_verified_spool_is_the_only_source_and_closes_on_send_failure(
                 _client(
                     store,
                     budget=_budget(
-                        memory_spool_bytes=memory_spool_bytes, total_memory_bytes=512
+                        memory_spool_bytes=memory_spool_bytes,
+                        total_memory_bytes=256 * 1024,
                     ),
                 ).app,
                 messages,
@@ -630,10 +744,35 @@ def test_deadline_returns_503_and_holds_budget_until_provider_cleanup():
         await asyncio.wait_for(task, 2)
         _assert_503(messages)
         assert not source.closed.is_set()
+        charged = (budget._memory, budget._disk)
+        assert budget._active == 1
+        assert charged != (0, 0)
+
+        rejected = []
+        await _capture(
+            _client(MemoryArtifactStore(_manifest()), budget=budget).app, rejected
+        )
+        _assert_503(rejected)
+        assert budget._active == 1
+        assert (budget._memory, budget._disk) == charged
+
         source.release.set()
         await _wait_for_event(source.closed)
         assert source.close_calls == 1
         assert len([x for x in messages if x["type"] == "http.response.start"]) == 1
+        deadline = monotonic() + 2
+        while budget._active:
+            assert monotonic() < deadline
+            await asyncio.sleep(0.005)
+        assert budget._active == budget._memory == budget._disk == 0
+
+        later = []
+        await _capture(
+            _client(MemoryArtifactStore(_manifest()), budget=budget).app, later
+        )
+        assert [m["status"] for m in later if m["type"] == "http.response.start"] == [
+            200
+        ]
 
     asyncio.run(scenario())
 
@@ -642,11 +781,26 @@ def test_deadline_returns_503_and_holds_budget_until_provider_cleanup():
 def test_aggregate_spool_reservation_stays_charged_through_transmission(resource):
     # Two requests fit the active-count limit, but not the selected byte budget.
     limits = (
-        {"total_disk_bytes": len(_BODY)}
+        {
+            "total_disk_bytes": len(_BODY),
+            "total_memory_bytes": 2
+            * (
+                DOWNLOAD_PROVIDER_PEAK_BYTES
+                + DOWNLOAD_CHUNK_BYTES
+                + _budget().policy.chunk_bytes
+            ),
+        }
         if resource == "disk"
         else {
             "memory_spool_bytes": 64,
-            "total_memory_bytes": 4 * 64 + 2 * len(_BODY),
+            "total_memory_bytes": 2
+            * (
+                DOWNLOAD_PROVIDER_PEAK_BYTES
+                + DOWNLOAD_CHUNK_BYTES
+                + 64
+                + 2 * len(_BODY)
+            )
+            - 1,
         }
     )
     # For disk, leave RAM for two independent worker chunk reservations.
@@ -743,8 +897,6 @@ def test_stream_cancellation_or_disconnect_releases_verified_spool(monkeypatch, 
 
 
 def test_canonical_b_store_iterator_cleanup_on_oversize():
-    from gpu_marketplace.storage.artifact_store import S3ArtifactStore
-
     closed = Event()
     calls = []
 
@@ -769,3 +921,85 @@ def test_canonical_b_store_iterator_cleanup_on_oversize():
     _assert_503(messages)
     assert closed.is_set()
     assert len(calls) == 1
+
+
+def test_real_s3_body_stays_charged_until_disconnect_cleanup_finishes():
+    body_bytes = b"x" * (3 * DOWNLOAD_CHUNK_BYTES)
+    manifest = _manifest(body=body_bytes)
+    second_read = Event()
+    release_read = Event()
+    body_closed = Event()
+
+    class Body:
+        def __init__(self):
+            self.offset = 0
+            self.read_calls = 0
+            self.close_calls = 0
+
+        def read(self, amount):
+            self.read_calls += 1
+            if self.read_calls == 2:
+                second_read.set()
+                assert release_read.wait(5)
+            chunk = body_bytes[self.offset : self.offset + amount]
+            self.offset += len(chunk)
+            return chunk
+
+        def close(self):
+            self.close_calls += 1
+            body_closed.set()
+
+    response_body = Body()
+
+    class S3Client:
+        def get_object(self, **kwargs):
+            assert kwargs["Bucket"] == "attachments"
+            return {"Body": response_body}
+
+    class Repository:
+        def get_manifest(self, owner_id, object_id):
+            assert owner_id == _OWNER
+            assert object_id == _OBJECT
+            return manifest
+
+    store = S3ArtifactStore(Repository(), S3ObjectStore(S3Client(), "attachments"))
+    budget = _budget(
+        max_file_bytes=len(body_bytes) + 1,
+        total_disk_bytes=len(body_bytes) + 1,
+        total_memory_bytes=256 * 1024,
+        max_concurrent=1,
+    )
+
+    async def scenario():
+        disconnect = asyncio.Event()
+        messages = []
+        task = asyncio.create_task(
+            _capture(
+                _client(store, budget=budget).app,
+                messages,
+                disconnect=disconnect,
+            )
+        )
+        await _wait_for_event(second_read)
+        disconnect.set()
+        await asyncio.wait_for(task, 1)
+
+        assert messages == []
+        assert not body_closed.is_set()
+        assert budget._active == 1
+        assert budget._memory == (
+            DOWNLOAD_PROVIDER_PEAK_BYTES
+            + DOWNLOAD_CHUNK_BYTES
+            + budget.policy.chunk_bytes
+        )
+
+        release_read.set()
+        await _wait_for_event(body_closed)
+        assert response_body.close_calls == 1
+        deadline = monotonic() + 2
+        while budget._active:
+            assert monotonic() < deadline
+            await asyncio.sleep(0.005)
+        assert budget._active == budget._memory == budget._disk == 0
+
+    asyncio.run(scenario())

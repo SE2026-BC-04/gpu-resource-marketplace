@@ -35,6 +35,8 @@ from gpu_marketplace.attachments.consumer import (
 )
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from gpu_marketplace.storage.ports import (
+    DOWNLOAD_CHUNK_BYTES,
+    DOWNLOAD_PROVIDER_PEAK_BYTES,
     ArtifactErrorCode,
     ArtifactState,
     ObjectManifest,
@@ -321,8 +323,13 @@ class DownloadSpoolBudget:
 
     @contextmanager
     def admit(self) -> Iterator[None]:
-        # Account for bounded provider/read chunks independently of payload.
-        buffers = 2 * self.policy.chunk_bytes
+        # Reserve before provider allocation: its peak, the previous yielded chunk
+        # retained while next() runs, and the spool send buffer.
+        buffers = (
+            DOWNLOAD_PROVIDER_PEAK_BYTES
+            + DOWNLOAD_CHUNK_BYTES
+            + self.policy.chunk_bytes
+        )
         with self._lock:
             if (
                 self._active >= self.policy.max_concurrent
@@ -446,7 +453,7 @@ class _VerifiedDownloadResponse(Response):
                             checkpoint()
                             size += len(chunk)
                             if (
-                                len(chunk) > policy.chunk_bytes
+                                len(chunk) > DOWNLOAD_CHUNK_BYTES
                                 or size > manifest.ref.size_bytes
                                 or size > policy.max_file_bytes
                             ):
