@@ -4,6 +4,7 @@ import asyncio
 from datetime import timedelta
 
 import pytest
+from alembic import command
 from gpu_marketplace.chain_relay import ports as p
 from gpu_marketplace.chain_relay.relay import Observation, Relay, transaction_hash
 from gpu_marketplace.chain_relay.runtime import create_relay_group_runner
@@ -11,7 +12,6 @@ from test_a_relay import LANE, _sign_tx, _validation_context, vector_action
 from test_a_relay_runtime import _context, _continue
 from test_chain_relay_postgres import (  # noqa: F401 - re-export fixtures for pytest discovery
     RELAY_IDENTITY,
-    database,
     engines,
     logins,
     PostgresRelayStore,
@@ -21,6 +21,17 @@ from test_chain_relay_postgres import (  # noqa: F401 - re-export fixtures for p
     rolled_out,
     script,
 )
+
+
+@pytest.fixture
+def database(owner, logins, alembic_config):
+    # Exercise the current Alembic head, including migration 0030.
+    command.upgrade(alembic_config, 'head')
+    with owner.connect() as connection:
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
+            "0030_c_faucet_store"
+        )
+    return owner
 
 
 def test_live_attempt_restarts_over_b04d_and_rebroadcasts_persisted_bytes(
