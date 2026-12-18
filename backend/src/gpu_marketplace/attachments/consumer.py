@@ -1,8 +1,9 @@
 """TV5's adapter-free E-ATTACH consumer orchestration.
 
 The consumer uses the canonical ArtifactStore value types and protocol from
-``gpu_marketplace.storage.ports``. Store adapters, routes, and persistence
-remain owned by TV2.
+``gpu_marketplace.storage.ports``. Store adapters and persistence remain owned
+by TV2. The TV5 HTTP route factory is intentionally unmounted until validated
+application composition is available.
 It preserves the complete immutable ref for the quote consumer; it does not
 define a competing fingerprint. Quote construction uses
 ``gpu_marketplace.storage.policy.attachment_identity(ref)``.
@@ -16,10 +17,9 @@ Jobs. Storage owns atomic authorization, idempotency, and pin conflict checks.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import is_dataclass
 from enum import StrEnum
-from typing import TypeVar
 from uuid import UUID
 
 from gpu_marketplace.storage.ports import (
@@ -38,7 +38,6 @@ from gpu_marketplace.storage.ports import (
 
 _LOWER_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _REQUEST_KEY = re.compile(r"[ -~]{8,128}\Z")
-_T = TypeVar("_T")
 
 
 class AttachmentStoreOperation(StrEnum):
@@ -46,6 +45,7 @@ class AttachmentStoreOperation(StrEnum):
     UPLOAD = "upload"
     FINALIZE_UPLOAD = "finalize_upload"
     GET_MANIFEST = "get_manifest"
+    DOWNLOAD = "download"
     FIND_SNAPSHOT = "find_snapshot"
     SNAPSHOT_TO_TEMP = "snapshot_to_temp"
     PIN_ATTACHMENT = "pin_attachment"
@@ -241,6 +241,93 @@ class AttachmentConsumer:
             expected_object_id=object_id,
         )
 
+    def read_owned_attachment(
+        self, *, principal: ArtifactPrincipal, object_id: UUID
+    ) -> ObjectManifest:
+        """Return an authoritative, owner-checked manifest for public reads."""
+        self._require_client(principal)
+        if not isinstance(object_id, UUID):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+            )
+        manifest = _store_call(
+            AttachmentStoreOperation.GET_MANIFEST,
+            lambda: self._store.get_manifest(principal=principal, object_id=object_id),
+        )
+        if not isinstance(manifest, ObjectManifest):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        try:
+            purpose = manifest.purpose
+        except AttributeError:
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            ) from None
+        if not isinstance(purpose, ArtifactPurpose):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        self._validate_manifest(
+            principal=principal,
+            manifest=manifest,
+            expected_purpose=purpose,
+            expected_object_id=object_id,
+            require_available=False,
+        )
+        return manifest
+
+    def download_owned_attachment(
+        self, *, principal: ArtifactPrincipal, object_id: UUID
+    ) -> tuple[ObjectManifest, _ValidatedDownloadChunks]:
+        """Return a closeable, owner-checked canonical stream.
+
+        HTTP consumers must exhaust and verify the stream before response-start.
+        The caller owns closing the iterator even if it is never advanced.
+        """
+        manifest = self.read_owned_attachment(principal=principal, object_id=object_id)
+        if manifest.state is not ArtifactState.AVAILABLE:
+            # Match the canonical store's hidden-object refusal before opening a
+            # stream. The provider repeats this state check to fence a race.
+            raise AttachmentStoreFailure(
+                operation=AttachmentStoreOperation.DOWNLOAD,
+                code=ArtifactErrorCode.OBJECT_NOT_FOUND,
+            )
+        chunks = _store_call(
+            AttachmentStoreOperation.DOWNLOAD,
+            lambda: self._store.download(principal=principal, object_id=object_id),
+        )
+        try:
+            iterator = iter(chunks)
+        except BaseException:  # noqa: BLE001 -- close even on cancellation.
+            # The returned object may own resources even if iter() fails.
+            _close_download_source(chunks, suppress=True)
+            try:
+                raise
+            except TypeError:
+                raise AttachmentConsumerError(
+                    AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+                ) from None
+            except ArtifactError as error:
+                raise AttachmentStoreFailure(
+                    operation=AttachmentStoreOperation.DOWNLOAD,
+                    code=error.code
+                    if isinstance(error.code, ArtifactErrorCode)
+                    else None,
+                ) from None
+            except Exception:  # noqa: BLE001 -- redact unknown iterator-provider details.
+                raise AttachmentStoreFailure(
+                    operation=AttachmentStoreOperation.DOWNLOAD,
+                    code=None,
+                ) from None
+        if iterator is not chunks:
+            _close_download_source(iterator, suppress=True)
+            _close_download_source(chunks, suppress=True)
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        return manifest, _ValidatedDownloadChunks(iterator)
+
     def read_owned_intent_attachment(
         self, *, principal: ArtifactPrincipal, object_id: UUID
     ) -> ObjectManifest:
@@ -420,6 +507,7 @@ class AttachmentConsumer:
         expected_purpose: ArtifactPurpose,
         expected_object_id: UUID | None = None,
         expected_ref: AttachmentRef | None = None,
+        require_available: bool = True,
     ) -> AttachmentRef:
         if not isinstance(manifest, ObjectManifest):
             raise AttachmentConsumerError(
@@ -444,7 +532,9 @@ class AttachmentConsumer:
             raise AttachmentConsumerError(
                 AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
             )
-        if state is not ArtifactState.AVAILABLE or purpose is not expected_purpose:
+        if (
+            require_available and state is not ArtifactState.AVAILABLE
+        ) or purpose is not expected_purpose:
             raise AttachmentConsumerError(
                 AttachmentConsumerErrorCode.INVALID_ATTACHMENT
             )
@@ -536,7 +626,66 @@ def _validated_chunks(chunks: Iterable[bytes]) -> Iterable[bytes]:
         yield chunk
 
 
-def _store_call(operation: AttachmentStoreOperation, call: Callable[[], _T]) -> _T:
+def _close_download_source(source: object, *, suppress: bool = False) -> None:
+    try:
+        close = getattr(source, "close", None)
+        if callable(close):
+            close()
+    except Exception:  # noqa: BLE001 -- never leak provider cleanup details.
+        if not suppress:
+            raise AttachmentStoreFailure(
+                operation=AttachmentStoreOperation.DOWNLOAD, code=None
+            ) from None
+
+
+class _ValidatedDownloadChunks(Iterator[bytes]):
+    """Close the canonical iterator exactly once, including before first next()."""
+
+    def __init__(self, source: Iterator[bytes]) -> None:
+        self._source = source
+        self._closed = False
+
+    def __next__(self) -> bytes:
+        if self._closed:
+            raise StopIteration
+        try:
+            chunk = next(self._source)
+            if not isinstance(chunk, bytes):
+                raise AttachmentConsumerError(
+                    AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+                )
+        except StopIteration:
+            self.close()
+            raise
+        except BaseException:  # noqa: BLE001 -- close even on cancellation.
+            self._close(suppress=True)
+            try:
+                raise
+            except AttachmentConsumerError:
+                raise
+            except ArtifactError as error:
+                raise AttachmentStoreFailure(
+                    operation=AttachmentStoreOperation.DOWNLOAD,
+                    code=error.code
+                    if isinstance(error.code, ArtifactErrorCode)
+                    else None,
+                ) from None
+            except Exception:  # noqa: BLE001 -- redact provider details.
+                raise AttachmentStoreFailure(
+                    operation=AttachmentStoreOperation.DOWNLOAD, code=None
+                ) from None
+        return chunk
+
+    def close(self) -> None:
+        self._close(suppress=False)
+
+    def _close(self, *, suppress: bool) -> None:
+        if not self._closed:
+            self._closed = True
+            _close_download_source(self._source, suppress=suppress)
+
+
+def _store_call[T](operation: AttachmentStoreOperation, call: Callable[[], T]) -> T:
     try:
         return call()
     except AttachmentConsumerError:
