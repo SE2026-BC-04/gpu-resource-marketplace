@@ -5,37 +5,38 @@ rows come from a :class:`ProtectedEvidenceSource`. NO approved source exists: no
 ``simulation_references``, so the default source answers ``CAPABILITY_UNAVAILABLE`` and resolution stays deferred.
 Missing capabilities: ``docs/development/handoffs/phase3/TV3_C_COMPARE_SEAM.md``.
 
-What leaves this module is the subject, the verdict or refusal reason, the category of the reference for a MISMATCH, and
-the ``evidence_version`` of the evidence that was read. No receipt or reference value, and no error of the source, is
-returned, raised or logged.
+What leaves this module is a ``ProtectedVerdict`` (subject, MATCH or MISMATCH, the category of the reference for a
+MISMATCH, the ``EvidenceVersion`` and the ``rule_revision`` of the source) or a plain ``Refused``. No receipt or reference
+value, and no error of the source, is returned, raised or logged. A refusal never decides anything, so it carries no
+version.
 
-``evidence_version`` is opaque: callers only compare it for equality. ``None`` means that none was attested for the asked
-subject. The confirmation here ends before the caller takes its locks and is NOT the lock-time recheck of
-COMPARE-CALL-05.
+The provider never creates, defaults, derives or rotates an ``EvidenceVersion``: it passes on what the source attested,
+after checking its type. The confirmation here ends before the caller takes its locks and is NOT the lock-time recheck
+of COMPARE-CALL-05.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import NoReturn, Protocol
-from uuid import UUID
 
 from gpu_marketplace.disputes.comparison import ReceiptFields, ReferenceFields, category, compare_fields
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refusal, Refused
-from gpu_marketplace.jobs.reputation_policy import ReputationCategory
+from gpu_marketplace.disputes.resolution_ports import EvidenceVersion, ProtectedVerdict
 
 
 @dataclass(frozen=True, slots=True)
 class EvidenceSnapshot:
     """One consistent read of an OPEN Dispute. ``subject`` is what the source holds, not what was asked for.
 
-    ``evidence_version`` is attested by the source and changes whenever the receipt or the reference changes. It is never
-    derived from a protected value; the type cannot check that, so it is an obligation of the source.
+    ``evidence`` is attested by the source and changes whenever the receipt or the reference changes. It is never
+    derived from a protected value; the type cannot check that, so it is an obligation of the source. ``evidence`` and
+    ``rule_revision`` are not yet validated here: they may be anything until the provider has checked them.
     """
 
     subject: DisputeSubject
-    evidence_version: UUID = field(repr=False)  # not yet validated: may be anything
+    evidence: EvidenceVersion = field(repr=False)
+    rule_revision: str = field(repr=False)
     receipt: ReceiptFields | None = field(repr=False)
     reference: ReferenceFields | None = field(repr=False)
 
@@ -48,26 +49,9 @@ class ProtectedEvidenceSource(Protocol):
         """``Refusal.SUBJECT_NOT_ELIGIBLE`` for an unknown or not OPEN Dispute."""
         ...
 
-    def current_version(self, subject: DisputeSubject) -> UUID | None:
+    def current_version(self, subject: DisputeSubject) -> EvidenceVersion | None:
         """``None`` if the evidence is gone."""
         ...
-
-
-@dataclass(frozen=True, slots=True)
-class PinnedVerdict:
-    """MATCH carries no category. MISMATCH carries the category of the reference, never the reference."""
-
-    subject: DisputeSubject
-    comparison: Comparison
-    expected_category: ReputationCategory | None
-    evidence_version: UUID
-
-
-@dataclass(frozen=True, slots=True)
-class PinnedRefusal(Refused):
-    """A refusal is never a decision."""
-
-    evidence_version: UUID | None
 
 
 class UnavailableSource:
@@ -86,68 +70,30 @@ class ProtectedVerdictProvider:
     def __init__(self, source: ProtectedEvidenceSource | None = None) -> None:
         self._source = UnavailableSource() if source is None else source
 
-    def verdict(self, subject: DisputeSubject) -> PinnedVerdict | PinnedRefusal:
+    def verdict(self, subject: DisputeSubject) -> ProtectedVerdict | Refused:
         try:
-            snapshot = self._source.read(subject)
-            if type(snapshot) is Refusal:
-                return PinnedRefusal(subject, snapshot, None)
-            if type(snapshot) is not EvidenceSnapshot:
-                return PinnedRefusal(subject, Refusal.CAPABILITY_UNAVAILABLE, None)
-            if snapshot.subject != subject:
-                return PinnedRefusal(subject, Refusal.IDENTITY_MISMATCH, None)
-            if type(snapshot.evidence_version) is not UUID:
-                return PinnedRefusal(subject, Refusal.REFERENCE_UNSUPPORTED, None)
+            return self._decide(subject)
         except Exception:  # noqa: BLE001 - an error of the source can carry protected values: keep nothing of it
-            return PinnedRefusal(subject, Refusal.CAPABILITY_UNAVAILABLE, None)
-        try:
-            return self._compare(subject, snapshot)
-        except Exception:  # noqa: BLE001 - as above
-            return PinnedRefusal(subject, Refusal.CAPABILITY_UNAVAILABLE, snapshot.evidence_version)
+            return Refused(subject, Refusal.CAPABILITY_UNAVAILABLE)
 
-    def _compare(self, subject: DisputeSubject, snapshot: EvidenceSnapshot) -> PinnedVerdict | PinnedRefusal:
-        version = snapshot.evidence_version
+    def _decide(self, subject: DisputeSubject) -> ProtectedVerdict | Refused:
+        snapshot = self._source.read(subject)
+        if type(snapshot) is Refusal:
+            return Refused(subject, snapshot)
+        if type(snapshot) is not EvidenceSnapshot:
+            return Refused(subject, Refusal.CAPABILITY_UNAVAILABLE)
+        if snapshot.subject != subject:
+            return Refused(subject, Refusal.IDENTITY_MISMATCH)
+        evidence, rule_revision = snapshot.evidence, snapshot.rule_revision
+        if type(evidence) is not EvidenceVersion or type(rule_revision) is not str or not rule_revision:
+            return Refused(subject, Refusal.REFERENCE_UNSUPPORTED)
         compared = compare_fields(subject, snapshot.receipt, snapshot.reference)
         if isinstance(compared, Refused):
-            return PinnedRefusal(subject, compared.reason, version)
+            return Refused(subject, compared.reason)
         current = self._source.current_version(subject)
-        if type(current) is not UUID or current != version:
-            return PinnedRefusal(subject, Refusal.EVIDENCE_UNAVAILABLE, version)
+        if type(current) is not EvidenceVersion or current != evidence:
+            return Refused(subject, Refusal.EVIDENCE_UNAVAILABLE)
         expected = None
         if compared.comparison is Comparison.MISMATCH:
             expected = category(snapshot.reference.expected_outcome, snapshot.reference.expected_failure_reason)
-        return PinnedVerdict(subject, compared.comparison, expected, version)
-
-
-@dataclass(frozen=True, slots=True)
-class AdaptedVerdict[V]:
-    """The resolver's value and, apart from it, the evidence version it was computed from."""
-
-    verdict: V | Refused
-    evidence_version: UUID | None
-
-
-class ResolverVerdictAdapter[V]:
-    """Shim to a resolver that accepts exactly its own verdict type or ``Refused`` (``ProtectedVerdictPort``, PR #291).
-
-    ``make_verdict`` is that verdict type, passed in by the composition: it is not on ``main``. ``verdict`` DROPS the
-    evidence version, so it does not satisfy COMPARE-CALL-05: a protected source must not be wired to a resolver
-    through it until the resolver takes ``pinned`` and rechecks the version under its locks.
-    """
-
-    def __init__(
-        self,
-        provider: ProtectedVerdictProvider,
-        make_verdict: Callable[[DisputeSubject, Comparison, ReputationCategory | None], V],
-    ) -> None:
-        self._provider = provider
-        self._make_verdict = make_verdict
-
-    def pinned(self, subject: DisputeSubject) -> AdaptedVerdict[V]:
-        result = self._provider.verdict(subject)
-        if isinstance(result, PinnedRefusal):
-            return AdaptedVerdict(Refused(result.subject, result.reason), result.evidence_version)
-        verdict = self._make_verdict(result.subject, result.comparison, result.expected_category)
-        return AdaptedVerdict(verdict, result.evidence_version)
-
-    def verdict(self, subject: DisputeSubject) -> V | Refused:
-        return self.pinned(subject).verdict
+        return ProtectedVerdict(subject, compared.comparison, expected, evidence, rule_revision)

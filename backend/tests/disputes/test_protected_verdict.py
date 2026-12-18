@@ -67,7 +67,7 @@ def test_it_never_equals_its_raw_value_and_has_no_ordering() -> None:
     assert value != EvidenceVersion(value)
     assert EvidenceVersion(value) != str(value)
     with pytest.raises(TypeError):
-        EvidenceVersion(value) < EvidenceVersion(uuid4())  # type: ignore[operator]
+        _ = EvidenceVersion(value) < EvidenceVersion(uuid4())  # type: ignore[operator]
     with pytest.raises(TypeError):
         sorted([EvidenceVersion(value), EvidenceVersion(uuid4())])  # type: ignore[type-var]
 
