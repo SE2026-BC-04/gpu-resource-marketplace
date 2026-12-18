@@ -17,8 +17,9 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from gpu_marketplace.storage.ports import DOWNLOAD_CHUNK_BYTES
+
 T = TypeVar("T")
-_CHUNK = 64 * 1024
 
 
 class StoreRejected(Exception):
@@ -112,7 +113,7 @@ class S3ObjectStore:
     def read(self, key: str, version: str) -> Iterator[bytes]:
         body = _call(lambda: self._client.get_object(Bucket=self._bucket, Key=key, VersionId=version))["Body"]
         try:
-            while chunk := _call(lambda: body.read(_CHUNK)):
+            while chunk := _call(lambda: body.read(DOWNLOAD_CHUNK_BYTES)):
                 yield chunk
         finally:
             body.close()
