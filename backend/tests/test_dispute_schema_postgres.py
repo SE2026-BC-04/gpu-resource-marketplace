@@ -451,8 +451,13 @@ def test_the_manager_writes_retention_exceptions_only(conn: Connection, graph: G
         "UPDATE retention_exceptions SET critical_due_at = critical_due_at + interval '1 day'",
         "UPDATE retention_exceptions SET detected_at = now()",
         "DELETE FROM retention_exceptions",
-        "SELECT reason FROM disputes",  # 0027 grants the Manager only (id, job_id, status, decision)
-        "UPDATE disputes SET status = 'RESOLVED'",
+        # 0028 (B-DIS authority) gives the Manager the lifecycle read and the resolution update; the filing evidence,
+        # the free text and every identity column stay out of reach.
+        "SELECT reason FROM disputes",
+        "SELECT client_id FROM disputes",
+        "SELECT filed_at FROM disputes",
+        "UPDATE disputes SET reason = 'x'",
+        "UPDATE disputes SET client_id = gen_random_uuid()",
         "INSERT INTO disputes (job_id) VALUES (gen_random_uuid())",
         "DELETE FROM disputes",
     ):
