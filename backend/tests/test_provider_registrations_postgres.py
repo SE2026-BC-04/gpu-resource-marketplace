@@ -44,6 +44,7 @@ from test_schema_constraints import add_worker, violated
 
 PARENT_REVISION = "0024_listing_versions"
 REVISION = "0025_provider_registrations"
+HEAD = "0029_provider_quarantine_guard"  # the quarantine fix; the database of these tests is migrated to it
 
 CHAIN = 11155111
 REGISTRY = b"\x66" * 20
@@ -123,7 +124,7 @@ def privilege_refusal(call) -> None:  # noqa: ANN001
 
 @pytest.fixture
 def database(owner: Engine, logins: Logins, alembic_config: Config) -> Engine:  # noqa: F811
-    command.upgrade(alembic_config, REVISION)
+    command.upgrade(alembic_config, "head")
     return owner
 
 
@@ -509,14 +510,16 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
 ) -> None:
     owner = scene.owner
     script = ScriptDirectory.from_config(alembic_config)
-    assert script.get_heads() == ["0028_dispute_authority"]  # a later revision, approved by name
+    assert script.get_heads() == [HEAD]
+    assert script.get_revision(HEAD).down_revision == "0028_dispute_authority"
+    assert script.get_revision("0027_settlement_obligation").down_revision == "0026_b_admit_admission"
     assert script.get_revision("0026_b_admit_admission").down_revision == REVISION
     assert script.get_revision("0028_dispute_authority").down_revision == "0027_settlement_obligation"
     assert script.get_revision(REVISION).down_revision == PARENT_REVISION
     with owner.connect() as connection:
         for table in TABLES:
             assert connection.execute(text(f"SELECT count(*) FROM {table}")).scalar_one() == 0
-        assert readiness.provider_registration_problems(connection) == []
+        assert readiness.provider_quarantine_problems(connection) == []
     scene.registered()
 
     # the downgrade preserves stored rows: it refuses as a whole while any exists
@@ -524,8 +527,8 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
         command.downgrade(alembic_config, PARENT_REVISION)
     with owner.connect() as connection:
         assert connection.execute(text("SELECT count(*) FROM provider_registrations")).scalar_one() == 1
-        # The fixture upgraded only to 0025; its refused downgrade leaves that revision in place.
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == REVISION
+        # The refused downgrade leaves the fixture's head intact.
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
 
     with owner.begin() as connection:
         connection.execute(text("DELETE FROM provider_registrations"))
@@ -549,11 +552,12 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
         assert "precondition_code" not in held(connection, MANAGER, "chain_actions", "SELECT")  # exactly that grant is revoked
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == PARENT_REVISION
 
-    command.upgrade(alembic_config, REVISION)  # and the revision installs again, with nothing left over
+    command.upgrade(alembic_config, "head")  # and the revision installs again, with nothing left over
     with owner.connect() as connection:
-        assert readiness.provider_registration_problems(connection) == []
+        assert readiness.provider_quarantine_problems(connection) == []
         assert "user_id" in held(connection, MANAGER, "workers", "SELECT")
         assert "precondition_code" in held(connection, MANAGER, "chain_actions", "SELECT")
+        assert "quarantine_reason" in held(connection, MANAGER, "chain_actions", "SELECT")
 
 
 # --- BP-02 -------------------------------------------------------------------------------
@@ -1698,12 +1702,12 @@ def test_r295_05_no_role_clears_a_pending_action_without_its_event(registered: S
 )
 def test_r295_06_readiness_names_each_same_name_drift(database: Engine, statement: str, code: ProblemCode) -> None:
     with database.connect() as connection:
-        assert readiness.provider_registration_problems(connection) == []
+        assert readiness.provider_quarantine_problems(connection) == []
     with database.connect() as connection:
         transaction = connection.begin()
         try:
             connection.execute(text(statement))
-            assert code in {problem.code for problem in readiness.provider_registration_problems(connection)}, statement
+            assert code in {problem.code for problem in readiness.provider_quarantine_problems(connection)}, statement
         finally:
             transaction.rollback()
 

@@ -10,6 +10,7 @@ from hashlib import sha256
 from time import monotonic, sleep
 from uuid import UUID
 
+import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
@@ -84,13 +85,17 @@ def test_bounded_actual_ports_revisit_blocked_head_and_progress_other_listing(
         UUID(blocked.listing_id), proofs[UUID(blocked.worker_id)]
     )
     assert isinstance(first, Allocated) and first.job_id == UUID(blocked.job_id)
-    # Capacity can shrink to the queued maximum after the first 3-GPU reservation.
-    # The 4-GPU FIFO head then cannot fit in the one remaining GPU.
+    # DRT-03: two GPUs remain free after the first 3-GPU reservation.
+    # The 4-GPU FIFO head blocks the later 1-GPU Job on this Listing.
     with r2_database.begin() as owner:
         owner.execute(
-            text("UPDATE gpu_listings SET total_gpu_count = 4 WHERE id = :id"),
+            text("UPDATE gpu_listings SET total_gpu_count = 5 WHERE id = :id"),
             {"id": blocked.listing_id},
         )
+        assert owner.execute(
+            text("SELECT total_gpu_count - allocated_gpu_count FROM gpu_listings WHERE id = :id"),
+            {"id": blocked.listing_id},
+        ).scalar_one() == 2
     outcomes: dict[UUID, list[object]] = {UUID(seed.listing_id): [] for seed in seeds}
     cursor = None
     for _ in range(2):
@@ -159,10 +164,11 @@ def test_bounded_actual_ports_revisit_blocked_head_and_progress_other_listing(
     assert manager.pool.checkedout() == 0
 
 
+@pytest.mark.parametrize("held_lock", ["job", "listing"])
 def test_held_head_on_one_listing_does_not_block_an_independent_actual_port(
-    r2_database: Engine, native_engines: dict[str, Engine]
+    r2_database: Engine, native_engines: dict[str, Engine], held_lock: str,
 ) -> None:
-    """P2D-DRT-02/03: another Listing can allocate before the held head unlocks."""
+    """P2D-DRT-02/03: another Listing progresses while the head is held."""
     with r2_database.begin() as owner:
         held = seed_phase1(owner, status="QUEUED")
         independent = seed_phase1(owner, status="QUEUED")
@@ -180,10 +186,18 @@ def test_held_head_on_one_listing_does_not_block_an_independent_actual_port(
     with r2_database.connect() as blocker:
         block_transaction = blocker.begin()
         try:
-            blocker.execute(
-                text("SELECT id FROM jobs WHERE id = :id FOR UPDATE"),
-                {"id": held.job_id},
-            ).one()
+            if held_lock == "job":
+                blocker.execute(
+                    text("SELECT id FROM jobs WHERE id = :id FOR UPDATE"),
+                    {"id": held.job_id},
+                ).one()
+            else:
+                # A PAUSE transaction holds the Listing row; rolling it back
+                # lets the original FIFO head proceed after the other Listing.
+                blocker.execute(
+                    text("UPDATE gpu_listings SET status = 'PAUSED' WHERE id = :id"),
+                    {"id": held.listing_id},
+                )
             with ThreadPoolExecutor(max_workers=2) as executor:
                 waiting = executor.submit(
                     allocation.allocate_one_listing, UUID(held.listing_id),
