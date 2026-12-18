@@ -1,6 +1,8 @@
 import json
+import logging
 
 from fastapi.testclient import TestClient
+import pytest
 
 from gpu_marketplace.api.app import create_app
 from gpu_marketplace.common.config import Settings
@@ -8,6 +10,18 @@ from gpu_marketplace.common.config import Settings
 JWT_SECRET = "api-health-tests-only-secret-32-bytes-minimum"
 LISTING_CURSOR_SECRET = "api-health-listing-cursor-key-at-least-32-bytes"
 JOBS_CURSOR_SECRET = "api-health-jobs-cursor-key-at-least-32-bytes"
+
+
+@pytest.fixture(autouse=True)
+def restore_root_logging():
+    # create_app configures global logging; capsys streams are closed after each test.
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    try:
+        yield
+    finally:
+        root.handlers[:] = handlers
+        root.setLevel(level)
 
 
 def settings() -> Settings:
