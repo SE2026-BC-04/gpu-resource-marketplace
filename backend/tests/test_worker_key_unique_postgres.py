@@ -223,9 +223,9 @@ def test_a_fresh_or_lagging_database_upgrades_to_head(
 def test_the_earlier_revisions_name_the_new_head(alembic_config: Config) -> None:
     script = ScriptDirectory.from_config(alembic_config)
 
-    assert script.get_heads() == [HEAD]
+    assert script.get_heads() == ["0030_c_faucet_store"]
     for revision in ("0008_manager_revision_read", "0009_outbox_repair_fence", PARENT, REVISION):
-        assert {REVISION, HEAD} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
+        assert {REVISION, HEAD, "0030_c_faucet_store"} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
 
 
 def test_upgrade_refuses_existing_duplicates_and_changes_nothing(at_parent: Engine, alembic_config: Config) -> None:

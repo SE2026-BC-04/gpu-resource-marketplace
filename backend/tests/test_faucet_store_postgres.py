@@ -1,11 +1,9 @@
-"""``repositories/faucet.py`` and the ``faucet_claims`` DDL of ``TV2_FAUCET_STORE.md`` on real PostgreSQL (FS-01 to FS-14, FS-17 to FS-20).
+"""FaucetStore runtime and migration regression on real PostgreSQL (FS-01 to FS-23).
 
-No migration carries the table yet: the database is upgraded to ``0023_escrow_intent_schema`` and the SQL blocks between
-the ``faucet-ddl`` markers of the handoff are executed as the owner, so the text that is reviewed is the text that is
-tested. ``gpm_api_app`` does every store call and ``gpm_manager_app`` every Manager statement. Waiting is by a barrier on
-``pg_locks`` (every contender is blocked), never by a fixed sleep. Only the disposable cluster that passes
-``db_safety.py`` is used; otherwise these tests are NOT_RUN. The migration, readiness and downgrade oracle (FS-15) and
-FS-16 (finish against actual relay-closed actions) are not here: they wait for the numbered revision and for A-RELAY integration.
+The accepted migration chain through 0030 is installed on a disposable cluster. ``gpm_api_app`` does every store call
+and ``gpm_manager_app`` every Manager statement. Waiting is by a barrier on ``pg_locks`` (every contender is blocked),
+never by a fixed sleep. Only the disposable cluster that passes ``db_safety.py`` is used; otherwise these tests are
+NOT_RUN. FS-16 (finish against actual relay-closed actions) remains NOT_RUN until A-RELAY integration exists.
 """
 
 from __future__ import annotations
@@ -60,7 +58,8 @@ from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rol
 )
 from test_schema_constraints import add_user
 
-REVISION = "0024_listing_versions"
+REVISION = "0030_c_faucet_store"
+PARENT_REVISION = "0029_provider_quarantine_guard"
 HANDOFF = Path(__file__).resolve().parents[2] / "docs/development/handoffs/phase3/TV2_FAUCET_STORE.md"
 CHAIN = 31337
 TOKEN = DeploymentKey(CHAIN, b"\x22" * 20, b"\xdd" * 32)
@@ -83,16 +82,13 @@ def handoff_ddl() -> list[str]:
     document = HANDOFF.read_text(encoding="utf-8")
     begin, end = document.index("<!-- faucet-ddl:begin -->"), document.index("<!-- faucet-ddl:end -->")
     blocks = re.findall(r"```sql\n(.*?)\n```", document[begin:end], flags=re.DOTALL)
-    assert len(blocks) == 14, "the DDL block list of the handoff changed; update this test with it"
+    assert len(blocks) == 13, "the DDL block list of the handoff changed; update this test with it"
     return blocks
 
 
 @pytest.fixture
 def database(owner: Engine, logins: Logins, alembic_config: Config) -> Engine:  # noqa: F811
     command.upgrade(alembic_config, REVISION)
-    with owner.begin() as connection:
-        for statement in handoff_ddl():
-            connection.exec_driver_sql(statement)
     return owner
 
 
@@ -176,13 +172,14 @@ def call(
     key: UUID | None = None,
     token: DeploymentKey = TOKEN,
     claim_id: bytes | None = None,
+    claim_epoch: int = EPOCH,
     expires: int = EXPIRES,
     recipient: bytes | None = None,
 ) -> Call:
     claim_id = claim_id or next(_claim_ids).to_bytes(32, "big")
     recipient = recipient or account.address
-    request = ClaimRequest(account.user, key or uuid4(), fingerprint(token), account.binding, recipient, EPOCH, expires)
-    arguments = recipient.rjust(32, b"\0") + EPOCH.to_bytes(32, "big") + expires.to_bytes(32, "big")
+    request = ClaimRequest(account.user, key or uuid4(), fingerprint(token), account.binding, recipient, claim_epoch, expires)
+    arguments = recipient.rjust(32, b"\0") + claim_epoch.to_bytes(32, "big") + expires.to_bytes(32, "big")
     action = NewAction(
         deployment=token,
         action_id=claim_id,
@@ -278,6 +275,24 @@ def race(database: Engine, calls: list[Callable[[], object]]) -> list[object]:
 
 
 # --- FS-01 grants ---------------------------------------------------------------------
+
+
+def test_fs00_migration_matches_the_reviewed_handoff_and_inherits_quarantine_grant(script) -> None:  # noqa: ANN001, F811
+    module = script.get_revision(REVISION).module
+
+    def normalize(statements: tuple[str, ...] | list[str]) -> list[str]:
+        return [" ".join(statement.split()) for statement in statements]
+
+    assert script.get_revision(REVISION).down_revision == PARENT_REVISION
+    assert normalize(module.HANDOFF_DDL) == normalize(handoff_ddl())
+    assert module.RUNTIME_GRANTS == (
+        ("gpm_api_rw", "SELECT", "faucet_claims", tuple(COLUMNS.split())),
+        ("gpm_api_rw", "INSERT", "faucet_claims", tuple(INSERTED.split())),
+        ("gpm_manager_rw", "SELECT", "faucet_claims", tuple(COLUMNS.split())),
+        ("gpm_manager_rw", "UPDATE", "faucet_claims", ("state", "version")),
+    )
+    assert all(table != "chain_actions" for _, _, table, _ in module.RUNTIME_GRANTS)
+    assert "quarantine_reason" not in " ".join(module.GRANT_SQL)
 
 
 def test_fs01_the_grant_matrix_is_exact(database: Engine) -> None:
@@ -634,6 +649,47 @@ def test_fs08_concurrent_reservations_never_pass_the_cooldown(
             results = [attempt.result(timeout=60) for attempt in attempts]
         assert [result.result for result in results] == [ReserveResult.COOLDOWN] * len(calls)
         assert counts(database) == (1, 1)
+
+
+def test_fs23_a_token_lock_wait_never_rebases_the_captured_chain_epoch(
+    make_store: Callable[..., PostgresFaucetStore], database: Engine
+) -> None:
+    account = new_account(database)
+    with database.connect() as connection:
+        database_epoch = connection.execute(
+            text("SELECT floor(extract(epoch FROM clock_timestamp()) / 86400)::bigint")
+        ).scalar_one()
+    captured_epoch = int(database_epoch) - 1
+    expiry = int(database_epoch) * 86400
+    made = call(account, claim_epoch=captured_epoch, expires=expiry)
+    token_lock = f"faucet:{TOKEN.chain_id}:{TOKEN.contract.hex()}:{TOKEN.deployment_id.hex()}"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with database.begin() as blocker:
+            blocker.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"), {"name": token_lock}
+            )
+            attempt = pool.submit(reserve, make_store(), made)
+            wait_until_blocked(database, 1)
+            assert not attempt.done()
+        assert attempt.result(timeout=60).result is ReserveResult.RESERVED
+
+    with database.connect() as connection:
+        row = connection.execute(
+            text(
+                "SELECT f.claim_epoch, f.expires_at, a.calldata FROM faucet_claims f JOIN chain_actions a"
+                " ON a.chain_id = f.chain_id AND a.target_contract = f.token_contract"
+                " AND a.deployment_id = f.deployment_id AND a.action_id = f.claim_id WHERE f.id = :id"
+            ),
+            {"id": made.action.obligation_id},
+        ).one()
+        after_wait_epoch = connection.execute(
+            text("SELECT floor(extract(epoch FROM clock_timestamp()) / 86400)::bigint")
+        ).scalar_one()
+    assert int(after_wait_epoch) >= captured_epoch + 1
+    assert (row.claim_epoch, row.expires_at) == (captured_epoch, expiry)
+    assert int.from_bytes(bytes(row.calldata)[68:100], "big") == captured_epoch
+    assert int.from_bytes(bytes(row.calldata)[100:132], "big") == expiry
 
 
 # --- FS-08 cap ------------------------------------------------------------------------
@@ -1209,19 +1265,31 @@ def test_fs22_an_ordinary_close_still_mints_or_releases(
     assert make_finisher().finish_claim(claim, 1) is expected
 
 
-def test_fs22_the_manager_gained_exactly_one_column_on_chain_actions(database: Engine) -> None:
+def test_fs22_manager_chain_action_reads_match_the_approved_cumulative_acl(database: Engine, script) -> None:  # noqa: ANN001, F811
     query = (
         "SELECT string_agg(a.attname, ' ' ORDER BY a.attname) FROM pg_attribute a"
         " WHERE a.attrelid = 'public.chain_actions'::regclass AND a.attnum > 0 AND NOT a.attisdropped"
         " AND has_column_privilege(:role, 'public.chain_actions'::regclass, a.attnum, 'SELECT')"
     )
     read_set = "id chain_id target_contract deployment_id action_id kind expected_digest obligation_id call_fingerprint state"
+    manager_reads = set(read_set.split())
+    for revision in (
+        "0025_provider_registrations",
+        "0027_settlement_obligation",
+        "0029_provider_quarantine_guard",
+    ):
+        manager_reads.update(
+            column
+            for group, privilege, table, columns in script.get_revision(revision).module.RUNTIME_GRANTS
+            if (group, privilege, table) == ("gpm_manager_rw", "SELECT", "chain_actions")
+            for column in columns
+        )
     with database.connect() as c:
         def columns(role: str) -> set[str]:
             return set((c.execute(text(query), {"role": role}).scalar() or "").split())
 
-        assert columns("gpm_manager_rw") == set(read_set.split()) | {"quarantine_reason"}
-        assert columns("gpm_manager_app") == columns("gpm_manager_rw")
-        assert "quarantine_reason" not in columns("gpm_api_rw")
-        assert "quarantine_reason" not in columns("gpm_api_app")
+        assert columns("gpm_manager_rw") == manager_reads
+        assert columns("gpm_manager_app") == manager_reads
+        assert columns("gpm_api_rw") == set(read_set.split())
+        assert columns("gpm_api_app") == set(read_set.split())
         assert "quarantine_reason" not in columns("gpm_indexer_rw")

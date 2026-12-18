@@ -2,7 +2,7 @@
 
 **Delivery ID:** C-FAUCET (TV2 FaucetStore adapter). **Change class:** L3 (schema, grants, transaction order).
 
-**Status: PROPOSED, for its own scoped G3.** Nothing here is a migration, a grant or an accepted contract. The DDL below is the exact candidate for G3; the adapter and the native tests in this PR run it on a test database only. No revision number is chosen (section 2). This file does not accept C-FAUCET, does not land #269 and does not authorize a mint, a deployment or funded activation.
+**Status: PROPOSED, Draft/HOLD.** Migration 0030 carries the exact DDL and column grants below. The combined #324/#293 head is based on `main` `7e8bc9cf` (#324 merged), and the native PostgreSQL regression has been run on that tree. Full CI is pending. This handoff does not accept a wider C-FAUCET contract and does not authorize a mint, deployment or funded activation.
 
 **Asked for by:** TV1 `DEC-P3-CFAUCET-SERVICE-01` D3 and section 3 ([#269 comment](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/269)): TV2 owns the PostgreSQL atomic reserve and enqueue, native role and ACL, cap and cooldown concurrency and reconciliation; any new faucet DDL or ACL needs its own scoped G3. The remediation closeout asks for the authoritative handoff on TV2's lane to follow the agreed port (P3-01); section 11 lists the lines of `TV2_B_FIN_SCHEMA_INTERFACE.md` section 5.3 to change at G3.
 
@@ -10,8 +10,8 @@
 
 | Source | What it fixes |
 |---|---|
-| #269 at `09cd650d` (Draft): `chain_accounts/ports.py` `FaucetStore`, `ClaimRequest`, `ReserveResult`, `claim_request_fingerprint`; `faucet/service.py` | the port, the typed results, the unknown-COMMIT behaviour of the service |
-| `main` at `112a42ab`: `faucet/eligibility.py`, `chain_accounts/ports.py` (`FaucetStore` without the #269 docstring changes) | the pure eligibility rule `decide(facts, limits, now)` |
+| #269 (merged): `chain_accounts/ports.py` `FaucetStore`, `ClaimRequest`, `ReserveResult`, `claim_request_fingerprint` | the port, the typed results and the canonical request fingerprint |
+| `main` at `7e8bc9cf` (includes merged #324): `faucet/eligibility.py`, `chain_accounts/ports.py` (`FaucetStore` without the #269 docstring changes) | the pure eligibility rule `decide(facts, limits, now)` and the reviewed predecessor |
 | `TV2_B_FIN_SCHEMA_INTERFACE.md` section 2.1 (`faucet_claims`), 2.3, 3, 4, 5.3, 7 (FIN-06, FIN-07) | table shape, grant matrix, atomic enqueue, oracles |
 | `0021_wallet_binding_schema`, `repositories/wallet.py` | `wallet_bindings`, the wallet advisory lock `wallet:{user}:{chain}`, adapter style |
 | `0022_chain_relay_schema`, `repositories/chain_relay.py` `enqueue_action` | `chain_actions`, RLS (API reads and inserts `MINT_CLAIM`), the enqueue lock, the read set |
@@ -20,19 +20,19 @@
 
 ## 1. Scope
 
-In: the table `faucet_claims`, its guard, indexes and grants; the adapter `repositories/faucet.py` (`reserve_claim`, `read_claim`, `read_claim_by_id`); lock order; unknown-COMMIT readback; native tests.
+In: migration 0030 and its `faucet_claims` table, guards, indexes, grants and readiness pins; the adapter `repositories/faucet.py` (`reserve_claim`, `read_claim`, `read_claim_by_id`, `finish_claim`); lock order; unknown-COMMIT readback; native tests.
 
-Out: `finish_claim` (section 12), reconciliation of RESERVED claims, minting and relaying (A-RELAY), the HTTP route and its status mapping, claim lifetime, daily cap, cooldown and release parameter values (`PENDING_PARAMS`), gas provisioning (D2, outside C-FAUCET), any new role, login, service or second table.
+Out: reconciliation of RESERVED claims, actual minting and relaying (A-RELAY), the HTTP route and its status mapping, claim lifetime, daily cap, cooldown and release parameter values (`PENDING_PARAMS`), gas provisioning (D2, outside C-FAUCET), any new role, login, or second table.
 
 ## 2. Migration lane
 
-One revision. It is not numbered here. The lane order, set by the other open slices, is D-LIST `0024` (`0024_listing_versions`), then B04B-P, B-ADMIT, B-SETTLE, B-DIS, then this one; the number and the parent are assigned at G3, from the single accepted head of `main` at that time. Provisional id: `faucet_claims_provisional`. This PR adds no file under `backend/migrations/versions/`: a revision now would be a second head and every earlier revision pins its approved heads, so the number cannot be guessed. The native tests apply the DDL of section 3 to a database upgraded to `0023_escrow_intent_schema` instead.
+One revision: `0030_c_faucet_store`, predecessor `0029_provider_quarantine_guard`. Every earlier migration that checks approved heads now names 0030; the graph remains a single head. Native FaucetStore tests upgrade through 0030, and migration tests exercise both directions between 0029 and 0030.
 
 The revision follows the `0023` pattern: live preflight, offline SQL refused, `SET LOCAL lock_timeout`, privilege read-back before and after, exactly one row in `alembic_version` equal to the parent, one approved head.
 
 ## 3. DDL (exact candidate)
 
-The native tests execute the SQL blocks between the two markers below, in order, as the database owner. Nothing else creates the table in the tests, so the text here is what is tested.
+The migration defines these exact SQL blocks. A native test compares the migration statements against this handoff, and PostgreSQL tests execute the migration rather than re-creating the objects independently.
 
 <!-- faucet-ddl:begin -->
 
@@ -195,10 +195,6 @@ GRANT INSERT (id, user_id, request_key, request_fingerprint, wallet_binding_id, 
 GRANT UPDATE (state, version) ON public.faucet_claims TO gpm_manager_rw
 ```
 
-```sql
-GRANT SELECT (quarantine_reason) ON public.chain_actions TO gpm_manager_rw
-```
-
 <!-- faucet-ddl:end -->
 
 Notes on the DDL, each a difference from or a reading of `TV2_B_FIN_SCHEMA_INTERFACE.md` section 2.1 that TV1 should confirm at G3:
@@ -224,15 +220,15 @@ No new role and no new login. `gpm_api_rw` and `gpm_manager_rw` exist (`0002`, `
 
 Deviation from the matrix of `TV2_B_FIN_SCHEMA_INTERFACE.md` section 3, which lists `S` for the Indexer: it is withheld here because no Indexer consumer of `faucet_claims` exists (Q6). A subset of the accepted matrix needs no new decision to add later.
 
-One grant outside `faucet_claims` (section 19): `gpm_manager_rw` `SELECT (quarantine_reason)` on `chain_actions`, nothing else.
+The Manager's `SELECT (quarantine_reason)` on `chain_actions` is inherited from 0029. This revision does not grant or revoke it. The approved cumulative Manager read set also includes `precondition_code` from 0025 and `event_tx_hash`, `event_log_index` from 0027; 0030 adds no `chain_actions` privilege.
 
 Grants this slice relies on and does not change: `0022` gives the API `SELECT` on the `chain_actions` read set and `INSERT` of the identity columns with RLS limited to `MINT_CLAIM`, and the Manager `SELECT` of `MINT_CLAIM` rows. `0021` gives both `SELECT` on `wallet_bindings`.
 
 ## 5. Readiness pins and downgrade rule
 
-**Readiness (at G3, in the revision and in `common/rollout_readiness.py`):** the new head by name in the approved descendants; `faucet_claims` with its constraints and the three indexes by name; `trg_faucet_claims_guard` present, enabled, `BEFORE INSERT OR UPDATE ... FOR EACH ROW`; `fn_faucet_claims_guard` with its body fingerprint, `SECURITY INVOKER`, `search_path = pg_catalog`; the privilege matrix of section 4 read back from `has_column_privilege` for every runtime login and inherited membership. Failing closed when the guard is missing or disabled is the composition root's job, as `D7_READY` is for the listing guard; no code for it is in this PR.
+**Readiness:** the 0030 head by name in the approved descendants; cumulative runtime ACLs through 0029, including the 0025/0027/0029 `chain_actions` reads, plus only the FaucetStore columns; exact `faucet_claims` columns, constraints and indexes; both guard functions fingerprinted and `SECURITY INVOKER` with `search_path = pg_catalog`; the immediate claim guard and deferred `chain_actions` orphan trigger, including its `MINT_CLAIM` predicate. The 0029 quarantine grant and provider guard remain pinned.
 
-**Downgrade:** with `faucet_claims` locked `ACCESS EXCLUSIVE`, refuse while the table holds any row: claims are evidence, there is no override, and a later upgrade would otherwise let a deleted claim's `request_key` or `claim_id` be used again. When empty: drop the table, then the function. Order is the reverse of the lane, so it runs before the parent's downgrade.
+**Downgrade:** take `chain_actions` and `faucet_claims` `ACCESS EXCLUSIVE NOWAIT` in the reservation's order; refuse if any claim row exists. When empty, drop the deferred trigger from `chain_actions`, its function, the faucet guard trigger, its function, then `faucet_claims`. Dropping the table removes only this revision's ACLs; the inherited 0029 quarantine grant remains. A lock conflict aborts without changing either object.
 
 ## 6. Transaction and lock order
 
@@ -252,6 +248,8 @@ All calls run on the existing unit of work, `READ COMMITTED`, as `gpm_api_app` (
 | 7 | `enqueue_action(tx, action)` (takes `chain_enqueue:` lock, inserts the `MINT_CLAIM`); anything other than `CREATED` fails closed | F4 |
 | 8 | insert the `faucet_claims` row (`id = action.obligation_id`, `claim_id = action.action_id`, `amount = limits.amount`) | row |
 | 9 | `COMMIT` | |
+
+The service/composition supplies chain time before `reserve_claim`. If a database lock wait crosses the UTC epoch boundary, the store keeps that supplied `claim_epoch` and `expires_at` in the cap query, persisted row and action calldata; it never substitutes database time. `ComputeToken.mintClaim` rejects a stale epoch or expiry on chain. Native regression pins the captured values across a blocked reservation. End-to-end relay submission across that boundary remains **NOT_RUN** while the authenticated Relay caller is missing.
 
 A refusal returns through `Abandon`: the transaction rolls back, so no row and no action exist.
 
@@ -309,32 +307,33 @@ The wallet cooldown is by `recipient` within one token deployment, across accoun
 
 ## 10. Native test plan
 
-PostgreSQL 16, real logins `gpm_api_app` and `gpm_manager_app`, barriers rather than sleeps (the existing `_race` pattern holds a table lock so every call starts together). File: `backend/tests/test_faucet_store_postgres.py`. Status: **written, NOT_RUN until CI**; CI is the test run, and nothing is claimed until it passes on the exact head. All start from `0023_escrow_intent_schema` plus the DDL of section 3.
+PostgreSQL 16, real logins `gpm_api_app` and `gpm_manager_app`, barriers rather than sleeps (the existing `_race` pattern holds a table lock so every call starts together). File: `backend/tests/test_faucet_store_postgres.py`; migration tests start at 0029 and exercise 0030 both ways. Status: **native regression PASS on the combined head; Full CI pending**. Actual Relay integration remains NOT_RUN. The API and Manager tests upgrade through Alembic head 0030.
 
 | ID | Oracle | State |
 |---|---|---|
-| FS-01 | the grant matrix of section 4 is exact for every login and inherited membership; `PUBLIC`, relay, anchor, purge and indexer have nothing; no `DELETE` | written |
-| FS-02 | the table refuses a fraction, `NaN`, zero, `2^256`, wrong lengths, an all-zero id, an expiry outside its epoch | written |
-| FS-03 | a reservation creates one claim row and one `MINT_CLAIM` action, `claim_id` equals the action id, `id` equals `obligation_id`, state `RESERVED`, version 1 | written |
-| FS-04 | replay: same key and fingerprint returns the original claim id and writes nothing; other fingerprint is `KEY_REUSED`; the replay holds after a rebind, after the account is disabled and after expiry, and is decided before cooldown and cap | written |
-| FS-05 | two concurrent reservations with one key: one `RESERVED`, one `ALREADY_RESERVED`, one row, one action | written |
-| FS-06 | binding fence: stale binding id, another recipient, revoked binding, disabled account give `BINDING_STALE` and write nothing; a rebind holding the wallet lock makes the reservation wait and then refuse | written |
-| FS-07 | account cooldown and wallet cooldown (a second account on the same recipient), exactly at the boundary; `RELEASED` rows do not count | written |
-| FS-08 | concurrent reservations of different accounts at the daily cap: never above the cap, `RESERVED` rows count | written |
-| FS-09 | unknown COMMIT, both ways: after a real commit `read_claim` returns the claim; after a rollback it returns `None` and the same ids reserve once | written |
-| FS-10 | `read_claim` waits for an in-doubt key lock and answers only after it ends | written |
-| FS-11 | the update guard: `MINTED` only with a `SUCCEEDED` action, `RELEASED` only with `NOT_APPLICABLE`, never with `PENDING` or `CONFLICT`, terminal states frozen, identity columns immutable, version by one; the API cannot update | written |
-| FS-12 | arguments refused before any write: a calldata that disagrees with the request, a foreign kind, `business_id` different from `action_id` | written |
-| FS-13 | the same key under another deployment is `KEY_REUSED` and creates no second claim | written |
-| FS-14 | a failing step 8 (a claim id already used) leaves neither a claim nor an action | written |
-| FS-15 | migration lane: upgrade from the accepted parent gives one head; preflight refuses a second head; downgrade refuses with a row and then removes the table and function; readiness pins the guard and its fingerprint; offline SQL refused | NOT_RUN, needs the numbered revision at G3 |
-| FS-16 | `finish_claim` against actual relay-closed actions (finalized evidence from A-RELAY) | NOT_RUN: fixture closure only, no relay integration |
-| FS-17 | orphan and mismatched `MINT_CLAIM` cannot commit; claim and action commit together; one claim per action | written |
-| FS-18 | `finish_claim`: SUCCEEDED gives MINTED, NOT_APPLICABLE gives RELEASED, PENDING and CONFLICT keep RESERVED, stale version, terminal replay, competing closers, unknown COMMIT and serialized readback | written |
-| FS-19 | adapter refuses a wrong fingerprint, a foreign deployment and a limit amount different from the pinned mint amount; account disabled while the reservation waits | written |
-| FS-21 | `verify_reservation`: verified, each mismatched identity, missing, closed, failed read and malformed input | written |
-| FS-22 | a quarantined terminal action keeps the claim RESERVED (`finish_claim` and a direct write); an ordinary close still mints or releases; the Manager's `chain_actions` column grant is exactly the `0022` read set plus `quarantine_reason`, and no other login gained it | written |
-| FS-20 | exact definitions of the constraints, functions, triggers and indexes | written |
+| FS-01 | the grant matrix of section 4 is exact for every login and inherited membership; `PUBLIC`, relay, anchor, purge and indexer have nothing; no `DELETE` | native PASS |
+| FS-02 | the table refuses a fraction, `NaN`, zero, `2^256`, wrong lengths, an all-zero id, an expiry outside its epoch | native PASS |
+| FS-03 | a reservation creates one claim row and one `MINT_CLAIM` action, `claim_id` equals the action id, `id` equals `obligation_id`, state `RESERVED`, version 1 | native PASS |
+| FS-04 | replay: same key and fingerprint returns the original claim id and writes nothing; other fingerprint is `KEY_REUSED`; the replay holds after a rebind, after the account is disabled and after expiry, and is decided before cooldown and cap | native PASS |
+| FS-05 | two concurrent reservations with one key: one `RESERVED`, one `ALREADY_RESERVED`, one row, one action | native PASS |
+| FS-06 | binding fence: stale binding id, another recipient, revoked binding, disabled account give `BINDING_STALE` and write nothing; a rebind holding the wallet lock makes the reservation wait and then refuse | native PASS |
+| FS-07 | account cooldown and wallet cooldown (a second account on the same recipient), exactly at the boundary; `RELEASED` rows do not count | native PASS |
+| FS-08 | concurrent reservations of different accounts at the daily cap: never above the cap, `RESERVED` rows count | native PASS |
+| FS-09 | unknown COMMIT, both ways: after a real commit `read_claim` returns the claim; after a rollback it returns `None` and the same ids reserve once | native PASS |
+| FS-10 | `read_claim` waits for an in-doubt key lock and answers only after it ends | native PASS |
+| FS-11 | the update guard: `MINTED` only with a `SUCCEEDED` action, `RELEASED` only with `NOT_APPLICABLE`, never with `PENDING` or `CONFLICT`, terminal states frozen, identity columns immutable, version by one; the API cannot update | native PASS |
+| FS-12 | arguments refused before any write: a calldata that disagrees with the request, a foreign kind, `business_id` different from `action_id` | native PASS |
+| FS-13 | the same key under another deployment is `KEY_REUSED` and creates no second claim | native PASS |
+| FS-14 | a failing step 8 (a claim id already used) leaves neither a claim nor an action | native PASS |
+| FS-15 | migration lane: upgrade from 0029 gives one head; preflight refuses an unapproved graph; downgrade refuses with a claim and then removes the deferred trigger, functions, table and ACL; 0029 quarantine grant survives; readiness pins exact shape and guard fingerprints; offline SQL refused | native PASS |
+| FS-16 | `finish_claim` against actual relay-closed actions (finalized evidence from A-RELAY) | NOT_RUN: fixture closure only, no Relay integration |
+| FS-17 | orphan and mismatched `MINT_CLAIM` cannot commit; claim and action commit together; one claim per action | native PASS |
+| FS-18 | `finish_claim`: SUCCEEDED gives MINTED, NOT_APPLICABLE gives RELEASED, PENDING and CONFLICT keep RESERVED, stale version, terminal replay, competing closers, unknown COMMIT and serialized readback | native PASS |
+| FS-19 | adapter refuses a wrong fingerprint, a foreign deployment and a limit amount different from the pinned mint amount; account disabled while the reservation waits | native PASS |
+| FS-21 | `verify_reservation`: verified, each mismatched identity, missing, closed, failed read and malformed input | native PASS |
+| FS-22 | a quarantined terminal action keeps the claim RESERVED (`finish_claim` and a direct write); an ordinary close still mints or releases; the Manager's `chain_actions` read columns equal the cumulative 0022, 0025, 0027 and 0029 grants, and 0030 adds none | native PASS |
+| FS-23 | a reservation blocked across a simulated epoch rollover keeps the service-supplied epoch/expiry in its cap query, stored row and action calldata | native PASS |
+| FS-20 | exact definitions of the constraints, functions, triggers and indexes | native PASS |
 
 FS-11 sets the action states with `ALTER TABLE chain_actions DISABLE TRIGGER USER` as the table owner, a fixture bypass of A-RELAY's close proof, which `FIN-14` and `FIN-20` already cover.
 
@@ -346,12 +345,12 @@ FS-11 sets the action states with `ALTER TABLE chain_actions DISABLE TRIGGER USE
 
 | Item | State |
 |---|---|
-| DDL, grants, guard, downgrade rule, readiness pins (this file) | proposed, needs G3 |
-| `repositories/faucet.py`: `reserve_claim`, `read_claim`, `read_claim_by_id` as `gpm_api_app` | written, NOT_RUN (CI) |
-| native tests FS-01 to FS-14 | written, NOT_RUN (CI) |
-| migration file, FS-15, readiness code | blocked on the lane and G3 |
-| `finish_claim` (section 15) | implemented as `PostgresFaucetStore.finish_claim`, built on a Manager unit of work; typed stale and not-found as exceptions; NOT_RUN until CI |
-| R293-01 deferred backstop, R293-02 validations (section 16) | implemented, NOT_RUN until CI |
+| DDL, grants, guard, downgrade rule, readiness pins | implemented in 0030; native migration PASS; Full CI pending |
+| `repositories/faucet.py`: `reserve_claim`, `read_claim`, `read_claim_by_id` as `gpm_api_app` | implemented; native PostgreSQL regression PASS |
+| native tests FS-01 to FS-15 and FS-17 to FS-23 | native PostgreSQL regression PASS |
+| `0030_c_faucet_store.py` and cumulative readiness code | implemented on merged 0029 parent and latest main; readiness and migration regression PASS |
+| `finish_claim` (section 15) | implemented as `PostgresFaucetStore.finish_claim`, built on a Manager unit of work; typed stale and not-found as exceptions; native regression PASS |
+| R293-01 deferred backstop, R293-02 validations (section 16) | implemented; native regression PASS |
 | wiring into `FaucetService`, HTTP route | blocked on #269 landing and runtime composition (TV3, TV1) |
 
 The adapter imports only what is on `main` (`chain_accounts.ports`, `chain_relay`, `faucet.eligibility`, `common.chain_values`). It imports nothing from #269's `faucet/service.py`. Until #269 lands, `FaucetService` is not exercised against it; the tests use the port types directly.
@@ -368,7 +367,7 @@ The adapter imports only what is on `main` (`chain_accounts.ports`, `chain_relay
 | Q6 | Indexer `SELECT` listed in the B-FIN matrix | withheld until a consumer exists |
 | Q7 | no `action_ref` column and a global `claim_id` unique key (section 3) | as in the DDL |
 | Q8 | a database-level cap backstop | not proposed: it needs limits in the database or a counter table (no 19th table) |
-| Q9 | a `MINT_CLAIM` without a claim row | adapter-only today; optionally a deferred constraint trigger on `chain_actions` in the same revision, which edits a `0022` object |
+| Q9 | a `MINT_CLAIM` without a claim row | 0030 adds a deferred constraint trigger on `chain_actions`; it rejects an orphan action at commit without replacing any 0022 guard |
 | Q10 | retention and purge of `faucet_claims` against the `chain_actions` tombstone | none proposed; foreign key `RESTRICT`; `PENDING_PARAMS` |
 
 ## 14. Decisions requested
@@ -380,7 +379,7 @@ The adapter imports only what is on `main` (`chain_accounts.ports`, `chain_relay
 
 ## 15. `finish_claim`: one canonical authority (DEC-P3-FAUCETSTORE-HANDOFF-03)
 
-`PostgresFaucetStore.finish_claim(claim_id, expected_version) -> FinishResult` is the only write path that moves a claim out of `RESERVED`. It runs on a **Manager** unit of work (`MANAGER_IDENTITY`); the API-side instance never calls it. One transaction: F5 lock, claim row `FOR UPDATE`, then a read of the claim's action through the Manager's `chain_actions` read set (`kind`, deployment key, `action_id`, `obligation_id`, `state`) plus the one column `quarantine_reason` (RLS lets the Manager read `MINT_CLAIM`). The one new grant is `SELECT (quarantine_reason)` on `chain_actions` for `gpm_manager_rw` (DEC-P3-FAUCETSTORE-CLOSEOUT-04); the API, relay and Indexer logins are unchanged and the Indexer gets nothing.
+`PostgresFaucetStore.finish_claim(claim_id, expected_version) -> FinishResult` is the only write path that moves a claim out of `RESERVED`. It runs on a **Manager** unit of work (`MANAGER_IDENTITY`); the API-side instance never calls it. One transaction: F5 lock, claim row `FOR UPDATE`, then a read of the claim's action through the Manager's cumulative `chain_actions` read columns (`kind`, deployment key, `action_id`, `obligation_id`, `state`, and the approved close fields). The Manager reads `quarantine_reason` through the grant inherited from 0029 (DEC-P3-FAUCETSTORE-CLOSEOUT-04); 0030 adds no grant on `chain_actions`. The API, relay and Indexer logins are unchanged and the Indexer gets nothing.
 
 | Stored claim | Action (kind `MINT_CLAIM`, this deployment, `action_id = claim_id`, `obligation_id = claim.id`) | Result |
 |---|---|---|
@@ -426,5 +425,5 @@ Pinned by exact definition, not name: `ck_faucet_claims_values`, `ck_faucet_clai
 
 - `finish_claim` also reads the matching action's `quarantine_reason`; when it is set, even for a terminal `SUCCEEDED` or `NOT_APPLICABLE`, it returns `STILL_OPEN` with no mutation and no release. Immutable terminal replay and the lawful release rules are unchanged.
 - The claim update guard refuses a direct `RESERVED` to `MINTED` or `RELEASED` update while the matching action has `quarantine_reason` set. It runs as the caller (`SECURITY INVOKER`, the Manager), takes no lock on `chain_actions` (a plain read of the same row the guard already reads), adds no `FOR UPDATE` and no reverse lock edge, and changes no `0022` object.
-- ACL delta, exactly one: `gpm_manager_rw` `SELECT (quarantine_reason)` on `chain_actions`. Cumulative Manager `SELECT` on `chain_actions` is the `0022` read set plus that column. Downgrade revokes exactly that column grant (`REVOKE SELECT (quarantine_reason) ON public.chain_actions FROM gpm_manager_rw`) before dropping the table, and readiness pins the grant.
+- ACL delta from 0029: none. `gpm_manager_rw` already has `SELECT (quarantine_reason)` on `chain_actions`; 0030 inherits and verifies it. It neither grants nor revokes that column. The cumulative Manager `SELECT` on `chain_actions` is the 0022 read set plus 0025 `precondition_code`, 0027 `event_tx_hash` and `event_log_index`, and 0029 `quarantine_reason`; 0030 adds none.
 - Tests FS-22. The action states in them are set by fixture (`close_action`, which bypasses A-RELAY's close proof); they are not integrated relay proof, and FS-16 stays NOT_RUN.

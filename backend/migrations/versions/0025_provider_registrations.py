@@ -54,7 +54,7 @@ ADMIN = "0017_admin_aggregate_grants"
 CHAIN = "0020_chain_index_schema"
 
 LOCK_TIMEOUT = "10s"
-APPROVED_HEADS = (revision, "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard")
+APPROVED_HEADS = (revision, "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard", "0030_c_faucet_store")
 API_GROUP = "gpm_api_rw"
 MANAGER_GROUP = "gpm_manager_rw"
 INDEXER_GROUP = "gpm_indexer_rw"
