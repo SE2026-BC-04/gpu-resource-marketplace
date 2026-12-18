@@ -57,7 +57,7 @@ def baseline_module():
     return module
 
 
-def test_upgrade_head_creates_exactly_the_sixteen_tables(migrated_database: Engine) -> None:
+def test_upgrade_head_creates_exactly_the_approved_tables(migrated_database: Engine) -> None:
     assert user_tables(migrated_database) == ALL_TABLES
 
 

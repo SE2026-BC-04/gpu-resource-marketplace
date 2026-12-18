@@ -283,7 +283,8 @@ Nothing below is frozen.
 | upload reservation, unattached temp TTL | 30 min / 24 h (calibration) | TV1 |
 | global physical cap, file count, concurrent transfers | not proposed | TV1, with sizing |
 | attempts per reservation, lease, quiescence period | not proposed (3 attempts as a starting point) | TV1 |
-| content type allowlist, download chunk size | not proposed | TV1 / TV5 |
+| content type allowlist | not proposed | TV1 / TV5 |
+| provider download read bound | `DOWNLOAD_CHUNK_BYTES` = 64 KiB per chunk and per store read; `DOWNLOAD_PROVIDER_PEAK_BYTES` = 128 KiB allocated by one advance, chunks the caller keeps not included (`storage/ports.py`; the S3 adapter's existing read size, now public). Closing the iterator closes the store response; nothing past `size_bytes` is yielded; one attempt per request, client connect/read timeouts, no total deadline inside the provider (PR #304 P2) | TV1 / TV5 |
 
 ACK requested, naming the commit:
 

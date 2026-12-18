@@ -62,6 +62,7 @@ STREAM_KEY = DeploymentKey(CHAIN, REGISTRY, DEPLOYMENT)
 REASON = "TEST_QUARANTINE"
 PARENT = "0025_provider_registrations"
 HEAD = "0029_provider_quarantine_guard"
+CURRENT_HEAD = "0030_c_faucet_store"
 
 
 @pytest.fixture
@@ -272,7 +273,7 @@ def test_the_downgrade_restores_the_0025_guard_and_revokes_only_the_new_grant(
 
     command.upgrade(alembic_config, "head")
     with owner.connect() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == CURRENT_HEAD
         assert readiness.provider_quarantine_problems(connection) == []
         assert "quarantine_reason" in held(connection, MANAGER, "chain_actions", "SELECT")
 
@@ -283,6 +284,8 @@ def test_one_step_downgrade_leaves_exactly_the_parent_state_and_the_upgrade_retu
     """Downgrade by one revision only: the database is at the actual Alembic predecessor of 0029, with the 0025 guard
     body, without the new grant, and with every object the predecessor itself verifies (settlement and admission)."""
     owner = registered.owner
+    # First remove the current FaucetStore revision, then exercise 0029's one-step downgrade contract.
+    command.downgrade(alembic_config, HEAD)
     parent = ScriptDirectory.from_config(alembic_config).get_revision(HEAD).down_revision
     assert parent != PARENT  # the predecessor is the current head of main, not 0025
 
@@ -302,7 +305,7 @@ def test_one_step_downgrade_leaves_exactly_the_parent_state_and_the_upgrade_retu
 
     command.upgrade(alembic_config, "head")
     with owner.connect() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == CURRENT_HEAD
         assert readiness.provider_quarantine_problems(connection) == []
         assert readiness.dispute_problems(connection, authority=True) == []
         assert readiness.guard_problems(connection, guards) == []
