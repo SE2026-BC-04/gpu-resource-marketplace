@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { AuthUser } from "../../api/auth";
 import { jobsScopeForRole, JobsApiError, JOB_STATUSES } from "../../api/jobs";
 import type { JobResponse, JobsApi, JobStatus } from "../../api/jobs";
-import { JobStatusBadge } from "../jobs/JobsPage";
+import { JobStatusBadge, safeJobErrorMessage } from "../jobs/JobsPage";
 import { PageIntro, Surface } from "../design-system/components";
 import "./client-dashboard.css";
 
@@ -22,7 +22,7 @@ type DashboardResult = {
 };
 
 function errorMessage(error: unknown): string {
-  if (error instanceof JobsApiError) return error.message;
+  if (error instanceof JobsApiError) return safeJobErrorMessage(error);
   return "Jobs could not be loaded. Please try again.";
 }
 

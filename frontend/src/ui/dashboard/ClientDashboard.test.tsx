@@ -61,7 +61,7 @@ describe("ClientDashboard", () => {
       .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     render(<ClientDashboard api={apiWith(listJobs)} user={CLIENT} />);
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Dịch vụ tạm thời chưa sẵn sàng.");
+    expect(await screen.findByRole("alert")).toHaveTextContent("The service is temporarily unavailable.");
     fireEvent.click(screen.getByRole("button", { name: "Retry Jobs" }));
     expect(await screen.findByText("Loading your Jobs…")).toBeInTheDocument();
     await act(async () => finish({ items: [], next_cursor: null }));

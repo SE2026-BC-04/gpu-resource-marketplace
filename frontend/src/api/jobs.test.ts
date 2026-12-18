@@ -70,6 +70,13 @@ function session(token: string | null = "test-only-token"): SessionStore {
 }
 
 describe("Jobs API client", () => {
+  it.each(["constructor", "toString", "__proto__", "UNRECOGNIZED_ERROR"])(
+    "uses a safe fallback message for unknown error code %s",
+    (code) => {
+      expect(new JobsApiError(code, 400).message).toBe("Không thể xử lý yêu cầu lúc này.");
+    },
+  );
+
   it("uses the shared authorized fetch and encodes approved list filters/cursor", async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(response({ items: [job()], next_cursor: "opaque+cursor" }));
     const api = createJobsApi(session(), fetcher);
