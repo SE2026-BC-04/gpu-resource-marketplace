@@ -492,8 +492,8 @@ CLOSABLE = [ProviderKind.UPDATE, ProviderKind.DEACTIVATE, ProviderKind.REACTIVAT
 @pytest.mark.parametrize("kind", CLOSABLE)
 def test_only_store_evidence_of_this_intent_allows_a_no_event_close(kind):
     pending = _pending(kind)
-    assert lawful_no_event_close(REGISTRY, ROW, pending, _evidence(pending)) is True
-    assert lawful_no_event_close(REGISTRY, ROW, pending, None) is False
+    assert lawful_no_event_close(REGISTRY, ROW, pending, _evidence(pending), worker_id=WORKER) is True
+    assert lawful_no_event_close(REGISTRY, ROW, pending, None, worker_id=WORKER) is False
 
 
 @pytest.mark.parametrize(
@@ -509,12 +509,21 @@ def test_only_store_evidence_of_this_intent_allows_a_no_event_close(kind):
 )
 def test_evidence_of_another_close_is_refused(changes):
     pending = _pending()
-    assert lawful_no_event_close(REGISTRY, ROW, pending, _evidence(pending, **changes)) is False
+    assert lawful_no_event_close(REGISTRY, ROW, pending, _evidence(pending, **changes), worker_id=WORKER) is False
+
+
+def test_evidence_of_another_worker_is_refused():
+    pending = _pending()
+    other = UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+    assert lawful_no_event_close(REGISTRY, ROW, pending, _evidence(pending), worker_id=WORKER) is True
+    assert lawful_no_event_close(REGISTRY, ROW, pending, _evidence(pending, worker_id=other), worker_id=WORKER) is False
+    assert lawful_no_event_close(REGISTRY, ROW, pending, _evidence(pending), worker_id=other) is False
+    assert lawful_no_event_close(REGISTRY, ROW, pending, _evidence(pending), worker_id=str(WORKER)) is False
 
 
 def test_registration_has_no_lawful_no_event_close():
     pending = _pending(ProviderKind.REGISTER)
-    assert lawful_no_event_close(REGISTRY, ROW, pending, _evidence(pending)) is False
+    assert lawful_no_event_close(REGISTRY, ROW, pending, _evidence(pending), worker_id=WORKER) is False
 
 
 def _closed_update(harness, **close):
@@ -537,7 +546,7 @@ def _closed_update(harness, **close):
 
 def test_a_lawfully_closed_action_stays_pending_because_no_clear_is_wired(harness):
     state, read = _closed_update(harness)
-    assert lawful_no_event_close(REGISTRY, state.row_id, state.pending, read()) is True
+    assert lawful_no_event_close(REGISTRY, state.row_id, state.pending, read(), worker_id=WORKER) is True
     harness.refused("update", "PENDING_ACTION")
     assert harness.authority.evidence_reads == 1  # only the read above: the service never asks for evidence
 
@@ -545,7 +554,7 @@ def test_a_lawfully_closed_action_stays_pending_because_no_clear_is_wired(harnes
 def test_a_quarantined_close_is_no_evidence(harness):
     state, read = _closed_update(harness, quarantine="TEST_QUARANTINE")
     assert read() is None
-    assert lawful_no_event_close(REGISTRY, state.row_id, state.pending, read()) is False
+    assert lawful_no_event_close(REGISTRY, state.row_id, state.pending, read(), worker_id=WORKER) is False
 
 
 def test_a_store_without_the_quarantine_grant_raises_instead_of_answering(harness):
@@ -568,5 +577,5 @@ def test_only_the_evidence_type_of_the_store_is_accepted():
         action_digest=pending.action_digest,
         expected_version=pending.expected_version,
     )
-    assert lawful_no_event_close(REGISTRY, ROW, pending, proof) is False
-    assert lawful_no_event_close(REGISTRY, ROW, pending, lookalike) is False
+    assert lawful_no_event_close(REGISTRY, ROW, pending, proof, worker_id=WORKER) is False
+    assert lawful_no_event_close(REGISTRY, ROW, pending, lookalike, worker_id=WORKER) is False

@@ -59,13 +59,17 @@ def lawful_no_event_close(
     row_id: UUID,
     pending: PendingIntent,
     evidence: ClosedNoEventEvidence | None,
+    *,
+    worker_id: UUID,
 ) -> bool:
     """Whether the evidence would allow ``pending`` to end without its event (``CONTRACTS.md`` section 10.3).
 
     The evidence is what ``read_no_event_close`` of the provider store read: A-RELAY's ``NOT_APPLICABLE`` /
     ``PROVIDER_VERSION_PASSED`` close of the action this row is pending on. Here it must be for exactly this registry,
-    row and intent. No evidence, or anything that is not the store's ``ClosedNoEventEvidence``, is False: a timeout, an
-    absent row, an open attempt or ``CONFLICT`` gives none. A registration is never closed this way.
+    Worker, row and intent: ``worker_id`` is the Worker of the action's record, and evidence of any other Worker, or a
+    ``worker_id`` that is not a ``UUID``, is False. No evidence, or anything that is not the store's
+    ``ClosedNoEventEvidence``, is False: a timeout, an absent row, an open attempt or ``CONFLICT`` gives none. A
+    registration is never closed this way.
 
     Quarantine is not judged here. ``DEC-P3-B04BP-QUARANTINE-06`` puts ``quarantine_reason IS NULL`` in that read and in
     the store's clear guard (``0029``): a quarantined action gives no evidence, and a role that cannot read the column
@@ -76,8 +80,11 @@ def lawful_no_event_close(
     """
     if not isinstance(evidence, ClosedNoEventEvidence) or pending.kind is ProviderKind.REGISTER:
         return False
+    if not isinstance(worker_id, UUID):
+        return False
     return (
         evidence.stream == registry
+        and evidence.worker_id == worker_id
         and evidence.row_id == row_id
         and evidence.kind is pending.kind
         and evidence.action_id == pending.action_id

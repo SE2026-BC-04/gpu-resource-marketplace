@@ -144,4 +144,4 @@ def test_the_no_event_evidence_of_the_store_closes_exactly_its_own_intent():
         row_id=ROW, stream=REGISTRY, action_id=intent.action_id, action_digest=intent.action_digest
     )
 
-    assert lawful_no_event_close(REGISTRY, ROW, intent, evidence) is True
+    assert lawful_no_event_close(REGISTRY, ROW, intent, evidence, worker_id=USER) is True

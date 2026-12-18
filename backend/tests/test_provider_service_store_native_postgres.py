@@ -148,7 +148,10 @@ def test_a_pending_registration_has_no_lawful_close(
         close_action(scene, action_id)
     assert caught.value.orig.diag.constraint_name == "trg_chain_actions_guard", caught.value.orig
     row_id, pending, evidence = evidence_of(scene, store)
-    assert evidence is None and lawful_no_event_close(STREAM_KEY, row_id, pending, evidence) is False
+    assert (
+        evidence is None
+        and lawful_no_event_close(STREAM_KEY, row_id, pending, evidence, worker_id=UUID(scene.worker_id)) is False
+    )
 
 
 @pytest.mark.parametrize("quarantine", [None, "TEST_QUARANTINE"])
@@ -165,7 +168,11 @@ def test_only_an_unquarantined_close_is_evidence_and_the_record_stays_pending(
     close_action(scene, action_id, quarantine=quarantine)
 
     row_id, pending, evidence = evidence_of(scene, store)
-    assert lawful_no_event_close(STREAM_KEY, row_id, pending, evidence) is (quarantine is None)
+    assert lawful_no_event_close(STREAM_KEY, row_id, pending, evidence, worker_id=UUID(scene.worker_id)) is (
+        quarantine is None
+    )
+    other = UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd")  # evidence read for this row is not another Worker's
+    assert lawful_no_event_close(STREAM_KEY, row_id, pending, evidence, worker_id=other) is False
     refused("PENDING_ACTION", lambda: service.update(principal(scene), expected_version=1))  # no clear is wired
 
 
