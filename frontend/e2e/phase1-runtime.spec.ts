@@ -252,14 +252,14 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   await page.getByRole("link", { name: "My Jobs" }).click();
   await expect(page).toHaveURL(/#\/jobs$/);
   await expect(page.getByRole("heading", { name: "My Jobs" })).toBeVisible();
-  await page.getByLabel("Listing có thể nhận Job").selectOption(listing.id);
-  await page.getByLabel("Số GPU").fill("1");
-  await page.getByLabel("Thời lượng (giây)").fill("60");
+  await page.getByLabel("Accepting Listings").selectOption(listing.id);
+  await page.getByLabel("GPU count").fill("1");
+  await page.getByLabel("Duration (seconds)").fill("60");
   const submitResponsePromise = page.waitForResponse((response) =>
     response.request().method() === "POST" &&
     new URL(response.url()).pathname === "/api/v1/jobs",
   );
-  await page.getByRole("button", { name: "Gửi công việc" }).click();
+  await page.getByRole("button", { name: "Submit Job" }).click();
   const submitResponse = await submitResponsePromise;
   expect(submitResponse.status()).toBe(201);
   const job = await submitResponse.json() as { id: string; status: string; listing_id: string };
@@ -267,21 +267,21 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   expect(job.listing_id).toBe(listing.id);
   await expect(page).toHaveURL(/#\/jobs$/);
 
-  await expect(page.getByText(new RegExp(`Đã gửi công việc ${job.id}`))).toBeVisible();
+  await expect(page.getByText(new RegExp(`Job ${job.id} submitted`))).toBeVisible();
   const jobListItem = page.getByRole("button", { name: new RegExp(job.id) });
   await expect(jobListItem).toBeVisible();
-  await expect(jobListItem.getByRole("status")).toHaveText("Đang chờ");
-  await expect(page.locator(".job-detail").getByRole("status")).toHaveText("Đang chờ");
+  await expect(jobListItem.getByRole("status")).toHaveText("Queued");
+  await expect(page.locator(".job-detail").getByRole("status")).toHaveText("Queued");
 
   const cancelResponsePromise = page.waitForResponse((response) =>
     response.request().method() === "POST" &&
     new URL(response.url()).pathname === `/api/v1/jobs/${job.id}/cancel`,
   );
-  await page.getByRole("button", { name: "Hủy công việc" }).click();
+  await page.getByRole("button", { name: "Cancel Job" }).click();
   const cancelResponse = await cancelResponsePromise;
   expect(cancelResponse.status()).toBe(200);
   expect((await cancelResponse.json() as { status: string }).status).toBe("CANCELLED");
-  await expect(page.locator(".job-detail").getByRole("status")).toHaveText("Đã hủy");
+  await expect(page.locator(".job-detail").getByRole("status")).toHaveText("Cancelled");
 
   writeFileSync(resultPath, JSON.stringify({ listingId: listing.id, jobId: job.id }), "utf8");
 });
