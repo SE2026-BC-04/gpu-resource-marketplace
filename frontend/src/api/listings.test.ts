@@ -10,6 +10,28 @@ function json(value: unknown, status = 200) {
 }
 
 describe("Listings authenticated API boundary", () => {
+  it("transports funded price and versions as exact decimal strings", async () => {
+    const exact = "1208925819614629174706193";
+    const snapshot = { listing_version: "9007199254741011", price_version: "9", price_per_gpu_second_base_units: exact };
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => json(snapshot));
+    const api = createListingsApi(() => "token", vi.fn(), fetcher);
+    expect(await api.readFundedPrice(LISTING_ID)).toEqual(snapshot);
+    expect(await api.setFundedPrice(LISTING_ID, snapshot.listing_version, exact)).toEqual(snapshot);
+    const sent = JSON.parse(String(fetcher.mock.calls[1][1]?.body));
+    expect(sent).toEqual({ expected_listing_version: snapshot.listing_version, price_per_gpu_second_base_units: exact });
+    expect(typeof sent.price_per_gpu_second_base_units).toBe("string");
+    await api.setFundedPrice(LISTING_ID, snapshot.listing_version, null);
+    expect(JSON.parse(String(fetcher.mock.calls[2][1]?.body)).price_per_gpu_second_base_units).toBeNull();
+  });
+
+  it("rejects numeric versions, malformed funded responses and no-token reads", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(json({ listing_version: 2, price_version: "1", price_per_gpu_second_base_units: null }));
+    const api = createListingsApi(() => "token", vi.fn(), fetcher);
+    await expect(api.readFundedPrice(LISTING_ID)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(api.setFundedPrice(LISTING_ID, "01", "7")).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(fetcher).toHaveBeenCalledOnce();
+    await expect(createListingsApi(() => null, vi.fn(), fetcher).readFundedPrice(LISTING_ID)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+  });
   it("implements exactly the six approved operations with current memory token and decimal strings", async () => {
     let token = "test-only-token-1";
     const fetcher = vi.fn<typeof fetch>()

@@ -40,6 +40,12 @@ export interface ListingQuery {
 
 export interface ListingPage { items: Listing[]; next_cursor: string | null }
 
+export interface FundedPriceSnapshot {
+  listing_version: string;
+  price_version: string;
+  price_per_gpu_second_base_units: string | null;
+}
+
 export interface ListingsApi {
   list(query: ListingQuery, signal?: AbortSignal): Promise<ListingPage>;
   get(id: string, signal?: AbortSignal): Promise<Listing>;
@@ -47,6 +53,8 @@ export interface ListingsApi {
   patch(id: string, input: Partial<ListingInput>, signal?: AbortSignal): Promise<Listing>;
   pause(id: string, signal?: AbortSignal): Promise<Listing>;
   resume(id: string, signal?: AbortSignal): Promise<Listing>;
+  readFundedPrice(id: string, signal?: AbortSignal): Promise<FundedPriceSnapshot>;
+  setFundedPrice(id: string, expectedVersion: string, price: string | null, signal?: AbortSignal): Promise<FundedPriceSnapshot>;
 }
 
 const messages: Record<string, string> = {
@@ -62,6 +70,8 @@ const messages: Record<string, string> = {
   INVALID_CURSOR: "This page cursor is no longer valid. Refresh the list.",
   INVALID_FILTER: "Invalid Listing filter.",
   DEPENDENCY_UNAVAILABLE: "The service is temporarily unavailable. Try again later.",
+  STALE_LISTING_VERSION: "Listing changed. Refresh its funded price before editing again.",
+  LISTING_VERSION_EXHAUSTED: "This Listing cannot accept another funded price change.",
   NETWORK_ERROR: "The server result could not be confirmed. Check the list before retrying a create action.",
 };
 
@@ -76,6 +86,17 @@ export class ListingsApiError extends Error {
 
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const canonicalPositive = /^[1-9][0-9]*$/;
+function fundedPrice(value: unknown): FundedPriceSnapshot {
+  if (!object(value) || typeof value.listing_version !== "string" || !canonicalPositive.test(value.listing_version)
+    || typeof value.price_version !== "string" || !canonicalPositive.test(value.price_version)
+    || !(value.price_per_gpu_second_base_units === null
+      || (typeof value.price_per_gpu_second_base_units === "string" && canonicalPositive.test(value.price_per_gpu_second_base_units)))) {
+    throw new ListingsApiError("INVALID_RESPONSE", 502);
+  }
+  return value as unknown as FundedPriceSnapshot;
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -175,6 +196,16 @@ export function createListingsApi(
     async patch(id, input, signal) { return listing(await request(resource(id), "PATCH", input, signal)); },
     async pause(id, signal) { return listing(await request(`${resource(id)}/pause`, "POST", undefined, signal)); },
     async resume(id, signal) { return listing(await request(`${resource(id)}/resume`, "POST", undefined, signal)); },
+    async readFundedPrice(id, signal) { return fundedPrice(await request(`${resource(id)}/funded-price`, "GET", undefined, signal)); },
+    async setFundedPrice(id, expectedVersion, price, signal) {
+      if (!canonicalPositive.test(expectedVersion) || !(price === null || canonicalPositive.test(price))) {
+        throw new ListingsApiError("VALIDATION_ERROR", 422);
+      }
+      return fundedPrice(await request(`${resource(id)}/funded-price`, "PATCH", {
+        expected_listing_version: expectedVersion,
+        price_per_gpu_second_base_units: price,
+      }, signal));
+    },
   };
 }
 
