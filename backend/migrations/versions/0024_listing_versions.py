@@ -42,7 +42,7 @@ CHAIN_PARENTS = (
 ADMIN = "0017_admin_aggregate_grants"
 
 LOCK_TIMEOUT = "10s"
-APPROVED_HEADS = (revision, "0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard")
+APPROVED_HEADS = (revision, "0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard", "0030_c_faucet_store")
 API_GROUP = "gpm_api_rw"
 PRICE = "price_per_gpu_second_base_units"
 COLUMNS = (PRICE, "listing_version", "price_version")

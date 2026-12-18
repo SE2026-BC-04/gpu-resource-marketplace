@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 from uuid import UUID, uuid4
 
 import pytest
@@ -254,6 +256,30 @@ def test_expiry_stays_inside_the_utc_day_of_the_claim(bench: Bench, chain_time: 
     bench.claim(chain_time=chain_time)
     [(request, _, _)] = bench.store.reserved
     assert (request.claim_epoch, request.expires_at) == (EPOCH, expires_at)
+
+
+def test_epoch_and_expiry_are_captured_before_a_store_lock_wait(bench: Bench) -> None:
+    boundary = (EPOCH + 1) * 86400
+    entered, release = Event(), Event()
+    reserve = bench.store.reserve_claim
+
+    def wait_in_store(request: ClaimRequest, limits: FaucetLimits, action: NewAction) -> Reservation:
+        entered.set()
+        assert release.wait(timeout=5), "the simulated store lock was not released"
+        return reserve(request, limits, action)
+
+    bench.store.reserve_claim = wait_in_store  # type: ignore[method-assign]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        attempt = pool.submit(bench.claim, chain_time=boundary - 1)
+        assert entered.wait(timeout=5), "the service did not reach its store call"
+        bench.store.now = datetime.fromtimestamp(boundary + 1, UTC)
+        release.set()
+        assert attempt.result(timeout=5) == outcome(ClaimOutcomeStatus.RESERVED, bench.drawn[0])
+
+    [(request, _, action)] = bench.store.reserved
+    assert (request.claim_epoch, request.expires_at) == (EPOCH, boundary)
+    assert int.from_bytes(action.calldata[68:100], "big") == EPOCH
+    assert int.from_bytes(action.calldata[100:132], "big") == boundary
 
 
 def test_a_replay_returns_the_first_claim(bench: Bench) -> None:

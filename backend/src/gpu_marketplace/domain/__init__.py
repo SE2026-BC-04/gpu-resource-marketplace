@@ -1,4 +1,4 @@
-"""Importing this package registers every Phase 1B, Phase 2B R1 and Phase 3 mapping on ``Base.metadata``."""
+"""Importing this package registers every approved table mapping through migration 0030 on ``Base.metadata``."""
 
 from gpu_marketplace.domain.audit import AuditEvent
 from gpu_marketplace.domain.base import Base
@@ -14,6 +14,7 @@ from gpu_marketplace.domain.disputes import Dispute, RetentionException
 from gpu_marketplace.domain.escrow_intents import EscrowIntent, StorageAttachmentPin
 from gpu_marketplace.domain.evidence import JobReputationContribution, ResultInbox, SignedResult
 from gpu_marketplace.domain.execution import Allocation, ExecutionAttempt, ExecutionOutbox
+from gpu_marketplace.domain.faucet import FaucetClaim
 from gpu_marketplace.domain.identity import (
     Role,
     User,
@@ -42,6 +43,7 @@ __all__ = [
     "EscrowIntent",
     "ExecutionAttempt",
     "ExecutionOutbox",
+    "FaucetClaim",
     "GpuListing",
     "IndexerCheckpoint",
     "IndexerInitializationChange",

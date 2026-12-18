@@ -1,4 +1,4 @@
-"""GPU-002-B / Phase 2B R1: ORM metadata must match the approved schema matrices (no database needed).
+"""ORM metadata mirrors all approved PostgreSQL schema matrices through migration 0030 (no database needed).
 
 The ``EXPECTED_*`` sets are the ten Phase 1B tables; the ``PHASE2_*`` sets are the six Phase 2B R1 tables
 (``PHASE2_SCHEMA_MATRIX.md``). The ``ALL_*`` sets are what ``alembic upgrade head`` must produce.
@@ -470,9 +470,27 @@ PROVIDER_CHECKS = {
 PROVIDER_UNIQUES = {"uq_provider_registrations_ref", "uq_provider_registrations_worker"}
 PROVIDER_INDEXES = {"uq_provider_registrations_pending_action"}
 
+FAUCET_TABLES = {"faucet_claims"}
+FAUCET_FOREIGN_KEYS = {
+    "fk_faucet_claims_user": ("faucet_claims", ("user_id",), "users", ("id",), "RESTRICT"),
+    "fk_faucet_claims_binding": (
+        "faucet_claims", ("wallet_binding_id",), "wallet_bindings", ("id",), "RESTRICT",
+    ),
+    "fk_faucet_claims_action": (
+        "faucet_claims",
+        ("chain_id", "token_contract", "deployment_id", "claim_id"),
+        "chain_actions",
+        ("chain_id", "target_contract", "deployment_id", "action_id"),
+        "RESTRICT",
+    ),
+}
+FAUCET_CHECKS = {"ck_faucet_claims_values", "ck_faucet_claims_expiry", "ck_faucet_claims_state"}
+FAUCET_UNIQUES = {"uq_faucet_claims_request_key", "uq_faucet_claims_claim_id"}
+FAUCET_INDEXES = {"ix_faucet_claims_account", "ix_faucet_claims_wallet", "ix_faucet_claims_epoch"}
+
 ALL_TABLES = (
     EXPECTED_TABLES | PHASE2_TABLES | PHASE3_TABLES | STORAGE_TABLES | CHAIN_TABLES | WALLET_TABLES | RELAY_TABLES
-    | INTENT_TABLES | PROVIDER_TABLES
+    | INTENT_TABLES | PROVIDER_TABLES | FAUCET_TABLES
 )
 ALL_FOREIGN_KEYS = {
     **EXPECTED_FOREIGN_KEYS,
@@ -484,6 +502,7 @@ ALL_FOREIGN_KEYS = {
     **RELAY_FOREIGN_KEYS,
     **INTENT_FOREIGN_KEYS,
     **PROVIDER_FOREIGN_KEYS,
+    **FAUCET_FOREIGN_KEYS,
 }
 OUTBOX_REPAIR_CHECKS = {
     "ck_execution_outbox_repair_version_nonneg",
@@ -491,9 +510,18 @@ OUTBOX_REPAIR_CHECKS = {
     "ck_execution_outbox_repair_lease_pair",
     "ck_execution_outbox_repair_state_lease",
 }
-ALL_CHECKS = (EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS | PHASE3_CHECKS | STORAGE_CHECKS | CHAIN_CHECKS | WALLET_CHECKS | RELAY_CHECKS | INTENT_CHECKS | PROVIDER_CHECKS) - SUPERSEDED_CHECKS
-ALL_UNIQUES = EXPECTED_UNIQUES | PHASE2_UNIQUES | PHASE3_UNIQUES | STORAGE_UNIQUES | CHAIN_UNIQUES | WALLET_UNIQUES | RELAY_UNIQUES | INTENT_UNIQUES | PROVIDER_UNIQUES
-ALL_INDEXES = EXPECTED_INDEXES | PHASE2_INDEXES | PHASE3_INDEXES | STORAGE_INDEXES | CHAIN_INDEXES | WALLET_INDEXES | RELAY_INDEXES | INTENT_INDEXES | PROVIDER_INDEXES
+ALL_CHECKS = (
+    EXPECTED_CHECKS | PHASE2_CHECKS | OUTBOX_REPAIR_CHECKS | FENCE_CHECKS | PHASE3_CHECKS | STORAGE_CHECKS
+    | CHAIN_CHECKS | WALLET_CHECKS | RELAY_CHECKS | INTENT_CHECKS | PROVIDER_CHECKS | FAUCET_CHECKS
+) - SUPERSEDED_CHECKS
+ALL_UNIQUES = (
+    EXPECTED_UNIQUES | PHASE2_UNIQUES | PHASE3_UNIQUES | STORAGE_UNIQUES | CHAIN_UNIQUES | WALLET_UNIQUES
+    | RELAY_UNIQUES | INTENT_UNIQUES | PROVIDER_UNIQUES | FAUCET_UNIQUES
+)
+ALL_INDEXES = (
+    EXPECTED_INDEXES | PHASE2_INDEXES | PHASE3_INDEXES | STORAGE_INDEXES | CHAIN_INDEXES | WALLET_INDEXES
+    | RELAY_INDEXES | INTENT_INDEXES | PROVIDER_INDEXES | FAUCET_INDEXES
+)
 
 
 def _constraint_names(kind: type) -> set[str]:
@@ -505,9 +533,9 @@ def _constraint_names(kind: type) -> set[str]:
     }
 
 
-def test_metadata_contains_exactly_the_ten_phase_1b_six_phase_2b_and_seventeen_phase_3_tables() -> None:
+def test_metadata_contains_every_approved_table_through_faucet_store() -> None:
     assert set(Base.metadata.tables) == ALL_TABLES
-    assert len(ALL_TABLES) == 35
+    assert len(ALL_TABLES) == 36
 
 
 def test_every_table_has_a_named_primary_key() -> None:
