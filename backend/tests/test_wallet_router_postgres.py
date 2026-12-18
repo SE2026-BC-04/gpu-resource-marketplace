@@ -1,7 +1,7 @@
 """``chain_accounts/wallet_router.py`` over ``PostgresWalletStore`` as ``gpm_api_app`` on real PostgreSQL.
 
-The transport and limiter are the test doubles of ``wallet_doubles``; the principal dependency is a stub, so user JWTs
-are not covered here. The router is included in a test application only. Only the disposable cluster that passes
+The transport is the production ``WalletHttpTransport`` and the bound tests use the production R2 limiter; the default
+limiter and the principal dependency are stubs, so user JWTs are not covered here. The router is included in a test application only. Only the disposable cluster that passes
 ``db_safety.py`` is used; otherwise these tests are NOT_RUN.
 """
 
@@ -30,13 +30,14 @@ from test_wallet_store_postgres import (  # noqa: F401 - database, make_store an
     new_user,
     user,
 )
-from wallet_doubles import CHALLENGE_PATH, CURRENT_PATH, PROOF_PATH, AlwaysAdmitLimiter, ContractTransport
+from wallet_doubles import CHALLENGE_PATH, CURRENT_PATH, PROOF_PATH, AlwaysAdmitLimiter
 
 from gpu_marketplace.chain_accounts.recovery_adapter import CoincurveAddressRecovery
 from gpu_marketplace.chain_accounts.siwe_v1 import erc191_digest, keccak256, to_eip55
 from gpu_marketplace.chain_accounts.wallet_limiter import InProcessWalletRateLimit
 from gpu_marketplace.chain_accounts.wallet_router import WalletRateLimit, create_wallet_router
 from gpu_marketplace.chain_accounts.wallet_service import WalletConfig
+from gpu_marketplace.chain_accounts.wallet_transport import WalletHttpTransport
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from gpu_marketplace.repositories.unit_of_work import PostgresUnitOfWork
 
@@ -103,7 +104,7 @@ def api(make_store, user: UUID) -> Iterator[Build]:  # noqa: F811
                 clock=clock,
                 principal_dependency=lambda: AuthenticatedPrincipal(user_id=built.who, role="CLIENT"),
                 rate_limit=limiter or AlwaysAdmitLimiter(),
-                transport=ContractTransport(),
+                transport=WalletHttpTransport(),
                 max_body_bytes=BODY_LIMIT,
             )
         )

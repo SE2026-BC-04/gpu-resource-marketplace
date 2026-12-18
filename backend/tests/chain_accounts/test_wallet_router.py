@@ -1,7 +1,7 @@
 """C-WALLET HTTP layer over the STUB store of ``test_wallet_service``.
 
-The paths, DTOs, statuses and codes are those of ``wallet_doubles.ContractTransport``, the test double of the contract
-approved in DEC-P3-CWALLET-HTTP-01.
+The paths, DTOs, statuses and codes are those of the production ``WalletHttpTransport``, the contract approved in
+DEC-P3-CWALLET-HTTP-01.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from test_wallet_service import (
     StubWalletStore,
     _sign,
 )
-from wallet_doubles import CHALLENGE_PATH, CURRENT_PATH, PROOF_PATH, ContractTransport, CountingLimiter
+from wallet_doubles import CHALLENGE_PATH, CURRENT_PATH, PROOF_PATH, CountingLimiter
 
 from gpu_marketplace.chain_accounts.ports import Binding, BindResult, CurrentBinding
 from gpu_marketplace.chain_accounts.siwe_v1 import ProofRefusal, to_eip55
@@ -37,6 +37,7 @@ from gpu_marketplace.chain_accounts.wallet_router import (
     create_wallet_router,
 )
 from gpu_marketplace.chain_accounts.wallet_service import ProofOutcome
+from gpu_marketplace.chain_accounts.wallet_transport import WalletHttpTransport
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 
 BODY_LIMIT = 4096
@@ -82,7 +83,7 @@ class Harness:
             "clock": self.clock,
             "principal_dependency": authenticate,
             "rate_limit": self.limiter,
-            "transport": ContractTransport(),
+            "transport": WalletHttpTransport(),
             "max_body_bytes": BODY_LIMIT,
         } | changes
 
@@ -239,10 +240,10 @@ def test_no_log_or_answer_carries_the_message_signature_or_exception(
     issued = harness.challenge()
     signature = _sign(issued["message"])
 
-    def explode(self: ContractTransport, outcome: ProofOutcome) -> dict[str, Any]:
+    def explode(self: WalletHttpTransport, outcome: ProofOutcome) -> dict[str, Any]:
         raise RuntimeError(MARKER)
 
-    monkeypatch.setattr(ContractTransport, "render_bound", explode)
+    monkeypatch.setattr(WalletHttpTransport, "render_bound", explode)
     mismatch = harness.prove(issued, signature, message=MARKER)
     fault = harness.prove(issued, signature)
 
@@ -275,7 +276,7 @@ def test_the_body_limit_must_be_a_positive_integer(limit: object) -> None:
 
 @pytest.mark.parametrize("name", ["challenge_path", "proof_path"])
 def test_a_path_outside_the_public_base_is_refused(name: str) -> None:
-    transport = ContractTransport()
+    transport = WalletHttpTransport()
     setattr(transport, name, "/wallet")
 
     with pytest.raises(ValueError):
@@ -283,7 +284,7 @@ def test_a_path_outside_the_public_base_is_refused(name: str) -> None:
 
 
 def test_a_transport_that_leaves_an_outcome_unmapped_is_refused_at_build_time() -> None:
-    class Partial(ContractTransport):
+    class Partial(WalletHttpTransport):
         def refuse_outcome(self, status: BindResult | ProofRefusal) -> Refusal:
             if status is ProofRefusal.SIGNER_MISMATCH:
                 return None  # type: ignore[return-value]
@@ -496,7 +497,7 @@ def test_a_limiter_that_fails_closed_is_503_not_an_admission() -> None:
 
 
 def test_the_current_path_must_be_under_the_public_base() -> None:
-    transport = ContractTransport()
+    transport = WalletHttpTransport()
     transport.current_path = "/wallet/current"
 
     with pytest.raises(ValueError):
@@ -504,7 +505,7 @@ def test_the_current_path_must_be_under_the_public_base() -> None:
 
 
 def test_a_transport_without_a_current_binding_renderer_is_refused() -> None:
-    class NoCurrent(ContractTransport):
+    class NoCurrent(WalletHttpTransport):
         render_current = None  # type: ignore[assignment]
 
     with pytest.raises(TypeError):
