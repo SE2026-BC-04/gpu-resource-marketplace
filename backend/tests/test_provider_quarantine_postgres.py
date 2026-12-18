@@ -10,6 +10,8 @@ a quarantine only applies to a PENDING action and a closed row can no longer cha
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID
 
 import pytest
@@ -205,6 +207,37 @@ def test_a_closed_action_can_no_longer_be_quarantined_so_no_quarantine_can_overt
     assert caught.value.orig.diag.constraint_name == "trg_chain_actions_guard", caught.value.orig
     clear_as_manager(registered)  # the evidence the guard read is the closed row's, and it is final
     assert registered.row()["pending_action_id"] is None
+
+
+def test_concurrent_quarantine_and_clear_cannot_change_closed_evidence(registered: Scene) -> None:
+    action_id, _ = registered.prepare("UPDATE")
+    close_action(registered, action_id)
+    start = threading.Barrier(2)
+
+    def quarantine() -> int:
+        start.wait()
+        with registered.owner.begin() as connection:
+            result = connection.execute(
+                text("UPDATE chain_actions SET quarantine_reason = :reason, version = version + 1 "
+                     "WHERE action_id = :action AND state = 'PENDING' AND quarantine_reason IS NULL"),
+                {"reason": REASON, "action": action_id},
+            )
+            return result.rowcount
+
+    def clear() -> None:
+        start.wait()
+        clear_as_manager(registered)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        quarantine_result = executor.submit(quarantine)
+        clear_result = executor.submit(clear)
+        assert quarantine_result.result() == 0
+        clear_result.result()
+    assert registered.row()["pending_action_id"] is None
+    with registered.owner.connect() as connection:
+        assert connection.execute(
+            text("SELECT quarantine_reason FROM chain_actions WHERE action_id = :action"), {"action": action_id}
+        ).scalar_one() is None
 
 
 def test_the_downgrade_restores_the_0025_guard_and_revokes_only_the_new_grant(
