@@ -1,9 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Listing, ListingPage } from "../../api/listings";
 import { ListingsApiError } from "../../api/listings";
 import { ListingsPage } from "./ListingsPage";
+import { FundedPriceEditor } from "./FundedPriceEditor";
 import { fakeApi, LISTING_ID, sample, USER_ID } from "./__tests__/fixtures";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -15,6 +16,209 @@ async function mine() {
 }
 
 describe("Listings UI with injected session and test API", () => {
+  it("keeps a pending PATCH alive across API replacement before authoritative readback", async () => {
+    const oldApi = fakeApi();
+    const newApi = fakeApi();
+    vi.mocked(oldApi.readFundedPrice).mockResolvedValue({ listing_version: "1", price_version: "1", price_per_gpu_second_base_units: "7" });
+    let finishOld!: (value: { listing_version: string; price_version: string; price_per_gpu_second_base_units: string }) => void;
+    vi.mocked(oldApi.setFundedPrice).mockImplementation(() => new Promise(resolve => { finishOld = resolve; }));
+    vi.mocked(newApi.readFundedPrice)
+      .mockRejectedValueOnce(new ListingsApiError("DEPENDENCY_UNAVAILABLE", 503))
+      .mockResolvedValueOnce({ listing_version: "2", price_version: "2", price_per_gpu_second_base_units: "8" });
+    const props = { listingId: LISTING_ID, sharedBusy: false, acquireMutation: () => () => {}, onClose: vi.fn() };
+    const view = render(<FundedPriceEditor {...props} api={oldApi} />);
+    fireEvent.change(await screen.findByLabelText("Price per GPU second (base units)"), { target: { value: "8" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    const oldWriteSignal = vi.mocked(oldApi.setFundedPrice).mock.calls[0][3];
+    view.rerender(<FundedPriceEditor {...props} api={newApi} />);
+    expect(oldWriteSignal?.aborted).toBe(false);
+    expect(screen.queryByText("Listing version: 1 · Price version: 1")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Set price" })).not.toBeInTheDocument();
+    expect(newApi.readFundedPrice).not.toHaveBeenCalled();
+    finishOld({ listing_version: "2", price_version: "2", price_per_gpu_second_base_units: "8" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("temporarily unavailable");
+    expect(newApi.readFundedPrice).toHaveBeenCalledTimes(1);
+    expect(newApi.setFundedPrice).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh stored price" }));
+    const input = await screen.findByLabelText("Price per GPU second (base units)");
+    expect(input).toHaveValue("8");
+    fireEvent.change(input, { target: { value: "9" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    await waitFor(() => expect(newApi.setFundedPrice).toHaveBeenCalledWith(LISTING_ID, "2", "9", expect.anything()));
+  });
+
+  it("does not carry old-user price across unmount while the old PATCH remains pending", async () => {
+    const oldApi = fakeApi();
+    const nextApi = fakeApi();
+    vi.mocked(oldApi.readFundedPrice).mockResolvedValue({ listing_version: "1", price_version: "1", price_per_gpu_second_base_units: "77" });
+    let failOld!: (reason: Error) => void;
+    vi.mocked(oldApi.setFundedPrice).mockImplementation(() => new Promise((_resolve, reject) => { failOld = reject; }));
+    vi.mocked(nextApi.readFundedPrice).mockResolvedValue({ listing_version: "2", price_version: "2", price_per_gpu_second_base_units: "88" });
+    const props = { listingId: LISTING_ID, sharedBusy: false, acquireMutation: () => () => {}, onClose: vi.fn() };
+    const oldView = render(<FundedPriceEditor {...props} api={oldApi} />);
+    fireEvent.change(await screen.findByLabelText("Price per GPU second (base units)"), { target: { value: "78" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    const oldWriteSignal = vi.mocked(oldApi.setFundedPrice).mock.calls[0][3];
+    oldView.unmount();
+    expect(oldWriteSignal?.aborted).toBe(false);
+    render(<FundedPriceEditor {...props} api={nextApi} />);
+    expect(screen.queryByText("77")).not.toBeInTheDocument();
+    expect(nextApi.readFundedPrice).not.toHaveBeenCalled();
+    failOld(new ListingsApiError("NETWORK_ERROR", 0));
+    expect(await screen.findByLabelText("Price per GPU second (base units)")).toHaveValue("88");
+    expect(nextApi.readFundedPrice).toHaveBeenCalledTimes(1);
+  });
+  it("invalidates the previous API context while a replacement GET is pending and then fails", async () => {
+    const oldApi = fakeApi();
+    const nextApi = fakeApi();
+    let finishOld!: (value: { listing_version: string; price_version: string; price_per_gpu_second_base_units: string }) => void;
+    let failNext!: (reason: Error) => void;
+    vi.mocked(oldApi.readFundedPrice).mockImplementation(() => new Promise(resolve => { finishOld = resolve; }));
+    vi.mocked(nextApi.readFundedPrice).mockImplementation(() => new Promise((_resolve, reject) => { failNext = reject; }));
+    const props = { listingId: LISTING_ID, sharedBusy: false, acquireMutation: () => () => {}, onClose: vi.fn() };
+    const view = render(<FundedPriceEditor {...props} api={oldApi} />);
+    await waitFor(() => expect(oldApi.readFundedPrice).toHaveBeenCalledOnce());
+    view.rerender(<FundedPriceEditor {...props} api={nextApi} />);
+    expect(screen.queryByRole("button", { name: "Set price" })).not.toBeInTheDocument();
+    finishOld({ listing_version: "1", price_version: "1", price_per_gpu_second_base_units: "7" });
+    await waitFor(() => expect(nextApi.readFundedPrice).toHaveBeenCalledOnce());
+    failNext(new ListingsApiError("DEPENDENCY_UNAVAILABLE", 503));
+    expect(await screen.findByRole("alert")).toHaveTextContent("temporarily unavailable");
+    expect(screen.queryByRole("button", { name: "Set price" })).not.toBeInTheDocument();
+    expect(nextApi.setFundedPrice).not.toHaveBeenCalled();
+  });
+
+  it("keeps Workspace mutations and editor switching locked through delayed stale reconciliation", async () => {
+    const api = fakeApi();
+    let failWrite!: (reason: Error) => void;
+    let finishRead!: (value: { listing_version: string; price_version: string; price_per_gpu_second_base_units: string }) => void;
+    vi.mocked(api.setFundedPrice).mockImplementation(() => new Promise((_resolve, reject) => { failWrite = reject; }));
+    vi.mocked(api.readFundedPrice)
+      .mockResolvedValueOnce({ listing_version: "1", price_version: "1", price_per_gpu_second_base_units: "7" })
+      .mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    render(<ListingsPage session={worker} api={api} initialScope="mine" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Funded price" }));
+    fireEvent.change(await screen.findByLabelText("Price per GPU second (base units)"), { target: { value: "8" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    expect(screen.getByRole("button", { name: "Create Listing" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Edit" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Pause" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    expect(api.pause).not.toHaveBeenCalled();
+    failWrite(new ListingsApiError("STALE_LISTING_VERSION", 409));
+    await waitFor(() => expect(api.readFundedPrice).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("button", { name: "Create Listing" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Funded price" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
+    finishRead({ listing_version: "2", price_version: "2", price_per_gpu_second_base_units: "9" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("review and edit again");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Create Listing" })).toBeEnabled());
+    expect(api.setFundedPrice).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks a second PATCH after uncertain outcome and failed reconciliation GET", async () => {
+    const api = fakeApi();
+    vi.mocked(api.readFundedPrice)
+      .mockResolvedValueOnce({ listing_version: "1", price_version: "1", price_per_gpu_second_base_units: "7" })
+      .mockRejectedValueOnce(new ListingsApiError("DEPENDENCY_UNAVAILABLE", 503))
+      .mockResolvedValueOnce({ listing_version: "2", price_version: "2", price_per_gpu_second_base_units: "9" });
+    vi.mocked(api.setFundedPrice).mockRejectedValueOnce(new ListingsApiError("NETWORK_ERROR", 0));
+    render(<ListingsPage session={worker} api={api} initialScope="mine" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Funded price" }));
+    fireEvent.change(await screen.findByLabelText("Price per GPU second (base units)"), { target: { value: "8" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Refresh stored price before editing again");
+    expect(screen.queryByRole("button", { name: "Set price" })).not.toBeInTheDocument();
+    expect(api.setFundedPrice).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh stored price" }));
+    await screen.findByLabelText("Price per GPU second (base units)");
+    expect(api.readFundedPrice).toHaveBeenCalledTimes(3);
+    expect(api.setFundedPrice).toHaveBeenCalledTimes(1);
+  });
+  it("loads owner funded price, sends exact strings, clears, and keeps Clients read-only", async () => {
+    const api = fakeApi();
+    vi.mocked(api.readFundedPrice).mockResolvedValue({ listing_version: "9007199254741011", price_version: "5", price_per_gpu_second_base_units: null });
+    const view = render(<ListingsPage session={worker} api={api} initialScope="mine" />);
+    await screen.findByRole("button", { name: "Funded price" });
+    fireEvent.click(screen.getByRole("button", { name: "Funded price" }));
+    await screen.findByLabelText("Price per GPU second (base units)");
+    fireEvent.change(screen.getByLabelText("Price per GPU second (base units)"), { target: { value: "1208925819614629174706193" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    await waitFor(() => expect(api.setFundedPrice).toHaveBeenCalledWith(LISTING_ID, "9007199254741011", "1208925819614629174706193", expect.anything()));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Clear price" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Clear price" }));
+    await waitFor(() => expect(api.setFundedPrice).toHaveBeenLastCalledWith(LISTING_ID, "2", null, expect.anything()));
+    view.unmount();
+    render(<ListingsPage session={{ userId: USER_ID, role: "CLIENT" }} api={api} />);
+    await screen.findByText("A100 simulated");
+    expect(screen.queryByRole("button", { name: "Funded price" })).not.toBeInTheDocument();
+  });
+
+  it("refreshes authoritative version after stale write and requires an explicit retry", async () => {
+    const api = fakeApi();
+    vi.mocked(api.readFundedPrice)
+      .mockResolvedValueOnce({ listing_version: "1", price_version: "1", price_per_gpu_second_base_units: "7" })
+      .mockResolvedValueOnce({ listing_version: "2", price_version: "2", price_per_gpu_second_base_units: "9" });
+    vi.mocked(api.setFundedPrice).mockRejectedValueOnce(new ListingsApiError("STALE_LISTING_VERSION", 409));
+    render(<ListingsPage session={worker} api={api} initialScope="mine" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Funded price" }));
+    const input = await screen.findByLabelText("Price per GPU second (base units)");
+    fireEvent.change(input, { target: { value: "8" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("review and edit again");
+    expect(input).toHaveValue("9");
+    expect(api.setFundedPrice).toHaveBeenCalledTimes(1);
+    fireEvent.change(input, { target: { value: "10" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    await waitFor(() => expect(api.setFundedPrice).toHaveBeenLastCalledWith(LISTING_ID, "2", "10", expect.anything()));
+  });
+
+  it("keeps a missing funded read unavailable and never sends a write", async () => {
+    const api = fakeApi();
+    vi.mocked(api.readFundedPrice).mockRejectedValue(new ListingsApiError("DEPENDENCY_UNAVAILABLE", 503));
+    render(<ListingsPage session={worker} api={api} initialScope="mine" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Funded price" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("temporarily unavailable");
+    expect(screen.queryByRole("button", { name: "Set price" })).not.toBeInTheDocument();
+    expect(api.setFundedPrice).not.toHaveBeenCalled();
+  });
+
+  it("reconciles an uncertain write before another attempt", async () => {
+    const api = fakeApi();
+    vi.mocked(api.readFundedPrice)
+      .mockResolvedValueOnce({ listing_version: "3", price_version: "3", price_per_gpu_second_base_units: "11" })
+      .mockResolvedValueOnce({ listing_version: "4", price_version: "4", price_per_gpu_second_base_units: "12" });
+    vi.mocked(api.setFundedPrice).mockRejectedValueOnce(new ListingsApiError("DEPENDENCY_UNAVAILABLE", 503));
+    render(<ListingsPage session={worker} api={api} initialScope="mine" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Funded price" }));
+    const input = await screen.findByLabelText("Price per GPU second (base units)");
+    fireEvent.change(input, { target: { value: "12" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("write result is uncertain");
+    expect(input).toHaveValue("12");
+    expect(api.readFundedPrice).toHaveBeenCalledTimes(2);
+    expect(api.setFundedPrice).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects noncanonical input without a write and prevents duplicate submissions while pending", async () => {
+    const api = fakeApi();
+    let finish!: (value: { listing_version: string; price_version: string; price_per_gpu_second_base_units: string }) => void;
+    vi.mocked(api.setFundedPrice).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    render(<ListingsPage session={worker} api={api} initialScope="mine" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Funded price" }));
+    const input = await screen.findByLabelText("Price per GPU second (base units)");
+    fireEvent.change(input, { target: { value: "01" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("canonical positive integer");
+    expect(api.setFundedPrice).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "7" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set price" }));
+    expect(api.setFundedPrice).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
+    finish({ listing_version: "2", price_version: "2", price_per_gpu_second_base_units: "7" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Set price" })).toBeEnabled());
+  });
   it("filters only the loaded page by provider and shows actual reputation and availability", async () => {
     const api = fakeApi();
     vi.mocked(api.list).mockResolvedValue({ items: [
@@ -30,6 +234,25 @@ describe("Listings UI with injected session and test API", () => {
     expect(screen.getByText("No rated jobs")).toBeInTheDocument();
     expect(screen.getByText("No unallocated GPUs in this snapshot.")).toBeInTheDocument();
     expect(api.list).toHaveBeenCalledTimes(1);
+  });
+  it("separates GPU capacity from funded price and Provider readiness", async () => {
+    const api = fakeApi();
+    vi.mocked(api.list).mockResolvedValue({ items: [
+      sample(),
+      sample({ id: "44444444-4444-4444-8444-444444444444", gpu_model: "Paused GPU", status: "PAUSED", accepting_jobs: false, available_gpu_count: 2, allocated_gpu_count: 6 }),
+      sample({ id: "66666666-6666-4666-8666-666666666666", gpu_model: "Full GPU", available_gpu_count: 0, allocated_gpu_count: 8 }),
+    ], next_cursor: null });
+    render(<ListingsPage session={{ userId: USER_ID, role: "CLIENT" }} api={api} />);
+    await screen.findByText("Full GPU");
+    const cards = screen.getAllByRole("article");
+    expect(within(cards[0]).getByText("5 free (snapshot)")).toBeInTheDocument();
+    expect(within(cards[1]).getByText("Paused for new jobs")).toBeInTheDocument();
+    expect(within(cards[2]).getByText("No free GPUs")).toBeInTheDocument();
+    for (const card of cards) {
+      expect(within(card).getByText("Unavailable to shoppers")).toBeInTheDocument();
+      expect(within(card).getByText("Not confirmed")).toBeInTheDocument();
+    }
+    expect(api.get).not.toHaveBeenCalled();
   });
   it("opens a Worker provider deep link in My Listings without exposing mine to a Client", async () => {
     const workerApi = fakeApi();

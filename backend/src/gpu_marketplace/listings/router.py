@@ -29,10 +29,11 @@ from gpu_marketplace.identity.request_body import (
 )
 from gpu_marketplace.identity.service import AuthService
 
+from .commercial_request import FundedPriceChange
 from .errors import ListingDependencyUnavailable, ListingError, invalid_fields
 from .models import TrustedPrincipal
 from .policy import MUTABLE_FIELDS
-from .schemas import ListingCreate, ListingDTO, ListingPageDTO, ListingPatch
+from .schemas import FundedPriceDTO, ListingCreate, ListingDTO, ListingPageDTO, ListingPatch
 from .service import ListingService, require_principal, require_worker
 
 logger = logging.getLogger(__name__)
@@ -121,9 +122,7 @@ class ListingRoute(APIRoute):
         return handler
 
 
-async def _body(
-    request: Request, schema: type[ListingCreate] | type[ListingPatch]
-) -> ListingPatch:
+async def _json_object(request: Request) -> dict[str, Any]:
     try:
         if (
             request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -139,12 +138,29 @@ async def _body(
         raise ListingError(400, "INVALID_JSON", "Invalid JSON request.") from exc
     if not isinstance(data, dict):
         raise invalid_fields()
+    return data
+
+
+async def _body(
+    request: Request, schema: type[ListingCreate] | type[ListingPatch]
+) -> ListingPatch:
+    data = await _json_object(request)
     if set(data) - MUTABLE_FIELDS:
         raise ListingError(
             400, "UNKNOWN_FIELD", "Request contains an unsupported field."
         )
     try:
         return schema.model_validate(data)
+    except ValidationError as exc:
+        raise invalid_fields() from exc
+
+
+async def _funded_price_body(request: Request) -> FundedPriceChange:
+    data = await _json_object(request)
+    if set(data) - {"expected_listing_version", "price_per_gpu_second_base_units"}:
+        raise invalid_fields()
+    try:
+        return FundedPriceChange.model_validate(data)
     except ValidationError as exc:
         raise invalid_fields() from exc
 
@@ -226,6 +242,29 @@ def create_listing_router(
             correlation_id=UUID(_request_id(request)),
         )
         return ListingDTO.from_record(record)
+
+    @router.patch("/{listing_id}/funded-price", response_model=FundedPriceDTO)
+    async def funded_price(
+        listing_id: ListingId, request: Request, principal=Depends(principal_dependency)
+    ) -> FundedPriceDTO:
+        require_worker(principal)
+        body = await _funded_price_body(request)
+        record = await run_in_threadpool(
+            service.set_funded_price,
+            principal,
+            listing_id,
+            body,
+            correlation_id=UUID(_request_id(request)),
+        )
+        return FundedPriceDTO.from_record(record)
+
+    @router.get("/{listing_id}/funded-price", response_model=FundedPriceDTO)
+    async def read_funded_price(
+        listing_id: ListingId, principal=Depends(principal_dependency)
+    ) -> FundedPriceDTO:
+        require_worker(principal)
+        record = await run_in_threadpool(service.read_funded_price, principal, listing_id)
+        return FundedPriceDTO.from_record(record)
 
     async def change_status(
         listing_id: UUID4, request: Request, principal: TrustedPrincipal, target: str

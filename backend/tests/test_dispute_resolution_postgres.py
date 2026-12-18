@@ -30,7 +30,8 @@ from dispute_pg_support import (
     wait_for,
 )
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refusal, Refused
-from gpu_marketplace.disputes.resolution_ports import ProtectedVerdict, Resolution, ResolutionState
+from gpu_marketplace.disputes.comparison import COMPARISON_RULE_REVISION
+from gpu_marketplace.disputes.resolution_ports import EvidenceVersion, ProtectedVerdict, Resolution, ResolutionState
 from gpu_marketplace.jobs.reputation_policy import ReputationCategory as C
 from gpu_marketplace.disputes.policy import next_retry_due
 from gpu_marketplace.jobs.cancel_ports import CommitOutcomeUnknown
@@ -59,7 +60,9 @@ class FakeVerdicts:
         if self.refuse is not None:
             return Refused(subject, self.refuse)
         assert self.comparison is not None
-        return ProtectedVerdict(subject, self.comparison, self.expected)
+        return ProtectedVerdict(
+            subject, self.comparison, self.expected, EvidenceVersion(uuid4()), COMPARISON_RULE_REVISION
+        )
 
 
 def mismatch(expected: C) -> FakeVerdicts:
