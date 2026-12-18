@@ -211,7 +211,8 @@ def test_pr_source_context_uses_actual_synthetic_merge_parents(tmp_path) -> None
     merge_tree = git("rev-parse", f"{source_sha}^{{tree}}")
     merge_sha = git("commit-tree", merge_tree, "-p", base_sha, "-p", source_sha)
     git("update-ref", "refs/heads/merge", merge_sha)
-    git("update-ref", "refs/pull/1/head", source_sha)
+    advanced_sha = git("commit-tree", merge_tree, "-p", source_sha, "-m", "advanced PR head")
+    git("update-ref", "refs/pull/1/head", advanced_sha)
 
     shallow_repository = tmp_path / "shallow-repo"
     subprocess.run(
@@ -586,3 +587,11 @@ def test_workflow_policy_rejects_backend_fast_provisioning_postgres(tmp_path) ->
 def test_storage_gate_changes_route_to_full_ci(path: str) -> None:
     mode, _ = classify_run("pull_request", draft=True, action="synchronize", paths=[path])
     assert mode == "full"
+
+def test_compose_source_verification_fetches_event_bound_commit() -> None:
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci-cd.yml").read_text())
+    scripts = [str(step.get("run", "")) for step in workflow["jobs"]["compose-integration"]["steps"]]
+    verify = next(script for script in scripts if "fetched_source_sha" in script)
+    assert 'git fetch --no-tags --depth=1 origin "$source_commit_sha"' in verify
+    assert 'test "$fetched_source_sha" = "$source_commit_sha"' in verify
+    assert 'refs/pull/${PR_NUMBER}/head' not in verify
