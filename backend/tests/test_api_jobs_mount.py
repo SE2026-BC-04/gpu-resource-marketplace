@@ -1,7 +1,6 @@
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-
 from gpu_marketplace.api.app import create_app
 from gpu_marketplace.common.config import Settings
 

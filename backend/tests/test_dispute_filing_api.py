@@ -6,8 +6,6 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy.orm import sessionmaker
-
 from gpu_marketplace.api.app import create_app
 from gpu_marketplace.api.dispute_filing import create_dispute_filing_router
 from gpu_marketplace.common.config import Settings
@@ -20,6 +18,7 @@ from gpu_marketplace.repositories.disputes import (
     DisputeReadUnavailable,
 )
 from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
+from sqlalchemy.orm import sessionmaker
 
 CLIENT_ID = UUID("11111111-1111-4111-8111-111111111111")
 JOB_ID = UUID("22222222-2222-4222-8222-222222222222")
