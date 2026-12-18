@@ -51,7 +51,10 @@ const jobErrorMessages: Record<string, string> = {
 };
 
 export function safeJobErrorMessage(error: JobsApiError): string {
-  return jobErrorMessages[error.code] ?? "The request could not be completed right now.";
+  const message = Object.prototype.hasOwnProperty.call(jobErrorMessages, error.code)
+    ? jobErrorMessages[error.code]
+    : undefined;
+  return typeof message === "string" ? message : "The request could not be completed right now.";
 }
 
 function safeError(error: unknown): { message: string; requestId?: string } {

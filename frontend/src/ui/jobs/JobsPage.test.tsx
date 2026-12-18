@@ -240,6 +240,16 @@ describe("GPU-005 Jobs frontend foundation", () => {
     expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
   });
 
+  it.each(["constructor", "toString", "__proto__", "UNRECOGNIZED_ERROR"])(
+    "shows only a safe fallback for error code %s",
+    async (code) => {
+      setup("ADMIN", { listJobs: vi.fn().mockRejectedValue(new JobsApiError(code, 400)) });
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent("The request could not be completed right now.");
+      expect(alert.textContent).not.toMatch(/function Object|function toString|\[object Object\]/);
+    },
+  );
+
   it.each([
     ["CLIENT", "My Jobs", "mine"],
     ["WORKER", "Assigned Jobs", "assigned"],
