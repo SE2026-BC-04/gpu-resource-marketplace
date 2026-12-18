@@ -10,8 +10,18 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Protocol
+from typing import Final, Protocol
 from uuid import UUID
+
+DOWNLOAD_CHUNK_BYTES: Final = 64 * 1024
+"""Upper bound on every chunk ``ArtifactStore.download()`` yields and on every provider read behind it."""
+
+DOWNLOAD_PROVIDER_PEAK_BYTES: Final = 2 * DOWNLOAD_CHUNK_BYTES
+"""Upper bound on what one advance of a ``download()`` iterator allocates inside the provider and its S3 client.
+
+Chunks the caller still holds are not included; a caller that keeps the previous chunk while it advances must reserve
+it on top. Checked against the pinned botocore and urllib3 in ``tests/test_storage_download_contract.py``.
+"""
 
 
 class ArtifactPurpose(StrEnum):
@@ -157,7 +167,20 @@ class ArtifactStore(Protocol):
         self, *, principal: ArtifactPrincipal, object_id: UUID
     ) -> ObjectManifest: ...
 
-    def download(self, *, principal: ArtifactPrincipal, object_id: UUID) -> Iterator[bytes]: ...
+    def download(self, *, principal: ArtifactPrincipal, object_id: UUID) -> Iterator[bytes]:
+        """The content of an ``AVAILABLE`` object, as a lazy iterator the caller must close.
+
+        * Owner and state are checked before this returns; nothing is read from the object store before the first
+          advance, so closing an unadvanced iterator releases nothing and needs nothing.
+        * Every chunk is at most ``DOWNLOAD_CHUNK_BYTES``; one advance allocates at most
+          ``DOWNLOAD_PROVIDER_PEAK_BYTES`` in the provider.
+        * Closing the iterator at any point, including after an error, closes the object-store response at once.
+        * Never more than the recorded ``size_bytes`` is yielded: the first byte past it, or a wrong SHA-256 at the
+          end, raises ``DIGEST_MISMATCH``. A store failure raises ``STORAGE_UNAVAILABLE``.
+        * Each object-store request is sent once, with the client's connect and read timeouts. There is no total
+          deadline inside the provider: a caller that needs one checks it between advances.
+        """
+        ...
 
     def find_snapshot(
         self, *, principal: ArtifactPrincipal, source_object_id: UUID, request_key: str

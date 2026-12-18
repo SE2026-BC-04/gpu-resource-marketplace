@@ -110,7 +110,8 @@ export class JobsApiError extends Error {
     public readonly status: number,
     public readonly requestId?: string,
   ) {
-    super(errorMessages[code] ?? "Không thể xử lý yêu cầu lúc này.");
+    const message = Object.prototype.hasOwnProperty.call(errorMessages, code) ? errorMessages[code] : undefined;
+    super(typeof message === "string" ? message : "Không thể xử lý yêu cầu lúc này.");
     this.name = "JobsApiError";
   }
 }

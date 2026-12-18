@@ -140,20 +140,33 @@ class S3ArtifactStore:
         return self._repository.get_manifest(_client(principal), object_id)
 
     def download(self, *, principal: ArtifactPrincipal, object_id: UUID) -> Iterator[bytes]:
-        """Ownership and state are checked before the first byte; the digest is checked after the last."""
+        """Ownership and state are checked before the first byte; the size while reading; the digest after the last.
+
+        The object-store read starts on the first advance. Closing the returned iterator closes it explicitly, so the
+        response is released at once even while something else still references the inner iterator.
+        """
         manifest = self._repository.get_manifest(_client(principal), object_id)
         if manifest.state is not ArtifactState.AVAILABLE:
             raise _fail(ArtifactErrorCode.OBJECT_NOT_FOUND)
 
         def stream() -> Iterator[bytes]:
             digest = hashlib.sha256()
+            size = 0
+            source = self._objects.read(_final(object_id), manifest.ref.content_version)
             try:
-                for chunk in self._objects.read(_final(object_id), manifest.ref.content_version):
+                for chunk in source:
+                    size += len(chunk)
+                    if size > manifest.ref.size_bytes:  # stop reading; never hand out bytes past the manifest
+                        raise _fail(ArtifactErrorCode.DIGEST_MISMATCH)
                     digest.update(chunk)
                     yield chunk
             except (StoreRejected, StoreUnknown):
                 raise _fail(ArtifactErrorCode.STORAGE_UNAVAILABLE) from None
-            if digest.hexdigest() != manifest.ref.sha256:
+            finally:
+                close = getattr(source, "close", None)  # a plain iterator owns nothing to release
+                if callable(close):
+                    close()
+            if size != manifest.ref.size_bytes or digest.hexdigest() != manifest.ref.sha256:
                 raise _fail(ArtifactErrorCode.DIGEST_MISMATCH)
 
         return stream()
