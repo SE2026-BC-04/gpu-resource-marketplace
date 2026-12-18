@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { Listing, ListingInput, ListingScope, ListingStatus, ListingsApi, UserRole } from "../../api/listings";
 import { PageIntro, StatusPill, Surface } from "../design-system/components";
 import { ListingForm } from "./ListingForm";
+import { FundedPriceEditor } from "./FundedPriceEditor";
 import "./listings.css";
 
 export interface ListingsSession { userId: string; role: UserRole }
@@ -20,6 +21,12 @@ function failureMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Unable to load listings.";
 }
 
+function gpuAvailability(item: Listing): string {
+  if (item.status === "PAUSED") return "Paused for new jobs";
+  if (item.available_gpu_count === 0) return "No free GPUs";
+  return `${item.available_gpu_count} free (snapshot)`;
+}
+
 function Workspace({ session, api, initialScope }: { session: ListingsSession; api: ListingsApi; initialScope: "mine" | "marketplace" }) {
   const [scope, setScope] = useState<ListingScope>(initialScope);
   const [status, setStatus] = useState<ListingStatus | "">("");
@@ -35,8 +42,9 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   const [detail, setDetail] = useState<Listing | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
+  const [fundedId, setFundedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const mutationLock = useRef(false);
+  const mutationLock = useRef<symbol | null>(null);
   const mutationController = useRef<AbortController | null>(null);
   const selectionVersion = useRef(0);
   const cursor = cursors[cursors.length - 1];
@@ -49,6 +57,19 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   const availableOnPage = items.reduce((total, item) => total + item.available_gpu_count, 0);
 
   useEffect(() => () => mutationController.current?.abort(), []);
+
+  const acquireMutation = useCallback((): (() => void) | null => {
+    if (mutationLock.current !== null) return null;
+    const owner = Symbol("listing-mutation");
+    mutationLock.current = owner;
+    setBusy(true);
+    return () => {
+      if (mutationLock.current === owner) {
+        mutationLock.current = null;
+        setBusy(false);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -85,12 +106,11 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   }
 
   async function mutate(action: (signal: AbortSignal) => Promise<Listing>): Promise<void> {
-    if (mutationLock.current) return;
-    mutationLock.current = true;
+    const release = acquireMutation();
+    if (!release) return;
     const controller = new AbortController();
     mutationController.current = controller;
     const selectionVersionAtStart = selectionVersion.current;
-    setBusy(true);
     setError(null);
     try {
       const result = await action(controller.signal);
@@ -101,19 +121,19 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         resetPage();
       }
     } finally {
-      mutationLock.current = false;
-      if (!controller.signal.aborted) setBusy(false);
+      release();
     }
   }
 
   function actions(item: Listing) {
     if (session.role !== "WORKER" || scope !== "mine") return null;
     return <div className="listings-actions">
-      <button type="button" disabled={busy} onClick={() => setEditor({ kind: "edit", listing: item })}>Edit</button>
+      <button type="button" disabled={busy} onClick={() => { setFundedId(null); setEditor({ kind: "edit", listing: item }); }}>Edit</button>
       <button type="button" disabled={busy} onClick={() => {
         void mutate(signal => item.status === "ACTIVE" ? api.pause(item.id, signal) : api.resume(item.id, signal))
           .catch(failure => { if (!(failure instanceof Error && failure.name === "AbortError")) setError(failureMessage(failure)); });
       }}>{item.status === "ACTIVE" ? "Pause" : "Resume"}</button>
+      <button type="button" disabled={busy} onClick={() => { setEditor(null); setFundedId(item.id); }}>Funded price</button>
     </div>;
   }
 
@@ -130,7 +150,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         eyebrow={isProvider ? "Provider workspace" : "Explore available compute"}
         title="GPU Listings"
         description={isProvider ? "Manage your simulated GPU resources using live Listings data." : "Explore simulated GPUs accepting jobs. Available capacity is a snapshot taken when the page loads."}
-        actions={session.role === "WORKER" ? <button type="button" className="listings-primary" disabled={busy} onClick={() => setEditor({ kind: "create" })}>Create Listing</button> : undefined}
+        actions={session.role === "WORKER" ? <button type="button" className="listings-primary" disabled={busy} onClick={() => { setFundedId(null); setEditor({ kind: "create" }); }}>Create Listing</button> : undefined}
       />
       {isProvider && !loading && !error && <section className="listings-overview" aria-label="Provider dashboard — current page">
         <Surface className="listings-metric"><span>Active</span><strong>{activeOnPage}</strong></Surface>
@@ -143,12 +163,12 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         <StatusPill tone="pending" dot>Integration pending</StatusPill>
       </Surface>}
       <Surface className="listings-toolbar" aria-label="Listing filters">
-        <label>Scope<select value={scope} disabled={busy} onChange={event => { setScope(event.target.value as ListingScope); setStatus(""); changeSelection(null); setEditor(null); setCursors([undefined]); }}>
+        <label>Scope<select value={scope} disabled={busy} onChange={event => { setScope(event.target.value as ListingScope); setStatus(""); changeSelection(null); setEditor(null); setFundedId(null); setCursors([undefined]); }}>
           <option value="marketplace">Marketplace</option>
           {session.role === "WORKER" && <option value="mine">My Listings</option>}
           {session.role === "ADMIN" && <option value="all">All Listings</option>}
         </select></label>
-        {scope !== "marketplace" && <label>Status<select value={status} disabled={busy} onChange={event => { setStatus(event.target.value as ListingStatus | ""); changeSelection(null); setCursors([undefined]); }}>
+        {scope !== "marketplace" && <label>Status<select value={status} disabled={busy} onChange={event => { setStatus(event.target.value as ListingStatus | ""); changeSelection(null); setFundedId(null); setCursors([undefined]); }}>
           <option value="">All statuses</option><option value="ACTIVE">ACTIVE</option><option value="PAUSED">PAUSED</option>
         </select></label>}
         <label>GPU model on this page<input type="search" value={modelFilter} onChange={event => { setModelFilter(event.target.value); changeSelection(null); }} placeholder="Search loaded page" /></label>
@@ -156,6 +176,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         <button type="button" disabled={loading || busy} onClick={resetPage}>Refresh</button>
       </Surface>
       {editor && <ListingForm key={editor.kind === "edit" ? editor.listing.id : "new"} listing={editor.kind === "edit" ? editor.listing : undefined} busy={busy} onSubmit={save} onCancel={() => setEditor(null)} />}
+      {fundedId && <FundedPriceEditor key={fundedId} listingId={fundedId} api={api} sharedBusy={busy} acquireMutation={acquireMutation} onClose={() => setFundedId(null)} />}
       {error && <p role="alert" className="listings-error">{error}</p>}
       {loading && <p role="status">Loading Listings…</p>}
       {!loading && !error && items.length === 0 && <p>No matching Listings.</p>}
@@ -165,7 +186,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
           <div className="listings-card-heading"><h2>{item.gpu_model}</h2><StatusPill tone={item.status === "ACTIVE" ? "success" : "pending"} dot>{item.status}</StatusPill></div>
           <p className="listings-provider-name">Provider: {item.worker.display_name}</p>
           <div className="listings-capacity" role="img" aria-label={`${item.available_gpu_count} of ${item.total_gpu_count} GPUs available`}><span style={{ width: `${Math.min(100, item.available_gpu_count / item.total_gpu_count * 100)}%` }} /></div>
-          <dl><dt>VRAM</dt><dd>{item.vram_gb} GB</dd><dt>Available GPUs</dt><dd>{item.available_gpu_count} / {item.total_gpu_count}</dd><dt>Provider success rate</dt><dd>{item.worker.reputation.success_rate ?? "No rated jobs"}</dd><dt>Mock price/hour</dt><dd>{item.mock_price_per_hour ?? "Not set"}</dd></dl>
+          <dl><dt>VRAM</dt><dd>{item.vram_gb} GB</dd><dt>Available GPUs</dt><dd>{item.available_gpu_count} / {item.total_gpu_count}</dd><dt>GPU availability</dt><dd>{gpuAvailability(item)}</dd><dt>Provider success rate</dt><dd>{item.worker.reputation.success_rate ?? "No rated jobs"}</dd><dt>Funded price</dt><dd>Unavailable to shoppers</dd><dt>Provider readiness</dt><dd>Not confirmed</dd><dt>Mock price/hour</dt><dd>{item.mock_price_per_hour ?? "Not set"}</dd></dl>
           <p className="listings-muted">{item.status === "PAUSED" ? "Paused for new jobs." : item.available_gpu_count === 0 ? "No unallocated GPUs in this snapshot." : "Unallocated GPUs shown are a snapshot, not a reservation."}</p>
           <button type="button" onClick={() => changeSelection(item.id)}>View details</button>
           {actions(item)}
@@ -182,7 +203,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         {!detail && !detailError && <p role="status">Loading details…</p>}
         {detail && <>
           <h3>{detail.gpu_model}</h3><p>{detail.worker.display_name} · {detail.status}</p>
-          <dl><dt>VRAM</dt><dd>{detail.vram_gb} GB</dd><dt>Total GPUs</dt><dd>{detail.total_gpu_count}</dd><dt>Allocated</dt><dd>{detail.allocated_gpu_count}</dd><dt>Available</dt><dd>{detail.available_gpu_count}</dd><dt>Mock price/hour</dt><dd>{detail.mock_price_per_hour ?? "Not set"}</dd><dt>Reputation (success rate)</dt><dd>{detail.worker.reputation.success_rate ?? "N/A"}</dd></dl>
+          <dl><dt>VRAM</dt><dd>{detail.vram_gb} GB</dd><dt>Total GPUs</dt><dd>{detail.total_gpu_count}</dd><dt>Allocated</dt><dd>{detail.allocated_gpu_count}</dd><dt>GPU availability</dt><dd>{gpuAvailability(detail)}</dd><dt>Funded price</dt><dd>Unavailable to shoppers</dd><dt>Provider readiness</dt><dd>Not confirmed</dd><dt>Mock price/hour</dt><dd>{detail.mock_price_per_hour ?? "Not set"}</dd><dt>Reputation (success rate)</dt><dd>{detail.worker.reputation.success_rate ?? "N/A"}</dd></dl>
           <p>{detail.accepting_jobs ? "Listing is accepting new jobs." : "Listing is paused for new jobs."} Available capacity is a snapshot, not a GPU reservation.</p>
           <p className="listings-muted">Mock price is for simulation only.</p>
         </>}
