@@ -153,3 +153,12 @@ def test_missing_config_and_unknown_commit_have_safe_503_with_no_claimed_price(e
     unknown = env.client.patch(path(env), json=change())
     assert (unknown.status_code, unknown.json()["error"]["code"]) == (503, "DEPENDENCY_UNAVAILABLE")
     assert env.store.funded_prices[env.store.l1.id] == FundedPrice(None, 1, 1)
+
+@pytest.mark.parametrize("price", [None, "7"])
+def test_missing_manifest_cap_blocks_clear_and_noop(env, price):
+    assert env.client.patch(path(env), json=change()).status_code == 200
+    before = (env.store.commits, env.store.funded_prices[env.store.l1.id])
+    env.service._funded_token_cap_base_units = None
+    response = env.client.patch(path(env), json=change(price, "2"))
+    assert response.status_code == 503
+    assert (env.store.commits, env.store.funded_prices[env.store.l1.id]) == before
