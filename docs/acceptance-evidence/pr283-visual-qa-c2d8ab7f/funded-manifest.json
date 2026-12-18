@@ -1,0 +1,140 @@
+{
+  "revision": "c2d8ab7f36249858bcc339b246f21f0db99855ec",
+  "tree": "32a451827c7d401b11a0f640f5aac8a652fba3ef",
+  "main": "82d1e8a768db3bad495005583e779b5ae983661e",
+  "browser": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.8078.4 Safari/537.36",
+  "data": "Synthetic Worker and Listing with route-mocked API; no live provider or production data.",
+  "metrics": [
+    {
+      "width": 1440,
+      "documentWidth": 1440,
+      "bodyWidth": 1440,
+      "targets": [
+        {
+          "name": "Create Listing",
+          "height": 44
+        },
+        {
+          "name": "MarketplaceMy Listings",
+          "height": 44
+        },
+        {
+          "name": "All statusesACTIVEPAUSED",
+          "height": 44
+        },
+        {
+          "name": "INPUT",
+          "height": 44
+        },
+        {
+          "name": "INPUT",
+          "height": 44
+        },
+        {
+          "name": "Refresh",
+          "height": 44
+        },
+        {
+          "name": "INPUT",
+          "height": 44
+        },
+        {
+          "name": "Set price",
+          "height": 44
+        },
+        {
+          "name": "Refresh stored price",
+          "height": 44
+        },
+        {
+          "name": "Close",
+          "height": 44
+        },
+        {
+          "name": "View details",
+          "height": 44
+        },
+        {
+          "name": "Edit",
+          "height": 44
+        },
+        {
+          "name": "Pause",
+          "height": 44
+        },
+        {
+          "name": "Funded price",
+          "height": 44
+        }
+      ],
+      "error": "The write result is uncertain. Current stored values were reloaded; review and edit again.",
+      "noProviderClaim": 0
+    },
+    {
+      "width": 390,
+      "documentWidth": 390,
+      "bodyWidth": 390,
+      "targets": [
+        {
+          "name": "Create Listing",
+          "height": 44
+        },
+        {
+          "name": "MarketplaceMy Listings",
+          "height": 44
+        },
+        {
+          "name": "All statusesACTIVEPAUSED",
+          "height": 44
+        },
+        {
+          "name": "INPUT",
+          "height": 44
+        },
+        {
+          "name": "INPUT",
+          "height": 44
+        },
+        {
+          "name": "Refresh",
+          "height": 44
+        },
+        {
+          "name": "INPUT",
+          "height": 44
+        },
+        {
+          "name": "Set price",
+          "height": 44
+        },
+        {
+          "name": "Refresh stored price",
+          "height": 44
+        },
+        {
+          "name": "Close",
+          "height": 44
+        },
+        {
+          "name": "View details",
+          "height": 44
+        },
+        {
+          "name": "Edit",
+          "height": 44
+        },
+        {
+          "name": "Pause",
+          "height": 44
+        },
+        {
+          "name": "Funded price",
+          "height": 44
+        }
+      ],
+      "error": "The write result is uncertain. Current stored values were reloaded; review and edit again.",
+      "noProviderClaim": 0
+    }
+  ],
+  "errors": []
+}

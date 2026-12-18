@@ -1,0 +1,9 @@
+PR #283 visual QA provenance
+Revision: c2d8ab7f36249858bcc339b246f21f0db99855ec
+Tree: 32a451827c7d401b11a0f640f5aac8a652fba3ef
+Main base: 82d1e8a768db3bad495005583e779b5ae983661e
+Environment: Ubuntu 24.04.3 LTS, headless Chromium 156.0.8078.4 via Playwright 1.64.1.
+Client screenshots: Dashboard, My Jobs, Job Details, Job History at 1440x900, 1280x800, 768x1024, 390x844, 360x800, 681x900, and 700x900; dispute expanded states at all viewports.
+Worker funded-price screenshots: editor and uncertain 503/readback state at 1440x900 and 390x844.
+Data: all API responses were deterministic synthetic route mocks. No live customer, provider, funded-price, or production records were used.
+Checks: no page errors; no document/body horizontal overflow; 13 keyboard focus stops showed visible focus rings; dispute refresh/collapse/reopen operated with keyboard; one role=status announcement was present in the expanded dispute panel; Worker controls were 44px high; owner/session switch hid prior Client Job rows.
