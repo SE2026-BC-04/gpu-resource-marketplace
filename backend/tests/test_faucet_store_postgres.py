@@ -16,7 +16,6 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from hashlib import sha256
 from itertools import count as counter
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -34,6 +33,7 @@ from gpu_marketplace.chain_accounts.ports import (
     ClaimStatus,
     FaucetLimits,
     ReserveResult,
+    claim_request_fingerprint,
 )
 from gpu_marketplace.chain_relay.ports import ActionKind, NewAction
 from gpu_marketplace.common.chain_values import ChainValueError, CommitOutcomeUnknown, DeploymentKey
@@ -47,7 +47,6 @@ from gpu_marketplace.repositories.faucet import (
     NotVerified,
     PostgresFaucetStore,
     VerifiedReservation,
-    _expected_fingerprint,
 )
 from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, MANAGER_IDENTITY, Abandon, CommitUnknown, PostgresUnitOfWork
 from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rolled_out and script are fixtures
@@ -159,7 +158,7 @@ def new_account(database: Engine, address: bytes | None = None) -> Account:
 
 
 def fingerprint(token: DeploymentKey) -> bytes:
-    return _expected_fingerprint(token)
+    return claim_request_fingerprint(token)
 
 
 @dataclass(frozen=True)
@@ -603,6 +602,40 @@ def test_fs07_a_released_claim_counts_for_neither_cooldown_nor_cap(store: Postgr
     assert reserve(store, call(account), replace(LIMITS, daily_cap=LIMITS.amount)).result is ReserveResult.RESERVED
 
 
+@pytest.mark.parametrize("scope", ["account", "wallet"])
+def test_fs08_concurrent_reservations_never_pass_the_cooldown(
+    make_store: Callable[..., PostgresFaucetStore], database: Engine, scope: str
+) -> None:
+    if scope == "account":
+        accounts = [new_account(database)] * 4
+        calls = [call(account) for account in accounts]
+        results = race(database, [lambda s=make_store(), c=c: reserve(s, c) for c in calls])
+        assert sorted(result.result for result in results) == [ReserveResult.COOLDOWN] * 3 + [ReserveResult.RESERVED]
+        assert counts(database) == (1, 1)
+    else:
+        first = new_account(database, b"\x91" * 20)
+        assert reserve(make_store(), call(first)).result is ReserveResult.RESERVED
+        with database.begin() as connection:
+            connection.execute(
+                text("UPDATE wallet_bindings SET state = 'REVOKED', revoked_at = clock_timestamp() WHERE id = :id"),
+                {"id": first.binding},
+            )
+        second = new_account(database, first.address)
+        calls = [call(second) for _ in range(4)]
+        with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+            with database.begin() as blocker:
+                blocker.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"),
+                    {"name": f"wallet:{second.user}:{CHAIN}"},
+                )
+                attempts = [pool.submit(reserve, make_store(), made) for made in calls]
+                wait_until_blocked(database, len(calls))
+                assert not any(attempt.done() for attempt in attempts)
+            results = [attempt.result(timeout=60) for attempt in attempts]
+        assert [result.result for result in results] == [ReserveResult.COOLDOWN] * len(calls)
+        assert counts(database) == (1, 1)
+
+
 # --- FS-08 cap ------------------------------------------------------------------------
 
 
@@ -1034,6 +1067,12 @@ def test_fs19_wrong_fingerprint_deployment_or_amount_is_refused_before_any_write
     with pytest.raises(ChainValueError):
         PostgresFaucetStore(store._unit, decide, 0)
     assert counts(database) == (0, 0)
+
+
+def test_fs19_adapter_uses_the_canonical_c_faucet_fingerprint() -> None:
+    token = DeploymentKey(31337, b"\x11" * 20, b"\xdd" * 32)
+
+    assert fingerprint(token).hex() == "583ae2b0879705cc0f1d80fd86e3161cfec5ca702bdab5d1a368888474af1c95"
 
 
 def test_fs19_an_account_disable_that_takes_the_wallet_lock_decides_the_reservation(

@@ -25,7 +25,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from datetime import datetime, timezone
-from hashlib import sha256
 from typing import Any, TypeVar
 from uuid import UUID
 
@@ -42,6 +41,7 @@ from gpu_marketplace.chain_accounts.ports import (
     Reservation,
     ReserveResult,
     check_claim_action,
+    claim_request_fingerprint,
 )
 from gpu_marketplace.chain_relay.ports import EnqueueResult, NewAction
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey, require, require_int
@@ -103,14 +103,6 @@ class NotVerified(StrEnum):
     NOT_FOUND = "NOT_FOUND"  # no claim with this obligation id, claim id and deployment key (a mismatch is the same)
     NOT_RESERVED = "NOT_RESERVED"  # the claim is MINTED or RELEASED
     UNAVAILABLE = "UNAVAILABLE"  # the read failed or the inputs were malformed: indeterminate, never verified
-
-
-_REQUEST_DOMAIN = b"FOXISM:FAUCET-REQUEST:V1\x00"
-
-
-def _expected_fingerprint(token: DeploymentKey) -> bytes:
-    """Version 1 of ``claim_request_fingerprint`` (DEC-P3-CFAUCET-SERVICE-01 D1, #269). Replace by that import on landing."""
-    return sha256(_REQUEST_DOMAIN + token.chain_id.to_bytes(8, "big") + token.contract + token.deployment_id).digest()
 
 
 def _lock(tx: Transaction, name: str) -> None:
@@ -197,7 +189,7 @@ class PostgresFaucetStore:
         require(isinstance(action, NewAction), "action")
         _check_call(request, action)
         token = action.deployment
-        require(request.request_fingerprint == _expected_fingerprint(token), "request_fingerprint")
+        require(request.request_fingerprint == claim_request_fingerprint(token), "request_fingerprint")
         require(limits.amount == self._mint_amount, "amount")
         claim_id = action.action_id
 

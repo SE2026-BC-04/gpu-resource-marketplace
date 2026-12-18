@@ -400,7 +400,7 @@ Typed unknown COMMIT: `CommitOutcomeUnknown`; the readback is `read_claim_by_id`
 ## 16. R293-02 validations (adapter)
 
 - The adapter is built with the **manifest-pinned mint amount**; `reserve_claim` refuses `limits.amount` different from it, so the stored reservation units equal the minted units. The value comes from the validated manifest at composition; nothing is invented here.
-- `request_fingerprint` must equal the version 1 fingerprint derived from `action.deployment` (D1 encoding of `claim_request_fingerprint`, #269). Until #269 lands, the adapter holds a copy of that derivation; it is replaced by the import then.
+- `request_fingerprint` must equal the version 1 fingerprint derived from `action.deployment` (D1 encoding of `claim_request_fingerprint`, #269). Since #269 landed, the adapter imports the canonical helper from `chain_accounts.ports`; it does not carry a second hash implementation.
 - Chain time, epoch, expiry and freshness stay in the service and the composition root (D4); the adapter checks only the structure the port already checks plus the calldata match. Database time is the cooldown clock. Cap, cooldown, lifetime and freshness values remain `PENDING_PARAMS`.
 - Account disable against a new reservation: the reservation reads `users.status` after F2; a disable that commits first is `BINDING_STALE`. The disable writer must take `wallet:{user}:{chain}` for a true fence (Q2): documented, no writer exists in code, and FS-19 proves both orders against a writer that does take it.
 
