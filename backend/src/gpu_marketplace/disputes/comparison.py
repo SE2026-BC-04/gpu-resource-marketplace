@@ -27,6 +27,9 @@ from gpu_marketplace.jobs.reputation_policy import (
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
+# Revision of the rule below. A verdict is bound to it; change it with every change of the rule.
+COMPARISON_RULE_REVISION = "c04a-1"
+
 
 @dataclass(frozen=True, slots=True)
 class ReceiptFields:
