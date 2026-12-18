@@ -1,7 +1,7 @@
 """The provider service over TV2's real store, relay enqueue and Worker hold read, under the real Manager login.
 
-PROVISIONAL: needs #324 (``0029_provider_quarantine_guard``). The Worker directory and the binding reader are
-DISPOSABLE values of the scene (neither has a Manager adapter here); the Indexer's projection and the relay's close are
+Needs migration ``0029_provider_quarantine_guard`` (#324, merged; on main 24a9ddcc).
+The Worker directory and the binding reader are DISPOSABLE values of the scene (neither has a Manager adapter here); the Indexer's projection and the relay's close are
 owner-written fixtures. So this proves the service against the store's SQL, guards and grants, not the composed system.
 """
 
