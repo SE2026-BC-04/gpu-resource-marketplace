@@ -7,9 +7,15 @@ TV2's schema, ACL and fence proposal:
 
 ## What exists
 
-`backend/src/gpu_marketplace/disputes/verdict_provider.py`: the comparison over one evidence snapshot, an opaque
-`evidence_version`, typed refusals, and `ResolverVerdictAdapter` for the port of PR #291. There is no protected source.
-The default answers `CAPABILITY_UNAVAILABLE`, so resolution stays deferred. Tests use in-memory input only.
+`backend/src/gpu_marketplace/disputes/verdict_provider.py`: the comparison over one evidence snapshot, typed refusals
+and the provider. There is no protected source. The default answers `CAPABILITY_UNAVAILABLE`, so resolution stays
+deferred. Tests use in-memory input only.
+
+The port is `ProtectedVerdict` in `resolution_ports.py`, extended in place (no parallel contract): `subject`,
+`comparison`, `expected_category`, `evidence: EvidenceVersion`, `rule_revision: str`, no defaults. `EvidenceVersion`
+wraps a `uuid.UUID`: equality and hash only, no ordering, no accessor, `repr` shows only the type. The source attests it;
+the provider passes it on unchanged and never creates, defaults, derives or rotates one. A refusal is a plain `Refused`
+and carries no version. `COMPARISON_RULE_REVISION = "c04a-1"` lives in `disputes/comparison.py`.
 
 ## What is missing
 
@@ -21,12 +27,13 @@ The default answers `CAPABILITY_UNAVAILABLE`, so resolution stays deferred. Test
    - `disputes (id, job_id, signed_result_id, status)`.
 2. **Database-maintained evidence version.** Not derived from protected content, new on every insert, update, deletion
    and replacement or repair, never reused.
-3. **Comparison-rule revision.** The decision requires the version to be bound to it. The seam carries none today.
+3. **Comparison-rule revision.** The seam now carries `rule_revision` beside the version and passes the source's value
+   on unchanged. Whether the provider must refuse a value other than `COMPARISON_RULE_REVISION` is open (TV2).
 4. **Lock-time recheck** of the version by the resolver, under a lock or fence shared with evidence writers (TV2). The
    seam's own confirmation ends before the resolver takes its locks and does not replace it.
-5. **One typed port.** `ResolverVerdictAdapter.verdict` returns the exact `ProtectedVerdict` or `Refused` and drops the
-   version; `pinned` returns it beside the verdict. This is interim. TV2 proposes extending `ProtectedVerdict` in place;
-   until the resolver receives and rechecks the version, no protected source may be wired through the adapter.
+5. **One typed port: done.** `ProtectedVerdict` carries the version and the revision, so the former `Pinned*` types and
+   `ResolverVerdictAdapter` are removed. The resolver still has to receive the version and recheck it under its locks
+   (item 4) before any protected source is wired in.
 
 ## NOT_RUN
 
