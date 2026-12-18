@@ -34,3 +34,28 @@ Recorded from [TV1 on #269](https://github.com/SE2026-BC-04/gpu-resource-marketp
 - **D4, lifetime.** `expires_at = min(chain_time + lifetime, end of the UTC day)`, with no minimum remaining lifetime. `chain_time` comes from the pinned chain; its freshness is checked at runtime composition. Daily cap and lifetime stay `PENDING_PARAMS`. Expiry alone releases no reservation.
 
 **Open for TV2 (port contract):** `(user_id, request_key)` unique across deployments; `read_claim` serialized on that key; stored claims answered before binding, cooldown and cap; `obligation_id` as the claim row id. Atomic reserve and enqueue, roles and concurrency are `NOT_RUN` until the adapter exists; new faucet DDL/ACL needs its own G3.
+
+## C-FAUCET finish: orchestration over `FaucetStore.finish_claim` (proposed, not accepted)
+
+Basis: [DEC-P3-FAUCETSTORE-HANDOFF-03](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/293#issuecomment-7760464497). `FaucetStore.finish_claim` is the one finish authority and `FinishResult` its answer. `faucet/finish.py` has no write path and no action read of its own: `ClaimFinishStore` is `finish_claim` and `read_claim_by_id` of that port, with the same signatures. The adapter is #293's (read at `5149c5fb`, not on main): it matches the action and obligation and keeps a quarantined action's claim `RESERVED`, inside the writing transaction.
+
+**Mapping, to agree once with TV2.**
+
+| Seen by `ClaimFinisher.finish(claim_id, expected_version)` | Store call | Answer |
+|---|---|---|
+| no claim | none | `NOT_FOUND` |
+| claim `MINTED` or `RELEASED` | `finish_claim`, a replay without a write | that `FinishResult` |
+| `RESERVED` under another version | none | `STALE_VERSION` |
+| `RESERVED` under the expected version | `finish_claim` | the store's: `MINTED`, `RELEASED` or `STILL_OPEN` |
+| `CommitOutcomeUnknown` on a claim read `RESERVED` | one `read_claim_by_id` | terminal at a higher version: that state; `RESERVED`: `STILL_OPEN`; no answer: `FaucetUnavailable` |
+| `CommitOutcomeUnknown` on a replay | one `read_claim_by_id` | the unchanged claim: that state; anything else: `FaucetStoreConflict` |
+
+- `read_claim_by_id` must wait on the claim lock of an in-doubt close (the adapter's `faucet-claim:` lock). Without that, `RESERVED` proves no rollback.
+- The adapter's `ClaimNotFound` and `ClaimVersionStale` are not part of the port. The finisher answers both cases from the readback; if the adapter still raises, the finisher reports `FaucetUnavailable` and does not retry.
+- The Manager needs no grant for this module beyond what the adapter itself needs.
+
+**Open question for TV1:** which Manager process calls `finish`, and when does it retry a `STILL_OPEN` claim? No schedule is set here.
+
+**Local trial (not part of the branch, not CI):** this finisher over #293's adapter at `5149c5fb` on disposable PostgreSQL 16.15, 18 passed. Actions were closed by an owner-only test fixture, so it is not relay or chain evidence.
+
+**NOT_RUN:** native coverage in this branch, A-RELAY's close, chain, FS-15/16, runtime composition, CI.
