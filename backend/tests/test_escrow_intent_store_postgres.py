@@ -52,8 +52,12 @@ from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins, rol
 from test_schema_constraints import add_listing, add_user, add_worker
 from test_storage_repository_postgres import LIMITS, _race, finished, finished_durable, rejected
 
-REVISION = "0024_listing_versions"
+REVISION = "0025_provider_registrations"  # the provider fence of a NEW commit reads the B04B-P tables
 STREAM = DeploymentKey(31337, b"\x22" * 20, b"\xdd" * 32)
+REGISTRY = DeploymentKey(31337, b"\x33" * 20, b"\xee" * 32)  # the GPURegistry stream of the manifest (not the JobEscrow's)
+REGISTERED_TOPIC = (0xA7).to_bytes(32, "big")
+REGISTRY_BOUND = timedelta(hours=1)
+WORKER_BINDING = UUID(int=0x5EED)
 SIGNATURE = b"\x07" * 65
 
 
@@ -73,7 +77,9 @@ def unit(database: Engine, logins: Logins) -> Iterator[PostgresUnitOfWork]:  # n
 
 @pytest.fixture
 def store(unit: PostgresUnitOfWork) -> PostgresEscrowIntentStore:
-    return PostgresEscrowIntentStore(unit, admission_ttl=timedelta(minutes=60))
+    return PostgresEscrowIntentStore(
+        unit, admission_ttl=timedelta(minutes=60), registry=REGISTRY, registry_freshness_bound=REGISTRY_BOUND
+    )
 
 
 @pytest.fixture
@@ -99,7 +105,79 @@ def market(database: Engine) -> tuple[UUID, UUID]:
             ),
             {"id": UUID(int=7), "user": client, "address": b"\x04" * 20},
         )
+    seed_current_provider(database, worker)
     return client, listing
+
+
+def _registry_key() -> dict[str, object]:
+    return {"chain": REGISTRY.chain_id, "contract": REGISTRY.contract, "deployment": REGISTRY.deployment_id}
+
+
+def seed_current_provider(owner: Engine, worker: str | UUID, *, provider_ref: bytes = b"\x06" * 32, version: int = 1,
+                          payee: bytes = b"\x05" * 20) -> None:
+    """What the Indexer would have projected for the Worker on the registry stream: the finalized, active registration
+    of ``terms()``'s provider, the Worker account's ACTIVE binding for the payee, the registration's event and block, a
+    checkpoint at that block and the verified observation of that very head. Owner rows with triggers off: fixture
+    authority, not a production path."""
+    with owner.begin() as connection:
+        connection.execute(text("SET LOCAL session_replication_role = replica"))
+        account = connection.execute(text("SELECT user_id FROM workers WHERE id = :id"), {"id": worker}).scalar_one()
+        connection.execute(
+            text(
+                "INSERT INTO wallet_bindings (id, user_id, chain_id, address, version)"
+                " VALUES (:id, :user, :chain, :address, 1)"
+            ),
+            {"id": WORKER_BINDING, "user": account, "chain": REGISTRY.chain_id, "address": payee},
+        )
+        for number in (20, 21):
+            connection.execute(
+                text(
+                    "INSERT INTO chain_blocks (chain_id, contract, deployment_id, block_number, block_hash, parent_hash,"
+                    " block_timestamp) VALUES (:chain, :contract, :deployment, :number, :hash, :parent, :number)"
+                ),
+                _registry_key()
+                | {"number": number, "hash": number.to_bytes(32, "big"), "parent": (number - 1).to_bytes(32, "big")},
+            )
+        registered = (1021).to_bytes(32, "big")
+        connection.execute(
+            text(
+                "INSERT INTO chain_events (chain_id, tx_hash, log_index, contract, deployment_id, block_number, block_hash,"
+                " topics, data) VALUES (:chain, :tx, 0, :contract, :deployment, 21, :hash, :topics, '')"
+            ),
+            _registry_key() | {"tx": registered, "hash": (21).to_bytes(32, "big"), "topics": [REGISTERED_TOPIC, provider_ref]},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO indexer_checkpoints (chain_id, contract, deployment_id, deploy_block_number, block_number,"
+                " block_hash) VALUES (:chain, :contract, :deployment, 20, 21, :hash)"
+            ),
+            _registry_key() | {"hash": (21).to_bytes(32, "big")},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO provider_registrations (id, worker_id, chain_id, contract, deployment_id, provider_ref,"
+                " chain_version, chain_active, wallet, wallet_binding_id, wallet_binding_version, block_number, tx_hash,"
+                " log_index) VALUES (:id, :worker, :chain, :contract, :deployment, :ref, :version, true, :wallet,"
+                " :binding, 1, 21, :tx, 0)"
+            ),
+            _registry_key()
+            | {
+                "id": uuid4(),
+                "worker": worker,
+                "ref": provider_ref,
+                "version": version,
+                "wallet": payee,
+                "binding": WORKER_BINDING,
+                "tx": registered,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO indexer_stream_verifications (chain_id, contract, deployment_id, verified_block_number,"
+                " verified_block_hash, verified_generation) VALUES (:chain, :contract, :deployment, 21, :hash, 0)"
+            ),
+            _registry_key() | {"hash": (21).to_bytes(32, "big")},
+        )
 
 
 def new_intent(market: tuple[UUID, UUID], **overrides: object) -> NewIntent:
@@ -242,7 +320,7 @@ def test_no_quote_call_returns_a_quote_once_the_intent_is_stale(  # noqa: ANN001
     database, unit, market, event: str, refused: QuoteResult
 ) -> None:
     client = market[0]
-    store = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(seconds=3))
+    store = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(seconds=3), registry=REGISTRY, registry_freshness_bound=REGISTRY_BOUND)
     intent_id = store.create_intent(new_intent(market)).intent.intent_id
     assert publish(store, client, intent_id, terms()).result is QuoteResult.PUBLISHED
 
@@ -264,7 +342,7 @@ def test_no_quote_call_returns_a_quote_once_the_intent_is_stale(  # noqa: ANN001
 
 def test_the_deadline_is_read_after_the_wallet_lock_wait(database, unit, market) -> None:  # noqa: ANN001
     client = market[0]
-    store = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(seconds=2))
+    store = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(seconds=2), registry=REGISTRY, registry_freshness_bound=REGISTRY_BOUND)
     intent_id = store.create_intent(new_intent(market)).intent.intent_id
     with ThreadPoolExecutor(max_workers=1) as pool:
         with database.begin() as rebind:  # holds the account lock a rebind takes
@@ -394,7 +472,7 @@ def test_the_api_cannot_decide_or_rewrite_an_intent(database, unit, store, marke
 @pytest.mark.parametrize("call", ("publish", "release"))
 def test_the_deadline_is_read_after_the_intent_lock_wait(database, unit, market, call: str) -> None:  # noqa: ANN001
     client = market[0]
-    store = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(seconds=2))
+    store = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(seconds=2), registry=REGISTRY, registry_freshness_bound=REGISTRY_BOUND)
     intent_id = store.create_intent(new_intent(market)).intent.intent_id
     assert commit(store, client, intent_id, terms()).result is QuoteResult.COMMITTED
     if call == "release":
@@ -434,6 +512,8 @@ def test_an_unknown_commit_is_settled_by_the_readback(  # noqa: ANN001
     lost = PostgresEscrowIntentStore(
         unit_class(sessionmaker(engine), identity=API_IDENTITY, lock_timeout_ms=5000, statement_timeout_ms=5000),
         admission_ttl=timedelta(minutes=60),
+        registry=REGISTRY,
+        registry_freshness_bound=REGISTRY_BOUND,
     )
 
     with pytest.raises(CommitOutcomeUnknown):
@@ -459,7 +539,7 @@ def test_an_unknown_commit_is_settled_by_the_readback(  # noqa: ANN001
 
 def test_a_pin_reads_the_deadline_after_the_object_lock_wait(database, unit, storage, market) -> None:  # noqa: ANN001
     client = market[0]
-    store = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(seconds=2))
+    store = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(seconds=2), registry=REGISTRY, registry_freshness_bound=REGISTRY_BOUND)
     ref = finished(storage, client).ref
     intent_id = store.create_intent(new_intent(market, attachment_object_id=ref.object_id)).intent.intent_id
     with ThreadPoolExecutor(max_workers=1) as pool:

@@ -16,9 +16,14 @@ locks; TV5 orchestrates create, publish and recovery; TV2 implements this port.
   after the caller's policy checks.
 * Listing fence (D-LIST, ``0024_listing_versions``): ``commit_quote``, ``publish_quote`` and ``release_quote`` read the
   locked Listing and refuse with ``LISTING_UNAVAILABLE`` (Worker held, not ACTIVE or no funded price) or
-  ``LISTING_CHANGED`` (a version or the price differs, or at commit the count or amount does not fit). Not fenced yet:
-  provider and payee (B04B-P, ``PROVIDER_STALE``), which are stored as the caller states them. Until that lands, no
-  funded quote route or runtime may use this port.
+  ``LISTING_CHANGED`` (a version or the price differs, or at commit the count or amount does not fit).
+* Provider fence (B04B-P, TV1 decision on #282, comment ``7777971897``): a NEW ``commit_quote`` (no terms stored
+  yet) also refuses with ``PROVIDER_STALE`` unless the Listing's Worker has exactly the finalized, active, unpending
+  registration ``terms.provider_ref`` / ``provider_version`` / ``payee`` on the pinned registry stream, bound to the
+  Worker account's ACTIVE binding, under an unquarantined checkpoint whose head is verified within the approved
+  freshness bound. Without a registry pin or an approved bound (``PENDING_PARAMS``) every NEW commit refuses. Replay of
+  stored terms, ``publish_quote`` and ``release_quote`` are unchanged; B-ADMIT rechecks provider and payee itself. Funded
+  issuance stays on HOLD until the bound is approved and a route is composed.
 * Any other store failure raises ``IntentStoreUnavailable`` with nothing durable.
 * Passing ``admit_by`` decides nothing by itself: no pin is released and nothing is refunded.
 """
@@ -183,6 +188,10 @@ class QuoteResult(StrEnum):
     # The Listing's versions or price differ from the terms (permanent for stored terms), or at commit the count or
     # amount does not fit it.
     LISTING_CHANGED = "LISTING_CHANGED"
+    # NEW commit only: the Worker's registration on the pinned registry stream is not exactly the terms' provider_ref,
+    # provider_version and payee in a current state (missing, inactive, pending, unbound, quarantined, unverified or
+    # older than the bound, or no bound is approved). Which of these it was is not exposed.
+    PROVIDER_STALE = "PROVIDER_STALE"
     PIN_MISMATCH = "PIN_MISMATCH"  # the pin is missing or differs from terms.attachment
     NOT_COMMITTED = "NOT_COMMITTED"  # no terms are stored
     NOT_PUBLISHED = "NOT_PUBLISHED"  # no signature is stored
@@ -209,9 +218,9 @@ class IntentRecord:
 
 class EscrowIntentStore(Protocol):
     """The three quote calls refuse in this order: ``INTENT_NOT_FOUND``, ``QUOTE_CONFLICT`` (commit only),
-    ``NOT_PENDING``, ``DEADLINE_PASSED``, ``PAYER_BINDING_STALE``, ``LISTING_UNAVAILABLE``, ``LISTING_CHANGED``. The
-    clock, the binding and the Listing are read after every lock wait, and a refusal returns no quote. Nothing is
-    repriced.
+    ``NOT_PENDING``, ``DEADLINE_PASSED``, ``PAYER_BINDING_STALE``, ``LISTING_UNAVAILABLE``, ``LISTING_CHANGED``, then
+    ``PROVIDER_STALE`` (a NEW commit only). The clock, the bindings, the Listing and the provider are read after every
+    lock wait, and a refusal returns no quote. Nothing is repriced.
     """
 
     def create_intent(self, new: NewIntent) -> CreateOutcome: ...

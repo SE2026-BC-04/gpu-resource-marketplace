@@ -3,7 +3,7 @@
 PROPOSED, pending the scoped G3. ``gpm_api_app`` does every runtime call and the owner stands in for another writer.
 Orders are made deterministic with held locks and ``pg_blocking_pids``, never a fixed sleep: a call is released only
 once the backend that has to wait is observed waiting. Only the disposable cluster that passes ``db_safety.py`` is used;
-otherwise these tests are NOT_RUN. DL-09 needs ``provider_registrations`` (B04B-P) and is an explicit skip.
+otherwise these tests are NOT_RUN. DL-09 is in ``test_quote_provider_fence_postgres.py``.
 """
 
 from __future__ import annotations
@@ -953,9 +953,8 @@ def test_dl11_the_supported_pre_0024_path_needs_no_version_trigger(  # noqa: F81
 
 
 # ------------------------------------------------------------------------------------------------------ DL-09
-@pytest.mark.skip(
-    reason="DL-09 needs provider_registrations and the provider and payee check (B04B-P, TV2 and TV3); neither exists"
-    " yet. NOT_RUN, never a pass."
-)
-def test_dl09_payer_and_provider_rebind_and_registry_writes_against_the_quote_calls() -> None:
-    raise AssertionError("not implemented: blocked on B04B-P")
+
+
+# DL-09 (payer and provider rebind and registry writes against the quote calls, both orders) is in
+# ``test_quote_provider_fence_postgres.py``; the payer side is ``test_the_deadline_is_read_after_the_wallet_lock_wait``
+# and ``test_a_quote_needs_the_current_payer_binding`` in ``test_escrow_intent_store_postgres.py``.

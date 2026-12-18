@@ -209,6 +209,14 @@ def seed_provider(owner: Engine, value: QuoteTerms) -> None:
     observation of that very head. Rows are written by the owner with triggers off: fixture authority."""
     with owner.begin() as connection:
         connection.execute(text("SET LOCAL session_replication_role = replica"))
+        if connection.execute(
+            text(
+                "SELECT 1 FROM provider_registrations p JOIN gpu_listings l ON l.worker_id = p.worker_id"
+                " JOIN escrow_intents i ON i.listing_id = l.id WHERE i.escrow_id = :escrow"
+            ),
+            {"escrow": value.escrow_id},
+        ).first() is not None:
+            return  # the E-INTENT ``market`` fixture already projected the same registry facts (its NEW commit needs them)
         worker, account = connection.execute(
             text(
                 "SELECT w.id, w.user_id FROM escrow_intents i JOIN gpu_listings l ON l.id = i.listing_id"
@@ -570,7 +578,9 @@ def test_another_clients_intent_is_not_found(candidate, store, admission, market
 
 
 def test_ba09_the_deadline_is_read_after_the_intent_lock_wait(candidate, unit, market) -> None:  # noqa: ANN001
-    store = PostgresEscrowIntentStore(unit, admission_ttl=timedelta(seconds=2))
+    store = PostgresEscrowIntentStore(
+        unit, admission_ttl=timedelta(seconds=2), registry=REGISTRY, registry_freshness_bound=timedelta(hours=1)
+    )
     intent_id = funded_intent(store, market)
     seed_escrow(candidate, terms())
     admission = build(unit)

@@ -39,7 +39,7 @@ def test_the_results_a_consumer_must_map() -> None:
     assert {item.value for item in QuoteResult} == {
         "COMMITTED", "ALREADY_COMMITTED", "PUBLISHED", "ALREADY_PUBLISHED", "QUOTE_CONFLICT", "INTENT_NOT_FOUND",
         "NOT_PENDING", "DEADLINE_PASSED", "PAYER_BINDING_STALE", "PIN_MISMATCH", "NOT_COMMITTED", "NOT_PUBLISHED",
-        "LISTING_UNAVAILABLE", "LISTING_CHANGED",
+        "LISTING_UNAVAILABLE", "LISTING_CHANGED", "PROVIDER_STALE",
     }
 
 
