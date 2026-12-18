@@ -31,7 +31,7 @@ ADMIN = "0017_admin_aggregate_grants"
 RECEIPT = "0018_signed_result_read_grants"
 
 LOCK_TIMEOUT = "10s"
-APPROVED_HEADS = (revision, "0024_listing_versions", "0025_provider_registrations")
+APPROVED_HEADS = (revision, "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard")
 API_GROUP = "gpm_api_rw"
 TABLES = ("escrow_intents", "storage_attachment_pins")  # creation order
 
