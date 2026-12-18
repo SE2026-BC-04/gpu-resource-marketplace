@@ -41,7 +41,7 @@ PARENT = "0028_dispute_authority"
 SETTLEMENT = "0027_settlement_obligation"
 PROVIDER = "0025_provider_registrations"
 LOCK_TIMEOUT = "10s"
-APPROVED_HEADS = (revision,)
+APPROVED_HEADS = (revision, "0030_c_faucet_store")
 MANAGER_GROUP = "gpm_manager_rw"
 FUNCTION = "fn_provider_registrations_guard"
 
