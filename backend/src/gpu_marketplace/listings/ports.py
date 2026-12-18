@@ -61,6 +61,13 @@ class ListingRepository(Protocol):
 
     def set_status(self, listing_id: UUID, status: ListingStatus) -> ListingRecord: ...
 
+    def funded_price(self, listing_id: UUID) -> FundedPrice | None:
+        """The funded unit price and both versions of one Listing (``0024``), read as one projection.
+
+        Not owner-scoped: the caller resolves Worker ownership in the same UoW first. ``None`` when no row exists.
+        """
+        ...
+
     def set_funded_price(
         self, listing_id: UUID, *, expected_listing_version: int, price_per_gpu_second_base_units: int | None
     ) -> FundedPrice:
