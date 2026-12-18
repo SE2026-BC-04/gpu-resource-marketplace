@@ -93,3 +93,24 @@ def test_rejected_event_records_only_a_machine_reason_code() -> None:
     }
     assert inserted["outcome"] == "REJECTED"
     assert inserted["metadata_redacted"] == {"reason_code": "LISTING_PAUSED"}
+
+
+def test_funded_price_audit_accepts_only_boolean_configuration_flag() -> None:
+    for configured in (True, False):
+        session = SessionSpy()
+        append_audit_event(
+            session,  # type: ignore[arg-type]
+            actor_ref=str(uuid4()), correlation_id=uuid4(), subject_type="LISTING", subject_id=uuid4(),
+            event_type="LISTING_FUNDED_PRICE_UPDATE", outcome="SUCCESS",
+            metadata_redacted={"price_configured": configured},
+        )
+        assert session.statement is not None
+    for metadata in ({}, {"price_configured": 1}, {"price_configured": True, "price": "secret"}):
+        session = SessionSpy()
+        with pytest.raises(ValueError):
+            append_audit_event(
+                session,  # type: ignore[arg-type]
+                actor_ref=str(uuid4()), correlation_id=uuid4(), subject_type="LISTING", subject_id=uuid4(),
+                event_type="LISTING_FUNDED_PRICE_UPDATE", outcome="SUCCESS", metadata_redacted=metadata,
+            )
+        assert session.statement is None
