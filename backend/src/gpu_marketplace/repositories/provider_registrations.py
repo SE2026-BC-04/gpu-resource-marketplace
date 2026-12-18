@@ -459,7 +459,7 @@ class PostgresProviderPreparationStore(_Store):
         ``quarantine_reason`` (the Manager reads it since ``0029``; a role that cannot read it raises
         :class:`ProviderStoreUnavailable`, never evidence). It is an early answer
         only: the guard re-judges the clear itself (version, fence, quarantine), so a ``None`` here is final for this
-        read and a value never replaces the guard. Needs no grant beyond ``0025``. An unreadable store raises
+        read and a value never replaces the guard. The quarantine column read requires the ``0029`` grant. An unreadable store raises
         :class:`ProviderStoreUnavailable`.
         """
         require_bytes(action_id, 32, "action_id", nonzero=True)

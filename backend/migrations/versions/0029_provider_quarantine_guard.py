@@ -1,4 +1,4 @@
-"""B04B-P quarantine fix of the provider no-event clear (candidate pending predecessor landing).
+"""B04B-P quarantine fix of the provider no-event clear.
 
 ``DEC-P3-B04BP-QUARANTINE-06``. ``0022`` lets a PENDING relay action that already carries a ``quarantine_reason`` be closed
 ``NOT_APPLICABLE`` (the reason is kept), and the clear branch of the ``0025`` provider guard did not look at it. This
@@ -32,7 +32,7 @@ from alembic import context, op
 from gpu_marketplace.common import rollout_readiness
 
 revision: str = "0029_provider_quarantine_guard"
-# The candidate follows #291 (``0028``); reconcile again against its actual landed commit before landing #324.
+# The landed predecessor is #291 (``0028_dispute_authority``).
 down_revision: str | None = "0028_dispute_authority"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
