@@ -106,7 +106,7 @@ def acl_snapshot(connection):
                 "'result_inbox','signed_results','job_reputation_contributions','disputes','retention_exceptions',"
                 "'storage_objects','storage_operations','storage_quotas','chain_blocks','chain_events',"
                 "'indexer_checkpoints','chain_escrows','indexer_initialization_changes','wallet_bindings',"
-                "'wallet_challenges','chain_actions','chain_tx_attempts','chain_nonce_lanes','chain_tx_attempts_seq_seq','escrow_intents','storage_attachment_pins','provider_registrations','indexer_stream_verifications') "
+                "'wallet_challenges','chain_actions','chain_tx_attempts','chain_nonce_lanes','chain_tx_attempts_seq_seq','escrow_intents','storage_attachment_pins','provider_registrations','indexer_stream_verifications','faucet_claims') "
                 "ORDER BY relname"
             )
         ).all(),
