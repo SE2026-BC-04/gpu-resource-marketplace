@@ -773,6 +773,7 @@ def test_contribution_categories_are_closed(conn: Connection, seed: Phase1Seed, 
 
 CORRECTION_CHECK = "ck_job_reputation_contributions_correction"
 CORRECTION_FK = "fk_job_reputation_contributions_dispute"
+CORRECTION_GUARD = "trg_job_reputation_contributions_guard_update"
 ABSENT_DISPUTE = "00000000-0000-4000-8000-000000000001"
 
 
@@ -800,12 +801,13 @@ def test_p2b_drt_15_corrections_are_refused_without_a_real_dispute_of_the_same_j
 def test_p2b_drt_15_updates_cannot_fake_a_correction_either(conn: Connection, seed: Phase1Seed) -> None:
     insert_contribution(conn, seed)
     for assignment, constraint in (
-        ("correction_version = 1", CORRECTION_CHECK),
-        ("corrected_by_dispute_id = gen_random_uuid()", CORRECTION_CHECK),
-        ("effective_category = 'WORKER_FAULT'", CORRECTION_CHECK),
+        # 0025 adds a BEFORE UPDATE row guard that refuses a correction without an OPEN Dispute before any CHECK or FK is judged
+        ("correction_version = 1", CORRECTION_GUARD),
+        ("corrected_by_dispute_id = gen_random_uuid()", CORRECTION_GUARD),
+        ("effective_category = 'WORKER_FAULT'", CORRECTION_GUARD),
         (
             "correction_version = 1, corrected_by_dispute_id = gen_random_uuid(), effective_category = 'NONE'",
-            CORRECTION_FK,
+            CORRECTION_GUARD,
         ),
     ):
         code = violated(conn, f"UPDATE job_reputation_contributions SET {assignment} WHERE job_id = :job", job=seed.job_id)

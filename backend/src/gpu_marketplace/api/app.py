@@ -1,7 +1,7 @@
-from collections.abc import Callable
-from contextlib import asynccontextmanager
 import logging
 import time
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 from typing import Any
 from uuid import uuid4
 
@@ -11,8 +11,19 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from gpu_marketplace.api.admin_dashboard import create_admin_dashboard_router
+from gpu_marketplace.api.callback_cleanup_owner import CallbackCleanupOwner
+from gpu_marketplace.api.disposable_callback_profile import DisposableCallbackProfile
+from gpu_marketplace.api.dispute_filing import create_dispute_filing_router
+from gpu_marketplace.api.dispute_read import create_dispute_read_router
+from gpu_marketplace.api.network_explorer import create_network_explorer_router
+from gpu_marketplace.api.deployment_context import ValidatedDeploymentContext, validated_funded_cap
 from gpu_marketplace.common.config import Settings
-from gpu_marketplace.common.database import authentication_schema_is_ready, create_engine, database_is_ready
+from gpu_marketplace.common.database import (
+    authentication_schema_is_ready,
+    create_engine,
+    database_is_ready,
+)
 from gpu_marketplace.common.logging import configure_logging
 from gpu_marketplace.identity.dependencies import create_principal_dependency
 from gpu_marketplace.identity.passwords import ScryptPasswordHasher
@@ -29,29 +40,27 @@ from gpu_marketplace.listings.errors import ListingDependencyUnavailable
 from gpu_marketplace.listings.models import ListingRecord, WorkerProfile
 from gpu_marketplace.listings.router import create_listing_router
 from gpu_marketplace.listings.service import ListingService
+from gpu_marketplace.network_explorer import FreshnessCheck, PublicNetworkManifest
 from gpu_marketplace.repositories.accounts import PostgresAccountReader
 from gpu_marketplace.repositories.admin_dashboard import PostgresAdminDashboardReader
 from gpu_marketplace.repositories.audit import PostgresAuditWriter
+from gpu_marketplace.repositories.dispute_filing import PostgresDisputeFiling
 from gpu_marketplace.repositories.disputes import PostgresDisputeReader
+from gpu_marketplace.repositories.job_submit import PostgresJobSubmissionStore
 from gpu_marketplace.repositories.jobs import (
     PostgresJobCancelUnitOfWork,
     PostgresJobLocatorReader,
     PostgresJobReader,
 )
-from gpu_marketplace.repositories.job_submit import PostgresJobSubmissionStore
 from gpu_marketplace.repositories.listings import PostgresListingUnitOfWork
-from gpu_marketplace.repositories.worker_reputation import PostgresWorkerReputationReader
+from gpu_marketplace.repositories.network_explorer import PostgresNetworkExplorerReader
+from gpu_marketplace.repositories.result_ingress import PostgresResultIngress
+from gpu_marketplace.repositories.worker_reputation import (
+    PostgresWorkerReputationReader,
+)
+from gpu_marketplace.result_ingress.callback_router import make_callback_router
 from gpu_marketplace.results.router import create_signed_result_router
 from gpu_marketplace.results.signed_result_read import PostgresSignedResultReader
-from gpu_marketplace.api.callback_cleanup_owner import CallbackCleanupOwner
-from gpu_marketplace.api.disposable_callback_profile import DisposableCallbackProfile
-from gpu_marketplace.api.admin_dashboard import create_admin_dashboard_router
-from gpu_marketplace.api.network_explorer import create_network_explorer_router
-from gpu_marketplace.network_explorer import FreshnessCheck, PublicNetworkManifest
-from gpu_marketplace.repositories.network_explorer import PostgresNetworkExplorerReader
-from gpu_marketplace.api.dispute_read import create_dispute_read_router
-from gpu_marketplace.repositories.result_ingress import PostgresResultIngress
-from gpu_marketplace.result_ingress.callback_router import make_callback_router
 from gpu_marketplace.workers import create_worker_reputation_router
 
 logger = logging.getLogger(__name__)
@@ -64,6 +73,7 @@ def create_app(
     auth_schema_probe: Callable[[], bool] | None = None,
     account_sessions: sessionmaker[Session] | None = None,
     disposable_callback_profile: DisposableCallbackProfile | None = None,
+    deployment_manifest_context: ValidatedDeploymentContext | None = None,
     network_explorer_manifest: PublicNetworkManifest | None = None,
     network_explorer_freshness_check: FreshnessCheck | None = None,
 ) -> FastAPI:
@@ -134,6 +144,7 @@ def create_app(
             resolved_settings.listing_cursor_secret.get_secret_value().encode("utf-8")
         ),
         audit_writer=audit_writer,
+        funded_token_cap_base_units=validated_funded_cap(deployment_manifest_context),
     )
     jobs_read_service = JobsReadService(
         reader=PostgresJobReader(account_sessions),
@@ -201,14 +212,26 @@ def create_app(
             principal_dependency=principal_dependency,
         )
     )
+    # Reuse the bounded transaction budget and persisted projection for both Dispute routes.
+    dispute_reader = PostgresDisputeReader(
+        account_sessions,
+        lock_timeout_ms=5_000,
+        statement_timeout_ms=10_000,
+    )
     app.include_router(
         create_dispute_read_router(
-            # Reuse the existing bounded API transaction budget used for Job cancellation.
-            reader=PostgresDisputeReader(
+            reader=dispute_reader,
+            principal_provider=principal_dependency,
+        )
+    )
+    app.include_router(
+        create_dispute_filing_router(
+            filer=PostgresDisputeFiling(
                 account_sessions,
                 lock_timeout_ms=5_000,
                 statement_timeout_ms=10_000,
             ),
+            reader=dispute_reader,
             principal_provider=principal_dependency,
         )
     )

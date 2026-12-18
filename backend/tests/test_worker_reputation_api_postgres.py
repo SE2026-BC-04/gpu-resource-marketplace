@@ -157,6 +157,8 @@ def actors(migrated_database: Engine, api_client: TestClient) -> Iterator[dict[s
                 ).scalar_one()
                 worker_ids.append(worker_id)
                 if index == 0:
+                    # The provisioning above created this row in this very transaction; 0025 allows one write per row.
+                    owner.execute(text("SET LOCAL session_replication_role = replica"))
                     owner.execute(
                         text(
                             "UPDATE worker_reputation_aggregates SET successful_jobs = 7, "
@@ -164,6 +166,7 @@ def actors(migrated_database: Engine, api_client: TestClient) -> Iterator[dict[s
                         ),
                         {"worker": worker_id, "updated_at": fixed_updated_at},
                     )
+                    owner.execute(text("SET LOCAL session_replication_role = origin"))
             admin_id = uuid4()
             user_ids.append(admin_id)
             owner.execute(
@@ -480,6 +483,7 @@ def test_demo_worker_provisioning_never_backfills_or_resets_existing_aggregate(
                 text("SELECT id FROM workers WHERE user_id = (SELECT id FROM users WHERE login_name = :login)"),
                 {"login": existing_login},
             ).scalar_one()
+            owner.execute(text("SET LOCAL session_replication_role = replica"))
             owner.execute(
                 text(
                     "UPDATE worker_reputation_aggregates SET successful_jobs = 13, "
@@ -487,6 +491,7 @@ def test_demo_worker_provisioning_never_backfills_or_resets_existing_aggregate(
                 ),
                 {"worker": existing_worker_id, "updated_at": fixed_updated_at},
             )
+            owner.execute(text("SET LOCAL session_replication_role = origin"))
 
         for worker_login, client_suffix in (
             (unprovisioned_login, "unprovisioned-retry"),
