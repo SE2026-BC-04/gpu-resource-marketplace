@@ -28,7 +28,7 @@ and carries no version. `COMPARISON_RULE_REVISION = "c04a-1"` lives in `disputes
 2. **Database-maintained evidence version.** Not derived from protected content, new on every insert, update, deletion
    and replacement or repair, never reused.
 3. **Comparison-rule revision.** The seam now carries `rule_revision` beside the version and passes the source's value
-   on unchanged. Whether the provider must refuse a value other than `COMPARISON_RULE_REVISION` is open (TV2).
+   on unchanged once it equals `COMPARISON_RULE_REVISION` exactly; any other value is refused `REFERENCE_UNSUPPORTED` with no version.
 4. **Lock-time recheck** of the version by the resolver, under a lock or fence shared with evidence writers (TV2). The
    seam's own confirmation ends before the resolver takes its locks and does not replace it.
 5. **One typed port: done.** `ProtectedVerdict` carries the version and the revision, so the former `Pinned*` types and

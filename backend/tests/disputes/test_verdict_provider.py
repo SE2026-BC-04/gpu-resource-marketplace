@@ -216,6 +216,21 @@ def test_a_rule_revision_that_is_not_a_non_empty_str_gets_no_verdict(unknown: ob
     assert verdict_of(DisposableSource(row), of) == Refused(of, Refusal.REFERENCE_UNSUPPORTED)
 
 
+@pytest.mark.parametrize("make", (matching, snapshot), ids=("match", "mismatch"))
+@pytest.mark.parametrize(
+    "other",
+    ("c04a-0", "c04a-2", "C04A-1", "c04a-1 ", " c04a-1", "c04a-1\n", "attested-by-the-source"),
+    ids=("older", "newer", "case", "trailing-space", "leading-space", "newline", "unknown"),
+)
+def test_a_rule_revision_other_than_the_one_of_this_build_gets_no_verdict_and_no_version(make, other: str) -> None:
+    of = subject()
+    row = replace(make(of), rule_revision=other)
+    result = verdict_of(DisposableSource(row), of)
+    assert result == Refused(of, Refusal.REFERENCE_UNSUPPORTED)
+    assert type(result) is Refused
+    assert not hasattr(result, "evidence") and not hasattr(result, "rule_revision")
+
+
 @pytest.mark.parametrize(
     ("changes", "refusal"),
     (
@@ -321,11 +336,11 @@ def test_the_provider_decides_exactly_what_compare_fields_decides(changes: dict[
 def test_the_version_and_rule_revision_of_the_source_reach_the_verdict_unchanged(make) -> None:
     of = subject()
     attested = EvidenceVersion(uuid4())
-    row = replace(make(of), evidence=attested, rule_revision="attested-by-the-source")
+    row = replace(make(of), evidence=attested, rule_revision=COMPARISON_RULE_REVISION)
     result = verdict_of(DisposableSource(row), of)
     assert type(result) is ProtectedVerdict
     assert result.evidence is attested
-    assert result.rule_revision == "attested-by-the-source"
+    assert result.rule_revision == COMPARISON_RULE_REVISION
     assert result.subject == of
 
 

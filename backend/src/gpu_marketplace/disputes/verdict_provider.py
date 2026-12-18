@@ -11,7 +11,7 @@ value, and no error of the source, is returned, raised or logged. A refusal neve
 version.
 
 The provider never creates, defaults, derives or rotates an ``EvidenceVersion``: it passes on what the source attested,
-after checking its type. The confirmation here ends before the caller takes its locks and is NOT the lock-time recheck
+after checking its type and, for the rule revision, that it is exactly ``COMPARISON_RULE_REVISION``. The confirmation here ends before the caller takes its locks and is NOT the lock-time recheck
 of COMPARE-CALL-05.
 """
 
@@ -20,7 +20,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import NoReturn, Protocol
 
-from gpu_marketplace.disputes.comparison import ReceiptFields, ReferenceFields, category, compare_fields
+from gpu_marketplace.disputes.comparison import (
+    COMPARISON_RULE_REVISION,
+    ReceiptFields,
+    ReferenceFields,
+    category,
+    compare_fields,
+)
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refusal, Refused
 from gpu_marketplace.disputes.resolution_ports import EvidenceVersion, ProtectedVerdict
 
@@ -85,7 +91,9 @@ class ProtectedVerdictProvider:
         if snapshot.subject != subject:
             return Refused(subject, Refusal.IDENTITY_MISMATCH)
         evidence, rule_revision = snapshot.evidence, snapshot.rule_revision
-        if type(evidence) is not EvidenceVersion or type(rule_revision) is not str or not rule_revision:
+        if type(evidence) is not EvidenceVersion or type(rule_revision) is not str:
+            return Refused(subject, Refusal.REFERENCE_UNSUPPORTED)
+        if rule_revision != COMPARISON_RULE_REVISION:  # exact: this build only speaks its own rule revision
             return Refused(subject, Refusal.REFERENCE_UNSUPPORTED)
         compared = compare_fields(subject, snapshot.receipt, snapshot.reference)
         if isinstance(compared, Refused):
