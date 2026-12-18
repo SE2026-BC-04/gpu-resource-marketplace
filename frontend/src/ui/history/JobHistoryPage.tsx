@@ -13,8 +13,16 @@ const HISTORY_STATUSES = ["COMPLETED", "FAILED", "CANCELLED"] as const;
 type HistoryFilter = "all" | typeof HISTORY_STATUSES[number];
 type LoadedPages = { queryKey: string; jobs: JobResponse[] };
 type PageResult = { requestKey: string; nextCursor: string | null; error: unknown | null };
-type DisputeLookup = { jobId: string; generation: number; ownerId: string };
+type DisputeLookup = { jobId: string; generation: number; ownerId: string; initial?: DisputeReadResponse };
 type DisputeResult = { requestKey: string; dispute: DisputeReadResponse | null; error: unknown | null };
+type DisputeFilingState = {
+  jobId: string;
+  ownerId: string;
+  pending: boolean;
+  retryBlocked: boolean;
+  outcomeUnknown: boolean;
+  error: unknown | null;
+};
 
 const statusOptions: Record<HistoryFilter, string> = {
   all: "All history",
@@ -33,6 +41,11 @@ function safeDisputeError(error: unknown): string {
   return "Dispute status could not be loaded. Please try again.";
 }
 
+function safeFilingError(error: unknown): string {
+  if (error instanceof DisputesApiError) return error.message;
+  return "Dispute filing could not be confirmed.";
+}
+
 const disputeStatusLabels = { OPEN: "Open", RESOLVED: "Resolved" } as const;
 const disputeDecisionLabels = { UPHELD: "Upheld", REJECTED: "Rejected" } as const;
 
@@ -49,6 +62,15 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
   const [disputeLookup, setDisputeLookup] = useState<DisputeLookup | null>(null);
   const [disputeResult, setDisputeResult] = useState<DisputeResult | null>(null);
   const disputeGeneration = useRef(0);
+  const [filingJobId, setFilingJobId] = useState<string | null>(null);
+  const [filingReason, setFilingReason] = useState("");
+  const [filingState, setFilingState] = useState<DisputeFilingState | null>(null);
+  const filingController = useRef<AbortController | null>(null);
+  const filingAttempt = useRef(0);
+  const filingInFlight = useRef<string | null>(null);
+  const identityKey = JSON.stringify([user.id, user.role]);
+  const identityKeyRef = useRef(identityKey);
+  identityKeyRef.current = identityKey;
   requestKeyRef.current = requestKey;
   const jobs = loaded.queryKey === queryKey ? loaded.jobs : [];
   const result = pageResult?.requestKey === requestKey ? pageResult : null;
@@ -96,7 +118,19 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
   }, [user.id]);
 
   useEffect(() => {
-    if (disputeLookup === null || disputeLookup.ownerId !== user.id || user.role !== "CLIENT") return;
+    filingController.current?.abort();
+    filingController.current = null;
+    filingAttempt.current += 1;
+    filingInFlight.current = null;
+    setFilingJobId(null);
+    setFilingReason("");
+    setFilingState(null);
+  }, [user.id, user.role]);
+
+  useEffect(() => () => filingController.current?.abort(), []);
+
+  useEffect(() => {
+    if (disputeLookup === null || disputeLookup.ownerId !== user.id || user.role !== "CLIENT" || disputeLookup.initial !== undefined) return;
     const controller = new AbortController();
     const expectedKey = disputeRequestKey;
     const expectedJobId = disputeLookup.jobId;
@@ -114,9 +148,22 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
     return () => controller.abort();
   }, [disputesApi, disputeLookup, disputeRequestKey, user.id, user.role]);
 
+  function showDispute(jobId: string, initial?: DisputeReadResponse) {
+    const lookup: DisputeLookup = {
+      jobId,
+      generation: ++disputeGeneration.current,
+      ownerId: user.id,
+      ...(initial === undefined ? {} : { initial }),
+    };
+    const resultKey = JSON.stringify([lookup.ownerId, lookup.jobId, lookup.generation]);
+    setDisputeLookup(lookup);
+    setDisputeResult(initial === undefined
+      ? null
+      : { requestKey: resultKey, dispute: initial, error: null });
+  }
+
   function checkDispute(jobId: string) {
-    setDisputeResult(null);
-    setDisputeLookup({ jobId, generation: ++disputeGeneration.current, ownerId: user.id });
+    showDispute(jobId);
   }
 
   function toggleDispute(jobId: string) {
@@ -145,6 +192,54 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
 
   function disputeExpandedFor(jobId: string): boolean {
     return disputeLookup?.ownerId === user.id && disputeLookup.jobId === jobId;
+  }
+
+  async function fileDispute(jobId: string) {
+    if (user.role !== "CLIENT") return;
+    const submissionKey = JSON.stringify([user.id, jobId]);
+    if (filingInFlight.current === submissionKey) return;
+    const normalizedReason = filingReason.trim();
+    if (normalizedReason.length === 0 || [...normalizedReason].length > 1000) {
+      setFilingState({
+        jobId,
+        ownerId: user.id,
+        pending: false,
+        retryBlocked: false,
+        outcomeUnknown: false,
+        error: new DisputesApiError("VALIDATION_ERROR", 422),
+      });
+      return;
+    }
+
+    filingController.current?.abort();
+    const controller = new AbortController();
+    filingController.current = controller;
+    const attempt = ++filingAttempt.current;
+    filingInFlight.current = submissionKey;
+    const expectedIdentity = identityKey;
+    setFilingJobId(jobId);
+    setFilingState({ jobId, ownerId: user.id, pending: true, retryBlocked: false, outcomeUnknown: false, error: null });
+    try {
+      const filed = await disputesApi.fileForJob(jobId, normalizedReason, controller.signal);
+      if (controller.signal.aborted || identityKeyRef.current !== expectedIdentity || filingAttempt.current !== attempt) return;
+      filingController.current = null;
+      filingInFlight.current = null;
+      setFilingJobId(null);
+      setFilingState(null);
+      showDispute(jobId, filed);
+    } catch (error: unknown) {
+      if (controller.signal.aborted || identityKeyRef.current !== expectedIdentity || filingAttempt.current !== attempt) return;
+      filingController.current = null;
+      filingInFlight.current = null;
+      const isDefinitiveClientResponse = error instanceof DisputesApiError && error.status >= 400 && error.status < 500;
+      const outcomeUnknown = !isDefinitiveClientResponse;
+      const existingDispute = error instanceof DisputesApiError && error.code === "DISPUTE_ALREADY_EXISTS";
+      setFilingState({ jobId, ownerId: user.id, pending: false, retryBlocked: outcomeUnknown || existingDispute, outcomeUnknown, error });
+      if (
+        error instanceof DisputesApiError && error.code === "DISPUTE_ALREADY_EXISTS"
+      ) checkDispute(jobId);
+      else if (outcomeUnknown) checkDispute(jobId);
+    }
   }
 
   return (
@@ -187,6 +282,9 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
           <ul className="job-history__list" aria-label="Job history results">
             {matchingJobs.map((job) => {
               const isDisputeOpen = disputeExpandedFor(job.id);
+              const canFileDispute = job.status === "COMPLETED" || (job.status === "FAILED" && job.failure_reason !== "SYSTEM_FAULT");
+              const filingForJob = filingState?.ownerId === user.id && filingState.jobId === job.id ? filingState : null;
+              const isFilingFormOpen = user.role === "CLIENT" && filingJobId === job.id;
               return (
                 <li key={job.id}>
                   <div className="job-history__identity">
@@ -206,6 +304,47 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
                         aria-controls={`job-dispute-${job.id}`}
                         onClick={() => toggleDispute(job.id)}
                       >{isDisputeOpen ? "Hide dispute status" : "Check dispute status"}</button>
+                      {canFileDispute && <button
+                        type="button"
+                        aria-expanded={isFilingFormOpen}
+                        aria-controls={`job-dispute-filing-${job.id}`}
+                        onClick={() => {
+                          if (isFilingFormOpen) setFilingJobId(null);
+                          else {
+                            setFilingJobId(job.id);
+                            setFilingReason("");
+                          }
+                        }}
+                      >{isFilingFormOpen ? "Hide dispute form" : "File dispute"}</button>}
+                      {isFilingFormOpen && <form
+                        id={`job-dispute-filing-${job.id}`}
+                        className="job-history__dispute-form"
+                        aria-label={`File dispute for Job ${job.id}`}
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void fileDispute(job.id);
+                        }}
+                      >
+                        <label htmlFor={`job-dispute-reason-${job.id}`}>Dispute reason</label>
+                        <p>The server verifies the accepted result and filing window before it creates a Dispute.</p>
+                        <textarea
+                          id={`job-dispute-reason-${job.id}`}
+                          required
+                          maxLength={1000}
+                          rows={4}
+                          value={filingReason}
+                          onChange={(event) => setFilingReason(event.target.value)}
+                          disabled={filingForJob?.pending === true || filingForJob?.retryBlocked === true}
+                        />
+                        {filingForJob?.pending && <p role="status">Submitting dispute…</p>}
+                        {filingForJob?.error !== null && filingForJob?.error !== undefined && <div role="alert">
+                          <span>{safeFilingError(filingForJob.error)}</span>
+                          {filingForJob.outcomeUnknown && <p>The filing outcome is uncertain. Check dispute status before trying again.</p>}
+                        </div>}
+                        {!filingForJob?.retryBlocked && <button type="submit" disabled={filingForJob?.pending === true || filingReason.trim().length === 0}>
+                          Submit dispute
+                        </button>}
+                      </form>}
                       <div id={`job-dispute-${job.id}`} className="job-history__dispute-result" hidden={!isDisputeOpen}>
                         {isDisputeOpen && !currentDisputeResult && <p role="status">Loading dispute record…</p>}
                         {isDisputeOpen && currentDisputeResult?.dispute && (
