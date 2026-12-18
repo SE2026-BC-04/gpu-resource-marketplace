@@ -16,6 +16,7 @@ from gpu_marketplace.api.callback_cleanup_owner import CallbackCleanupOwner
 from gpu_marketplace.api.disposable_callback_profile import DisposableCallbackProfile
 from gpu_marketplace.api.dispute_filing import create_dispute_filing_router
 from gpu_marketplace.api.dispute_read import create_dispute_read_router
+from gpu_marketplace.api.network_explorer import create_network_explorer_router
 from gpu_marketplace.api.deployment_context import ValidatedDeploymentContext, validated_funded_cap
 from gpu_marketplace.common.config import Settings
 from gpu_marketplace.common.database import (
@@ -39,6 +40,7 @@ from gpu_marketplace.listings.errors import ListingDependencyUnavailable
 from gpu_marketplace.listings.models import ListingRecord, WorkerProfile
 from gpu_marketplace.listings.router import create_listing_router
 from gpu_marketplace.listings.service import ListingService
+from gpu_marketplace.network_explorer import FreshnessCheck, PublicNetworkManifest
 from gpu_marketplace.repositories.accounts import PostgresAccountReader
 from gpu_marketplace.repositories.admin_dashboard import PostgresAdminDashboardReader
 from gpu_marketplace.repositories.audit import PostgresAuditWriter
@@ -51,6 +53,7 @@ from gpu_marketplace.repositories.jobs import (
     PostgresJobReader,
 )
 from gpu_marketplace.repositories.listings import PostgresListingUnitOfWork
+from gpu_marketplace.repositories.network_explorer import PostgresNetworkExplorerReader
 from gpu_marketplace.repositories.result_ingress import PostgresResultIngress
 from gpu_marketplace.repositories.worker_reputation import (
     PostgresWorkerReputationReader,
@@ -71,6 +74,8 @@ def create_app(
     account_sessions: sessionmaker[Session] | None = None,
     disposable_callback_profile: DisposableCallbackProfile | None = None,
     deployment_manifest_context: ValidatedDeploymentContext | None = None,
+    network_explorer_manifest: PublicNetworkManifest | None = None,
+    network_explorer_freshness_check: FreshnessCheck | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     if resolved_settings.jwt_secret is None:
@@ -188,6 +193,14 @@ def create_app(
     app.state.jobs_submit_service = jobs_submit_service
     app.state.callback_cleanup_owner = callback_owner
     app.include_router(create_auth_router(service=auth_service))
+    app.include_router(
+        create_network_explorer_router(
+            PostgresNetworkExplorerReader(
+                account_sessions, freshness_check=network_explorer_freshness_check
+            ),
+            manifest=network_explorer_manifest,
+        )
+    )
     app.include_router(
         create_admin_dashboard_router(
             reader=PostgresAdminDashboardReader(
