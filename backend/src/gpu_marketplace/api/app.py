@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from gpu_marketplace.api.deployment_context import ValidatedDeploymentContext, validated_funded_cap
 from gpu_marketplace.common.config import Settings
 from gpu_marketplace.common.database import authentication_schema_is_ready, create_engine, database_is_ready
 from gpu_marketplace.common.logging import configure_logging
@@ -61,6 +62,7 @@ def create_app(
     auth_schema_probe: Callable[[], bool] | None = None,
     account_sessions: sessionmaker[Session] | None = None,
     disposable_callback_profile: DisposableCallbackProfile | None = None,
+    deployment_manifest_context: ValidatedDeploymentContext | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     if resolved_settings.jwt_secret is None:
@@ -129,6 +131,7 @@ def create_app(
             resolved_settings.listing_cursor_secret.get_secret_value().encode("utf-8")
         ),
         audit_writer=audit_writer,
+        funded_token_cap_base_units=validated_funded_cap(deployment_manifest_context),
     )
     jobs_read_service = JobsReadService(
         reader=PostgresJobReader(account_sessions),
