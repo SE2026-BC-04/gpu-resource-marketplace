@@ -13,7 +13,7 @@ from pydantic import (
     model_validator,
 )
 
-from .models import ListingChanges, ListingRecord, utc_timestamp
+from .models import FundedPrice, ListingChanges, ListingRecord, utc_timestamp
 
 PositiveInt32 = Annotated[int, Field(strict=True, gt=0, le=2**31 - 1)]
 PriceString = Annotated[str, Field(strict=True, pattern=r"^[0-9]+\.[0-9]{2}$")]
@@ -140,3 +140,19 @@ class ListingDTO(BaseModel):
 class ListingPageDTO(BaseModel):
     items: list[ListingDTO]
     next_cursor: str | None
+
+
+class FundedPriceDTO(BaseModel):
+    price_per_gpu_second_base_units: str | None
+    listing_version: str
+    price_version: str
+
+    @classmethod
+    def from_record(cls, record: FundedPrice) -> "FundedPriceDTO":
+        return cls(
+            price_per_gpu_second_base_units=(
+                None if record.price_per_gpu_second_base_units is None else str(record.price_per_gpu_second_base_units)
+            ),
+            listing_version=str(record.listing_version),
+            price_version=str(record.price_version),
+        )
