@@ -32,10 +32,36 @@ from .quote_fingerprint import quote_request_sha256
 from .quote_signing import QuoteSigner
 from .quote_terms_policy import (
     QuoteDeploymentPins,
+    QuoteTermsRefusal,
     ScopedCurrentBinding,
     TrustedQuotePreparationSnapshot,
     prepare_quote_terms,
 )
+
+_MAPPER_REFUSAL_NAMES = frozenset(
+    {
+        "INTENT_NOT_FOUND",
+        "LISTING_CHANGED",
+        "LISTING_UNAVAILABLE",
+        "PAYER_BINDING_STALE",
+        "PIN_MISMATCH",
+        "PROVIDER_STALE",
+    }
+)
+
+
+def _mapper_refusal_result(refusal: QuoteTermsRefusal) -> QuoteResult | None:
+    """Map only mapper reasons that have a canonical store result shape."""
+    if len(refusal.args) != 1 or type(refusal.args[0]) is not str:
+        return None
+    name = refusal.args[0]
+    if name not in _MAPPER_REFUSAL_NAMES:
+        return None
+    try:
+        return QuoteResult(name)
+    except ValueError:
+        # PROVIDER_STALE is mapped once that canonical QuoteResult lands.
+        return None
 
 
 class QuoteConsumerContractViolation(RuntimeError):
@@ -92,16 +118,22 @@ class QuoteConsumer:
         if record.quote is not None:
             committed = self._validate_committed(record, record.quote)
         else:
-            candidate = prepare_quote_terms(
-                record=record,
-                authenticated_client_id=authenticated_client_id,
-                snapshot=snapshot,
-                payer_binding=payer_binding,
-                pins=pins,
-                token_supply_cap_base_units=token_supply_cap_base_units,
-                escrow_id=escrow_id,
-                expires_at=expires_at,
-            )
+            try:
+                candidate = prepare_quote_terms(
+                    record=record,
+                    authenticated_client_id=authenticated_client_id,
+                    snapshot=snapshot,
+                    payer_binding=payer_binding,
+                    pins=pins,
+                    token_supply_cap_base_units=token_supply_cap_base_units,
+                    escrow_id=escrow_id,
+                    expires_at=expires_at,
+                )
+            except QuoteTermsRefusal as exc:
+                refusal = _mapper_refusal_result(exc)
+                if refusal is None:
+                    raise
+                return PublishOutcome(refusal, None)
             committed, refusal = self._commit_or_recover(
                 intent_id=intent_id,
                 client_id=authenticated_client_id,

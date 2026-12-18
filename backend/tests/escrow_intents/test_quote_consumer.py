@@ -9,9 +9,9 @@ from threading import Barrier, RLock, get_ident
 from uuid import UUID
 
 import pytest
-
 from gpu_marketplace.chain_accounts.ports import CurrentBinding
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
+from gpu_marketplace.escrow_intents import quote_consumer as quote_consumer_module
 from gpu_marketplace.escrow_intents.ports import (
     CommitQuoteOutcome,
     CommittedQuote,
@@ -461,17 +461,85 @@ def test_commit_deadline_refusal_never_signs_or_returns_signature():
     assert store.signature is None
 
 
-def test_stale_provider_snapshot_fails_before_commit_or_signing():
+def test_commit_provider_stale_refusal_never_signs_or_returns_signature():
+    values = context()
+    store = FakeQuoteStore(values["record"])
+    store.commit_refusal = QuoteResult.PROVIDER_STALE
+    consumer, signer = make_consumer(store)
+
+    result = consumer.publish_for_intent(
+        **{key: value for key, value in values.items() if key != "record"}
+    )
+
+    assert result == PublishOutcome(QuoteResult.PROVIDER_STALE, None)
+    assert signer.calls == []
+    assert store.signature is None
+
+
+@pytest.mark.parametrize(
+    ("reason", "result"),
+    [
+        ("INTENT_NOT_FOUND", QuoteResult.INTENT_NOT_FOUND),
+        ("LISTING_CHANGED", QuoteResult.LISTING_CHANGED),
+        ("LISTING_UNAVAILABLE", QuoteResult.LISTING_UNAVAILABLE),
+        ("PAYER_BINDING_STALE", QuoteResult.PAYER_BINDING_STALE),
+        ("PIN_MISMATCH", QuoteResult.PIN_MISMATCH),
+        ("PROVIDER_STALE", QuoteResult.PROVIDER_STALE),
+    ],
+)
+def test_mapper_refusal_with_store_result_uses_same_outcome_shape(
+    monkeypatch, reason, result
+):
+    values = context()
+    store = FakeQuoteStore(values["record"])
+    consumer, signer = make_consumer(store)
+
+    def refuse(**_kwargs):
+        raise QuoteTermsRefusal(reason)
+
+    monkeypatch.setattr(quote_consumer_module, "prepare_quote_terms", refuse)
+    outcome = consumer.publish_for_intent(
+        **{key: value for key, value in values.items() if key != "record"}
+    )
+
+    assert outcome == PublishOutcome(result, None)
+    assert store.commit_calls == 0
+    assert signer.calls == []
+    assert store.signature is None
+
+
+@pytest.mark.parametrize("reason", ["DEPENDENCY_UNAVAILABLE", "VALIDATION_ERROR"])
+def test_mapper_refusal_without_store_result_remains_fail_closed(monkeypatch, reason):
+    values = context()
+    store = FakeQuoteStore(values["record"])
+    consumer, signer = make_consumer(store)
+
+    def refuse(**_kwargs):
+        raise QuoteTermsRefusal(reason)
+
+    monkeypatch.setattr(quote_consumer_module, "prepare_quote_terms", refuse)
+
+    with pytest.raises(QuoteTermsRefusal, match=reason):
+        consumer.publish_for_intent(
+            **{key: value for key, value in values.items() if key != "record"}
+        )
+
+    assert store.commit_calls == 0
+    assert signer.calls == []
+    assert store.signature is None
+
+
+def test_stale_provider_snapshot_returns_canonical_refusal_before_commit_or_signing():
     values = context()
     values["snapshot"] = replace(values["snapshot"], provider=None)
     store = FakeQuoteStore(values["record"])
     consumer, signer = make_consumer(store)
 
-    with pytest.raises(QuoteTermsRefusal, match="PROVIDER_STALE"):
-        consumer.publish_for_intent(
-            **{key: value for key, value in values.items() if key != "record"}
-        )
+    outcome = consumer.publish_for_intent(
+        **{key: value for key, value in values.items() if key != "record"}
+    )
 
+    assert outcome == PublishOutcome(QuoteResult.PROVIDER_STALE, None)
     assert store.commit_calls == 0
     assert signer.calls == []
     assert store.publish_calls == 0
