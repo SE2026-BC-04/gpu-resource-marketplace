@@ -56,7 +56,7 @@ from test_provider_registrations_postgres import (  # noqa: F401 - fixtures are 
     registered,
     scene,
 )
-from test_rollout_readiness_postgres import logins, owner  # noqa: F401 - fixtures
+from test_rollout_readiness_postgres import blocked_with, logins, owner, probe, script  # noqa: F401 - fixtures
 
 STREAM_KEY = DeploymentKey(CHAIN, REGISTRY, DEPLOYMENT)
 REASON = "TEST_QUARANTINE"
@@ -238,6 +238,17 @@ def test_concurrent_quarantine_and_clear_cannot_change_closed_evidence(registere
         assert connection.execute(
             text("SELECT quarantine_reason FROM chain_actions WHERE action_id = :action"), {"action": action_id}
         ).scalar_one() is None
+
+
+@pytest.mark.parametrize(
+    ("table", "trigger"),
+    [(table, trigger) for table, trigger, _, _ in readiness.AUTHORITY_GUARDS + readiness.AUTHORITY_DISPUTE_GUARDS],
+)
+def test_head_readiness_detects_disabled_dispute_guard(registered: Scene, logins, script, table: str, trigger: str) -> None:
+    assert probe(logins, script).problems == ()
+    with registered.owner.begin() as connection:
+        connection.exec_driver_sql(f"ALTER TABLE public.{table} DISABLE TRIGGER {trigger}")
+    blocked_with(probe(logins, script), readiness.ProblemCode.GUARD_DISABLED, trigger)
 
 
 def test_the_downgrade_restores_the_0025_guard_and_revokes_only_the_new_grant(
