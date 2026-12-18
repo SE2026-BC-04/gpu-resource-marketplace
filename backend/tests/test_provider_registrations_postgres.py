@@ -511,9 +511,10 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
     owner = scene.owner
     script = ScriptDirectory.from_config(alembic_config)
     assert script.get_heads() == [HEAD]
-    assert script.get_revision(HEAD).down_revision == "0027_settlement_obligation"
+    assert script.get_revision(HEAD).down_revision == "0028_dispute_authority"
     assert script.get_revision("0027_settlement_obligation").down_revision == "0026_b_admit_admission"
     assert script.get_revision("0026_b_admit_admission").down_revision == REVISION
+    assert script.get_revision("0028_dispute_authority").down_revision == "0027_settlement_obligation"
     assert script.get_revision(REVISION).down_revision == PARENT_REVISION
     with owner.connect() as connection:
         for table in TABLES:
@@ -526,7 +527,7 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
         command.downgrade(alembic_config, PARENT_REVISION)
     with owner.connect() as connection:
         assert connection.execute(text("SELECT count(*) FROM provider_registrations")).scalar_one() == 1
-        # the refused downgrade rolls back as a whole, so the database stays at the head (later revisions sit on 0025)
+        # The refused downgrade leaves the fixture's head intact.
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
 
     with owner.begin() as connection:

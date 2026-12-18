@@ -147,7 +147,7 @@ def test_the_revision_is_the_single_head_and_every_earlier_one_names_it(alembic_
         "0008_manager_revision_read", "0009_outbox_repair_fence", "0010_settlement_fence",
         "0011_worker_key_raw_unique", PARENT, REVISION,
     ):
-        assert {REVISION, "0015_job_purge", "0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0029_provider_quarantine_guard"} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
+        assert {REVISION, "0015_job_purge", "0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard"} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
     module = script.get_revision(REVISION).module
     parent_grants = script.get_revision("0010_settlement_fence").module.METADATA_GRANTS
     assert module.METADATA_GRANTS == parent_grants + module.MANAGER_GRANTS

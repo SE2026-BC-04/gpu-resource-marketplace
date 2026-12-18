@@ -1,4 +1,4 @@
-"""B04B-P quarantine fix of the provider no-event clear (PROPOSED; provisional number and parent).
+"""B04B-P quarantine fix of the provider no-event clear (candidate pending predecessor landing).
 
 ``DEC-P3-B04BP-QUARANTINE-06``. ``0022`` lets a PENDING relay action that already carries a ``quarantine_reason`` be closed
 ``NOT_APPLICABLE`` (the reason is kept), and the clear branch of the ``0025`` provider guard did not look at it. This
@@ -21,7 +21,7 @@ rows, so it needs no data guard; the readiness probe reads the restored body bac
 ``read_no_event_close`` of the provider store applies the same condition.
 
 Revision ID: 0029_provider_quarantine_guard
-Revises: 0027_settlement_obligation
+Revises: 0028_dispute_authority
 """
 
 from collections.abc import Sequence
@@ -32,15 +32,13 @@ from alembic import context, op
 from gpu_marketplace.common import rollout_readiness
 
 revision: str = "0029_provider_quarantine_guard"
-# Provisional: the landing order is #292 (``0026``) and #290 (``0027``), both landed, then #291 (``0028``), #324, #293.
-# The parent is the current head of main and moves to ``0028_dispute_authority`` when #291 lands, after the actual Alembic
-# predecessor is verified. ``0026`` and ``0027`` change no guard, grant or table of ``0025`` that this revision touches, so
-# the 0025 body below is the one in place.
-down_revision: str | None = "0027_settlement_obligation"
+# The candidate follows #291 (``0028``); reconcile again against its actual landed commit before landing #324.
+down_revision: str | None = "0028_dispute_authority"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-PARENT = "0027_settlement_obligation"
+PARENT = "0028_dispute_authority"
+SETTLEMENT = "0027_settlement_obligation"
 PROVIDER = "0025_provider_registrations"
 LOCK_TIMEOUT = "10s"
 APPROVED_HEADS = (revision,)
@@ -80,8 +78,8 @@ def refuse(message: str) -> RuntimeError:
 
 def _predecessor_grants(script) -> tuple:  # noqa: ANN001
     """The runtime grants of every revision up to the parent, as the parent itself checks them."""
-    parent = script.get_revision(PARENT).module
-    return parent.predecessor_grants(script) + parent.RUNTIME_GRANTS
+    settlement = script.get_revision(SETTLEMENT).module
+    return settlement.predecessor_grants(script) + settlement.RUNTIME_GRANTS + script.get_revision(PARENT).module.RUNTIME_GRANTS
 
 
 def _check_privileges(bind: sa.engine.Connection, script, *, granted: bool) -> None:  # noqa: ANN001
@@ -98,12 +96,12 @@ def _check_privileges(bind: sa.engine.Connection, script, *, granted: bool) -> N
 def _verify_parent(bind: sa.engine.Connection, script) -> None:  # noqa: ANN001
     """The state the parent leaves, judged by the parent's own complete check.
 
-    ``0027._verify(granted=True)`` reads back the privileges up to ``0027``, every guard of ``0025`` and ``0026`` (with the
-    ``0025`` pin of the provider guard), the provider, admission and settlement objects and the Indexer group. It is run
+    ``0028.verify(granted=True, guarded=True)`` reads the cumulative privileges, guards, admission, settlement and Indexer
+    state with the ``0025`` pin of the provider guard. It is run
     only while this revision's grant is absent and the ``0025`` guard body is in place: before the upgrade changes
     anything, and after the downgrade has restored both.
     """
-    script.get_revision(PARENT).module._verify(bind, script, granted=True)  # noqa: SLF001
+    script.get_revision(PARENT).module.verify(bind, script, granted=True, guarded=True)
 
 
 def upgrade() -> None:
@@ -132,6 +130,12 @@ def upgrade() -> None:
         rollout_readiness.provider_quarantine_problems(bind)
         + rollout_readiness.admission_problems(bind)
         + rollout_readiness.settlement_problems(bind)
+        + rollout_readiness.dispute_problems(bind, authority=True)
+        + rollout_readiness.guard_problems(
+            bind,
+            tuple(g for g in rollout_readiness.GUARDS if g[0] in {a[0] for a in rollout_readiness.AUTHORITY_GUARDS})
+            + rollout_readiness.AUTHORITY_GUARDS,
+        )
     )
     if problems:
         raise refuse("the guard, the admission or the settlement objects differ from the reviewed definition: " + ", ".join(map(str, problems)))

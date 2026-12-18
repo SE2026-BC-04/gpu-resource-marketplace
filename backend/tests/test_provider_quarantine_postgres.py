@@ -245,9 +245,14 @@ def test_one_step_downgrade_leaves_exactly_the_parent_state_and_the_upgrade_retu
     command.downgrade(alembic_config, "-1")
     with owner.connect() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == parent
+        assert parent == "0028_dispute_authority"
         assert readiness.provider_registration_problems(connection) == []
         assert readiness.admission_problems(connection) == []
         assert readiness.settlement_problems(connection) == []
+        assert readiness.dispute_problems(connection, authority=True) == []
+        guards = tuple(g for g in readiness.GUARDS if g[0] in {a[0] for a in readiness.AUTHORITY_GUARDS}) + readiness.AUTHORITY_GUARDS
+        assert readiness.guard_problems(connection, guards) == []
+        assert {"id", "job_id", "status", "decision", "signed_result_id", "resolved_at", "next_retry_at", "resolution_attempts"} <= held(connection, MANAGER, "disputes", "SELECT")
         assert "quarantine_reason" not in held(connection, MANAGER, "chain_actions", "SELECT")
         assert "precondition_code" in held(connection, MANAGER, "chain_actions", "SELECT")
 
@@ -255,4 +260,6 @@ def test_one_step_downgrade_leaves_exactly_the_parent_state_and_the_upgrade_retu
     with owner.connect() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == HEAD
         assert readiness.provider_quarantine_problems(connection) == []
+        assert readiness.dispute_problems(connection, authority=True) == []
+        assert readiness.guard_problems(connection, guards) == []
         assert "quarantine_reason" in held(connection, MANAGER, "chain_actions", "SELECT")
