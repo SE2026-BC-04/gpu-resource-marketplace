@@ -151,7 +151,7 @@ describe("App shell with Login", () => {
     fillAndSubmit(user.loginName);
     expect(await screen.findByRole("heading", { name: "Client Dashboard" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: "View Jobs" }));
-    const selector = await screen.findByRole("combobox", { name: "Listing có thể nhận Job" });
+    const selector = await screen.findByRole("combobox", { name: "Accepting Listings" });
     expect(fetcher).toHaveBeenCalledWith(expect.stringContaining(
       "/api/v1/gpu-listings?scope=marketplace&limit=20&status=ACTIVE",
     ), expect.objectContaining({
@@ -161,8 +161,8 @@ describe("App shell with Login", () => {
     }));
 
     fireEvent.change(selector, { target: { value: listingId } });
-    fireEvent.click(screen.getByRole("button", { name: "Gửi công việc" }));
-    expect(await screen.findByText(new RegExp(`Đã gửi công việc ${jobId}`))).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Submit Job" }));
+    expect(await screen.findByText(new RegExp(`Job ${jobId} submitted`))).toBeInTheDocument();
     const post = fetcher.mock.calls.find(([input, init]) => String(input).includes("/api/v1/jobs") && init?.method === "POST");
     const headers = new Headers(post?.[1]?.headers);
     expect(headers.get("Authorization")).toBe(`Bearer ${TOKEN}`);
@@ -286,7 +286,7 @@ describe("App shell with Login", () => {
     const { user } = setup({}, "CLIENT");
     fillAndSubmit(user.loginName);
 
-    expect(await screen.findByRole("heading", { name: "Chi tiết công việc" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Job details" })).toBeInTheDocument();
     expect(await screen.findByText(jobId, { selector: ".job-detail code" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Job History" })).toHaveAttribute("href", "#/history");
   });
