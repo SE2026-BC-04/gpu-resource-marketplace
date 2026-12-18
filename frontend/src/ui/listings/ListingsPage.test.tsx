@@ -233,7 +233,7 @@ describe("Listings UI with injected session and test API", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Pause" }));
     finish(sample({ status: "PAUSED", accepting_jobs: false }));
     await screen.findByRole("heading", { name: "Listing details" });
-    expect(api.get).toHaveBeenCalledWith(LISTING_ID, expect.anything());
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith(LISTING_ID, expect.anything()));
   });
 
   it.each(["GPU model on this page", "Provider on this page"])("closes hidden Listing details when %s changes", async filter => {
