@@ -324,11 +324,11 @@ class DownloadSpoolBudget:
     @contextmanager
     def admit(self) -> Iterator[None]:
         # Reserve before provider allocation: its peak, the previous yielded chunk
-        # retained while next() runs, and the spool send buffer.
+        # retained while next() runs, and both spool send buffers that can overlap.
         buffers = (
             DOWNLOAD_PROVIDER_PEAK_BYTES
             + DOWNLOAD_CHUNK_BYTES
-            + self.policy.chunk_bytes
+            + 2 * self.policy.chunk_bytes
         )
         with self._lock:
             if (

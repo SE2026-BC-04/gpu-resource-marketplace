@@ -524,7 +524,7 @@ def test_provider_peak_is_reserved_before_the_first_read():
     per_download = (
         DOWNLOAD_PROVIDER_PEAK_BYTES
         + DOWNLOAD_CHUNK_BYTES
-        + _budget().policy.chunk_bytes
+        + 2 * _budget().policy.chunk_bytes
     )
     messages = []
 
@@ -546,7 +546,7 @@ def test_provider_peak_is_reserved_before_the_first_read():
 def test_aggregate_provider_peak_reservation_blocks_a_second_read():
     policy = _budget().policy
     per_download = (
-        DOWNLOAD_PROVIDER_PEAK_BYTES + DOWNLOAD_CHUNK_BYTES + policy.chunk_bytes
+        DOWNLOAD_PROVIDER_PEAK_BYTES + DOWNLOAD_CHUNK_BYTES + 2 * policy.chunk_bytes
     )
     budget = _budget(
         max_concurrent=2,
@@ -597,7 +597,7 @@ def test_provider_chunk_limit_is_independent_of_spool_send_size():
         max_file_bytes=len(body) + 1,
         total_disk_bytes=len(body) + 1,
         total_memory_bytes=2
-        * (DOWNLOAD_PROVIDER_PEAK_BYTES + DOWNLOAD_CHUNK_BYTES + 16 * 1024),
+        * (DOWNLOAD_PROVIDER_PEAK_BYTES + DOWNLOAD_CHUNK_BYTES + 2 * 16 * 1024),
         chunk_bytes=16 * 1024,
     )
     messages = []
@@ -623,6 +623,36 @@ def test_provider_chunk_limit_is_independent_of_spool_send_size():
         == body
     )
     assert source.close_calls == 1
+
+
+def test_disk_spool_budget_reserves_both_overlapping_send_buffers():
+    policy = _budget().policy
+    two_send_buffer_charge = (
+        DOWNLOAD_PROVIDER_PEAK_BYTES
+        + DOWNLOAD_CHUNK_BYTES
+        + 2 * policy.chunk_bytes
+    )
+    budget = _budget(total_memory_bytes=two_send_buffer_charge)
+    payload = b"x" * (2 * policy.chunk_bytes + 1)
+
+    with budget.admit():
+        with tempfile.SpooledTemporaryFile(max_size=1, mode="w+b") as spool:
+            spool.rollover()
+            spool.write(payload)
+            spool.seek(0)
+
+            # The production loop evaluates the next read before replacing its
+            # previous `body` local, so both send buffers overlap at this point.
+            body = spool.read(policy.chunk_bytes)
+            next_body = spool.read(policy.chunk_bytes)
+            peak_send_bytes = len(body) + len(next_body)
+
+            assert peak_send_bytes == 2 * policy.chunk_bytes
+            assert budget._memory >= (
+                DOWNLOAD_PROVIDER_PEAK_BYTES
+                + DOWNLOAD_CHUNK_BYTES
+                + peak_send_bytes
+            )
 
 
 def test_temporary_spool_creation_failure_is_503_and_closes_iterator(monkeypatch):
@@ -788,6 +818,7 @@ def test_aggregate_spool_reservation_stays_charged_through_transmission(resource
                 DOWNLOAD_PROVIDER_PEAK_BYTES
                 + DOWNLOAD_CHUNK_BYTES
                 + _budget().policy.chunk_bytes
+                + _budget().policy.chunk_bytes
             ),
         }
         if resource == "disk"
@@ -797,6 +828,7 @@ def test_aggregate_spool_reservation_stays_charged_through_transmission(resource
             * (
                 DOWNLOAD_PROVIDER_PEAK_BYTES
                 + DOWNLOAD_CHUNK_BYTES
+                + 64
                 + 64
                 + 2 * len(_BODY)
             )
@@ -990,6 +1022,7 @@ def test_real_s3_body_stays_charged_until_disconnect_cleanup_finishes():
         assert budget._memory == (
             DOWNLOAD_PROVIDER_PEAK_BYTES
             + DOWNLOAD_CHUNK_BYTES
+            + budget.policy.chunk_bytes
             + budget.policy.chunk_bytes
         )
 
