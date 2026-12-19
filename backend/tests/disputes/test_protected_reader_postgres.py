@@ -27,10 +27,10 @@ from sqlalchemy.exc import DBAPIError
 
 from gpu_marketplace.disputes.comparison import COMPARISON_RULE_REVISION
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refusal, Refused
-from gpu_marketplace.disputes.resolution_ports import ProtectedVerdict
+from gpu_marketplace.disputes.resolution_ports import EvidenceVersion, ProtectedVerdict
 from gpu_marketplace.jobs.reputation_policy import ReputationCategory
 from gpu_marketplace.repositories import protected_reader
-from gpu_marketplace.repositories.protected_reader import SNAPSHOT_SQL, ProtectedReferenceProvider
+from gpu_marketplace.repositories.protected_reader import SNAPSHOT_PAIR_SQL, SNAPSHOT_SQL, ProtectedReferenceProvider
 
 # TEST-ONLY role names. They never exist outside a test run.
 GROUP = "gpm_test_only_protected_reader"  # NOLOGIN group: the proposed shape of the protected-reader group
@@ -52,7 +52,8 @@ TEST_SCHEMA = (
         evidence_version uuid NOT NULL DEFAULT gen_random_uuid())""",
     """CREATE TABLE signed_results (
         result_id uuid PRIMARY KEY, job_id uuid NOT NULL, outcome varchar(8) NOT NULL, failure_reason varchar(16),
-        result_digest varchar(71) NOT NULL, payload_jcs_raw bytea NOT NULL DEFAULT '\\x00')""",
+        result_digest varchar(71) NOT NULL, payload_jcs_raw bytea NOT NULL DEFAULT '\\x00',
+        evidence_version uuid NOT NULL DEFAULT gen_random_uuid())""",
     """CREATE TABLE disputes (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(), job_id uuid NOT NULL, signed_result_id uuid NOT NULL,
         client_id uuid NOT NULL DEFAULT gen_random_uuid(), reason text NOT NULL DEFAULT 'x',
@@ -593,3 +594,170 @@ def test_nothing_protected_is_in_a_verdict_its_repr_the_provider_or_the_log(worl
 
             pickle.dumps(reader)
     assert not caplog.records and not [s for s in PROTECTED if s in caplog.text]
+
+
+# --- D2 option (b): the pair (reference version, receipt version), behind the receipt_version seam -------------------
+# TEST-ONLY schema again: ``signed_results.evidence_version`` here is a plain column of the fixture, not the real one.
+# The default ``world`` does NOT grant it to the reader; ``pair_world`` adds exactly that one column grant.
+
+PAIR_RECEIPT_COLUMNS = RECEIPT_COLUMNS | {"evidence_version"}
+
+
+@pytest.fixture
+def pair_world(world: World) -> World:
+    with world.owner.begin() as connection:
+        connection.execute(text(f"GRANT SELECT (evidence_version) ON signed_results TO {GROUP}"))
+        connection.execute(text(f"GRANT SELECT (evidence_version) ON signed_results TO {OUTSIDER}"))
+    return world
+
+
+def pair_provider(world: World) -> ProtectedReferenceProvider:
+    return ProtectedReferenceProvider(world.reader.connect, receipt_version=True)
+
+
+def stored_pair(world: World) -> tuple[UUID, UUID]:
+    with world.owner.connect() as connection:
+        reference = connection.execute(text("SELECT evidence_version FROM simulation_references")).scalar()
+        receipt = connection.execute(text("SELECT evidence_version FROM signed_results")).scalar()
+    return reference, receipt
+
+
+def test_the_pair_statement_adds_exactly_the_receipt_version_and_never_the_seed() -> None:
+    plain, pair = str(SNAPSHOT_SQL), str(SNAPSHOT_PAIR_SQL)
+    assert "seed_value" not in pair and "*" not in pair
+    assert "s.evidence_version" not in plain  # the default statement never names the receipt column
+    assert pair.replace(", s.evidence_version", "") == plain  # the pair form is the same statement plus that one column
+
+
+def test_the_pair_reader_may_select_exactly_the_receipt_columns_plus_the_receipt_version(pair_world: World) -> None:
+    with pair_world.owner.connect() as connection:
+        granted = {
+            column
+            for column in ("result_id", "job_id", "outcome", "failure_reason", "result_digest", "payload_jcs_raw")
+            + ("evidence_version",)
+            if connection.execute(
+                text("SELECT has_column_privilege(:r, 'signed_results', :c, 'SELECT')"), {"r": READER, "c": column}
+            ).scalar()
+        }
+    assert granted == PAIR_RECEIPT_COLUMNS
+    with pytest.raises(DBAPIError), pair_world.reader.connect() as connection:
+        connection.execute(text("SELECT payload_jcs_raw FROM signed_results"))
+
+
+def test_a_manager_like_login_reads_the_receipt_version_and_no_receipt_content(
+    pair_world: World, test_database: TestDatabase
+) -> None:
+    engine = outsider_engine(pair_world, test_database)
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT evidence_version FROM signed_results")).all()
+        for column in ("outcome", "result_digest", "payload_jcs_raw", "failure_reason"):
+            with pytest.raises(DBAPIError), engine.connect() as connection:
+                connection.execute(text(f"SELECT {column} FROM signed_results"))
+    finally:
+        engine.dispose()
+
+
+def test_a_pair_verdict_carries_the_stored_pair_and_not_the_reference_version_alone(pair_world: World) -> None:
+    result = pair_provider(pair_world).verdict(pair_world.subject)
+    reference, receipt = stored_pair(pair_world)
+    assert type(result) is ProtectedVerdict and result.comparison is Comparison.MATCH
+    assert result.evidence == EvidenceVersion(reference, receipt)
+    assert result.evidence != EvidenceVersion(reference)  # the two forms never compare equal
+    assert_nothing_protected(result, result.evidence)
+    assert str(receipt) not in f"{result!r}{result}{result.evidence!r}"
+
+
+def test_the_pair_read_is_two_single_statements_without_the_seed_and_without_writes(pair_world: World) -> None:
+    pair_provider(pair_world).verdict(pair_world.subject)
+    selects = [s for s in pair_world.statements if s.lstrip().upper().startswith("SELECT")]
+    assert len(selects) == 2 and all("s.evidence_version" in s for s in selects)
+    assert not any("seed_value" in s for s in pair_world.statements)
+    assert not [
+        s for s in pair_world.statements if s.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "SET", "LOCK"))
+    ]
+
+
+def mutate_between_pair(world: World, sql: str) -> ProtectedReferenceProvider:
+    """Like ``mutate_between`` for the pair form: ``sql`` commits as the owner before the confirmation connection."""
+    calls: list[int] = []
+
+    def connect():
+        calls.append(1)
+        if len(calls) == 2:
+            with world.owner.begin() as connection:
+                connection.execute(text("ALTER TABLE signed_results DISABLE TRIGGER test_only_rcpt"))
+                connection.execute(text(sql), {"j": world.subject.job_id})
+        return world.reader.connect()
+
+    return ProtectedReferenceProvider(connect, receipt_version=True)
+
+
+RECEIPT_ONLY_CHANGES = [
+    "UPDATE signed_results SET evidence_version = gen_random_uuid() WHERE job_id = :j",
+    (
+        "WITH d AS (DELETE FROM signed_results WHERE job_id = :j RETURNING result_id, job_id, outcome, failure_reason, "
+        "result_digest) INSERT INTO signed_results (result_id, job_id, outcome, failure_reason, result_digest) "
+        "SELECT result_id, job_id, outcome, failure_reason, result_digest FROM d"
+    ),
+]
+
+
+@pytest.mark.parametrize("sql", RECEIPT_ONLY_CHANGES, ids=["receipt-version-rotated", "receipt-deleted-and-reinserted"])
+def test_a_receipt_version_that_changes_between_the_comparison_and_the_confirmation_gets_no_verdict(
+    pair_world: World, sql: str
+) -> None:
+    result = mutate_between_pair(pair_world, sql).verdict(pair_world.subject)
+    assert type(result) is Refused and result.reason is Refusal.EVIDENCE_UNAVAILABLE
+    with pair_world.owner.connect() as connection:  # the reference version did not move: only the receipt one did
+        assert connection.execute(text("SELECT count(*) FROM simulation_references")).scalar() == 1
+
+
+def test_a_reference_version_that_changes_between_the_comparison_and_the_confirmation_gets_no_verdict(
+    pair_world: World,
+) -> None:
+    sql = "UPDATE simulation_references SET evidence_version = gen_random_uuid() WHERE job_id = :j"
+    result = mutate_between_pair(pair_world, sql).verdict(pair_world.subject)
+    assert type(result) is Refused and result.reason is Refusal.EVIDENCE_UNAVAILABLE
+
+
+@pytest.mark.parametrize("sql", RECEIPT_ONLY_CHANGES, ids=["receipt-version-rotated", "receipt-deleted-and-reinserted"])
+def test_without_the_seam_a_receipt_only_change_is_not_seen_which_is_why_the_pair_form_exists(
+    world: World, sql: str
+) -> None:
+    calls: list[int] = []
+
+    def connect():
+        calls.append(1)
+        if len(calls) == 2:
+            with world.owner.begin() as connection:
+                connection.execute(text("ALTER TABLE signed_results DISABLE TRIGGER test_only_rcpt"))
+                connection.execute(text(sql), {"j": world.subject.job_id})
+        return world.reader.connect()
+
+    result = ProtectedReferenceProvider(connect).verdict(world.subject)  # default: the reference version alone
+    assert type(result) is ProtectedVerdict  # documents the gap of the single-version form; not a recommended mode
+
+
+def test_a_null_receipt_version_is_unsupported_and_never_made_up(pair_world: World) -> None:
+    with pair_world.owner.begin() as connection:
+        connection.execute(text("ALTER TABLE signed_results ALTER evidence_version DROP NOT NULL"))
+        connection.execute(text("UPDATE signed_results SET evidence_version = NULL"))
+    result = pair_provider(pair_world).verdict(pair_world.subject)
+    assert type(result) is Refused and result.reason is Refusal.REFERENCE_UNSUPPORTED
+
+
+def test_the_pair_form_without_the_receipt_column_grant_is_capability_unavailable_and_leaks_nothing(
+    world: World, caplog
+) -> None:
+    caplog.set_level(logging.DEBUG)  # ``world`` does not grant signed_results.evidence_version to the reader
+    result = ProtectedReferenceProvider(world.reader.connect, receipt_version=True).verdict(world.subject)
+    assert type(result) is Refused and result.reason is Refusal.CAPABILITY_UNAVAILABLE
+    rendered = f"{result!r} {result} {caplog.text}"
+    assert "evidence_version" not in rendered and "permission" not in rendered and not caplog.records
+
+
+def test_the_seam_takes_a_real_bool_only(world: World) -> None:
+    for wrong in (1, "yes", None):
+        with pytest.raises(TypeError):
+            ProtectedReferenceProvider(world.reader.connect, receipt_version=wrong)  # type: ignore[arg-type]
