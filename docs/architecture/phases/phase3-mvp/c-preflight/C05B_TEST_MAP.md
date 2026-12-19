@@ -72,5 +72,5 @@ calldata sent again is refused (`ClaimAlreadyMinted` or `ActionIdUsed`). It does
 | Anchor commitment from canonical custody to `publish` | the custody and publisher path (the `publish` calldata of PV-009 is run above) |
 | Finality, reorg, unknown outcome and readback; Anvil, relay and indexer integration | relay, indexer and database integration; no Anvil run in this change |
 | Drain order steps 1, 3, 6 and 7: stopping quote issuance, finality of bindings, keeping lanes until reconciled, proof before retiring | off-chain quote issuer, relay, indexer and operations |
-| Static analysis | no approved tool and version; none is installed |
+| Static analysis | ERROR/BLOCKED: pinned Slither 0.11.6 (CACC-SLITHER-V1, DEC-P3-CACC-STATIC-01) compiled and scanned the real project; 11 High/Medium findings unresolved (1 first-party Medium unused-return `JobEscrow.sol:259`, 10 OpenZeppelin `Math.sol`), no TV1 waiver; not PASS. See `docs/development/handoffs/phase3/TV3_C05B_STATIC_ANALYSIS_EVIDENCE.md`; tool, lock, config, wrapper and gate tests in `contracts/tools/static-analysis/`; CI integration (TV5) NOT_RUN |
 | Fuzz calibration | open question whether it belongs to C05B or A07B |

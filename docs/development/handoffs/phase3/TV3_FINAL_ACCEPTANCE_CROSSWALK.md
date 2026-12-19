@@ -77,7 +77,7 @@ of run `50503188997` (per-test results not read); **author native** is described
 | Provider registration action builder REGISTER/UPDATE/DEACTIVATE/REACTIVATE and vectors | `backend/src/gpu_marketplace/providers/action.py`, `backend/tests/providers/test_provider_action.py`, `backend/tests/providers/test_provider_vectors.py`, `backend/tests/providers/vectors/provider_actions.json` | LANDED | PASS (job `backend-postgres`, CI-MAIN; per-test not read) |
 | Provider service and TV2 store, read, quarantine | `backend/src/gpu_marketplace/providers/service.py`, `backend/migrations/versions/0025_provider_registrations.py`, `backend/migrations/versions/0029_provider_quarantine_guard.py`, `backend/tests/test_provider_service_store_native_postgres.py`, `backend/tests/test_provider_registrations_postgres.py`, `backend/tests/test_provider_quarantine_postgres.py` | LANDED, inert (not composed into the Manager entrypoint per TV1) | PASS (job, CI-MAIN; per-test not read) |
 | Negative roles across the four contracts (INV-10) | `contracts/test/PreflightCrossContract.t.sol` | LANDED | PASS (job, CI-MAIN) |
-| Static analysis of the contracts | none; no tool in `contracts/` or `.github/workflows/` | remaining (decision D9) | NOT_RUN |
+| Static analysis of the contracts | `contracts/tools/static-analysis/` (Slither 0.11.6 lock, config, wrapper, 13 gate tests); `TV3_C05B_STATIC_ANALYSIS_EVIDENCE.md`; not in `.github/workflows/` yet (TV5) | D9 approved (DEC-P3-CACC-STATIC-01); real pinned run done, gate FAIL: 11 unresolved High/Medium | ERROR/BLOCKED |
 | Deployment manifest produced from the pinned bytecode | no `contracts/script/`; input TV1 must supply (D2) | remaining | NOT_RUN |
 | Authoritative registration and recovery at runtime | none composed | remaining (TV1 A-COMP) | NOT_RUN |
 
@@ -123,7 +123,7 @@ of run `50503188997` (per-test results not read); **author native** is described
 | Payer-side `fund` calldata and quote-to-EIP-712 consumer for the wallet | none outside tests | remaining | NOT_RUN |
 | Conservation across fund, bind, settle on real PostgreSQL plus Anvil | none | remaining | NOT_RUN |
 | Governance, pause authority, quote signer custody, rotation | PENDING / undecided | remaining (D1, D3) | NOT_RUN |
-| Static analysis | none | remaining (D9) | NOT_RUN |
+| Static analysis | see `TV3_C05B_STATIC_ANALYSIS_EVIDENCE.md`; 11 unresolved High/Medium | D9 approved; run done, gate FAIL | ERROR/BLOCKED |
 
 ### 1.5 C-ANCHOR (C03C, C03D), L3
 
@@ -165,7 +165,7 @@ of run `50503188997` (per-test results not read); **author native** is described
 | SETTLE and PUBLISH builder output through Relay, Indexer and a chain | none | remaining | NOT_RUN |
 | Quote from price, snapshot and API quote signer (D-QUOTE) | none | remaining (TV4, D1) | NOT_RUN |
 | Finality, reorg, unknown outcome, readback; drain steps 1, 3, 6, 7 | none (relay, indexer, operations) | remaining | NOT_RUN |
-| Static analysis; fuzz calibration ownership | none approved | remaining (D9) | NOT_RUN |
+| Static analysis; fuzz calibration ownership | static analysis: see evidence note, 11 unresolved High/Medium; fuzz 512 and invariant 256x64 minimums unchanged | D9 tool approved; calibration ownership still open | ERROR/BLOCKED (static analysis) |
 
 `C05B_TEST_MAP.md` on #338 (commit `a611188e`) removes the calldata row from NOT_RUN and adds the command and counts;
 its other rows stay NOT_RUN (static analysis, Anvil, relay, indexer, wallet identity, D-QUOTE, custody, drain steps 1, 3,
@@ -288,7 +288,7 @@ memory. The direct runtime libraries whose license should be confirmed are the o
 | G-LIC-3 | `contracts/package.json` declares `"license": "UNLICENSED"` for `gpu-marketplace-contracts`; I found no repository-level license decision | TV1 | owner decision |
 | G-DEP-1 | `eth-account` runs outside the lock and outside `uv audit` | TV1 (CI owner) | add to a lock group or accept in writing |
 | G-DEP-2 | No container image or OS-package vulnerability scan | TV1 | approved tool and scope |
-| G-DEP-3 | Contract static analysis not approved (D9) | TV1 | tool and version |
+| G-DEP-3 | Contract static analysis approved (D9, Slither 0.11.6) but 11 High/Medium findings are unresolved | TV1 | disposition of each finding after independent review; CI integration by TV5 |
 | G-SEC-1 | No secret scanner and no history scan | TV1 | approved tool; owner of repository settings |
 | G-SEC-2 | Production key custody, rotation, role separation undecided (D1, D3) | TV1 | decisions D1, D3 |
 | G-ACC-1 | CI advisory output was not read; only job conclusions | TV3 | read the job logs of the exact final candidate |
@@ -398,7 +398,7 @@ D7 design and 7866247415 keeping SQL/ACL on G3 HOLD.
 | D6 | Faucet finish caller | Which Manager process calls `ClaimFinisher.finish`, and what is the retry schedule for a `STILL_OPEN` claim? Daily cap and claim lifetime values? | OPEN (no TV1 answer; proposal in `TV3_C_FAUCET_FINISH_CALLER.md`, option A proposed, all numbers PENDING_PARAMS) |
 | D7 | C-COMPARE authority | Is a dedicated protected-reader database identity with column SELECT only on `simulation_references`, `signed_results`, `disputes`, plus a database-maintained `evidence_version`, accepted as the capability (TV2 proposal 7811377723)? If not, is resolution to stay deferred for the MVP release? | ANSWERED IN PART by TV1: design selected (option A, narrow Manager `SELECT(job_id, evidence_version)`, isolated NOLOGIN reader group); DEC-P3-CCOMPARE-READER-G3-02 (7868290745) accepts the column list and the pair `EvidenceVersion`, approves two scoped inert grants (CONNECT on the database, USAGE on schema `public`) for `gpm_evidence_reader`, and selects IPC option B with an isolated process (TV5 composes). Still open: executable 0031 SQL/ACL (TV2 packet, G3 HOLD), any login or membership, the real pair recheck and R291-03, parameters, activation |
 | D8 | Late abort | Is a no-Job abort that ends in `settle` with the REFUND decision the intended meaning of "late abort" in C-ESCROW, with no separate contract function? | OPEN (no TV1 answer) |
-| D9 | Static analysis | Which static-analysis tool and version, if any, is approved for C-PREFLIGHT, and is the fuzz calibration part of C05B or A07B? | OPEN (no TV1 answer; TV1 told TV3 to report the exact missing tool and version, none approved) |
+| D9 | Static analysis | Which static-analysis tool and version, if any, is approved for C-PREFLIGHT, and is the fuzz calibration part of C05B or A07B? | ANSWERED by DEC-P3-CACC-STATIC-01 (7872290616): Slither 0.11.6, ruleset CACC-SLITHER-V1. TV3 run: gate FAIL, see `TV3_C05B_STATIC_ANALYSIS_EVIDENCE.md`; fuzz calibration ownership stays with TV3 (C05B) per the decision |
 
 New questions raised by this document (not part of D1..D9): R-1 (where the BIND/SETTLE/PUBLISH obligation match is
 enforced), R-3 (who verifies on-chain role holding before a manifest binding exists), G-LIC-1..3 and G-DEP-1 (license and
