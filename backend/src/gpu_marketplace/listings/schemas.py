@@ -81,6 +81,13 @@ class WorkerDTO(BaseModel):
     reputation: ReputationDTO
 
 
+class FundedCatalogDTO(BaseModel):
+    price_per_gpu_second_base_units: str | None = None
+    listing_version: str | None = None
+    price_version: str | None = None
+    provider_readiness: Literal["READY", "NOT_READY", "UNKNOWN"] = "UNKNOWN"
+
+
 class ListingDTO(BaseModel):
     id: UUID4
     worker: WorkerDTO
@@ -92,6 +99,7 @@ class ListingDTO(BaseModel):
     status: Literal["ACTIVE", "PAUSED"]
     accepting_jobs: bool
     mock_price_per_hour: str | None
+    funded_catalog: FundedCatalogDTO = Field(default_factory=FundedCatalogDTO)
     created_at: str
     updated_at: str
 

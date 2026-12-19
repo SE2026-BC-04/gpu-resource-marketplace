@@ -5,6 +5,13 @@ export type UserRole = "CLIENT" | "WORKER" | "ADMIN";
 export type ListingStatus = "ACTIVE" | "PAUSED";
 export type ListingScope = "marketplace" | "mine" | "all";
 
+export interface FundedCatalog {
+  price_per_gpu_second_base_units: string | null;
+  listing_version: string | null;
+  price_version: string | null;
+  provider_readiness: "READY" | "NOT_READY" | "UNKNOWN";
+}
+
 export interface Listing {
   id: string;
   worker: {
@@ -20,6 +27,7 @@ export interface Listing {
   status: ListingStatus;
   accepting_jobs: boolean;
   mock_price_per_hour: string | null;
+  funded_catalog?: FundedCatalog;
   created_at: string;
   updated_at: string;
 }
@@ -102,6 +110,17 @@ function fundedPrice(value: unknown): FundedPriceSnapshot {
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function listing(value: unknown): Listing {
+  if (object(value) && value.funded_catalog !== undefined) {
+    const c = value.funded_catalog;
+    const canonical = (v: unknown, max: bigint) => typeof v === "string" && canonicalPositive.test(v) && v.length <= max.toString().length && BigInt(v) <= max;
+    if (!object(c) || !["READY", "NOT_READY", "UNKNOWN"].includes(String(c.provider_readiness))
+      || !(c.listing_version === null || canonical(c.listing_version, 2n ** 63n - 1n))
+      || !(c.price_version === null || canonical(c.price_version, 2n ** 63n - 1n))
+      || !(c.price_per_gpu_second_base_units === null || canonical(c.price_per_gpu_second_base_units, 2n ** 256n - 1n))
+      || ((c.listing_version === null || c.price_version === null) && (c.listing_version !== null || c.price_version !== null || c.price_per_gpu_second_base_units !== null))) {
+      throw new ListingsApiError("INVALID_RESPONSE", 502);
+    }
+  }
   if (!object(value) || typeof value.id !== "string" || !uuid.test(value.id)
     || !object(value.worker) || typeof value.worker.id !== "string" || !uuid.test(value.worker.id)
     || typeof value.worker.display_name !== "string" || !object(value.worker.reputation)

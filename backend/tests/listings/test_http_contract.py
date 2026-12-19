@@ -583,6 +583,15 @@ def test_reputation_and_snapshot_are_exact_public_projections(env):
         "success_rate": "0.7000",
     }
     assert data["available_gpu_count"] == 5
+    assert data["funded_catalog"] == {
+        "price_per_gpu_second_base_units": None,
+        "listing_version": None,
+        "price_version": None,
+        "provider_readiness": "UNKNOWN",
+    }
+    page = env.client.get(BASE, params={"scope": "marketplace"}).json()
+    item = next(item for item in page["items"] if item["id"] == str(env.store.l1.id))
+    assert item["funded_catalog"] == data["funded_catalog"]
     assert set(data) == {
         "id",
         "worker",
@@ -594,6 +603,7 @@ def test_reputation_and_snapshot_are_exact_public_projections(env):
         "status",
         "accepting_jobs",
         "mock_price_per_hour",
+        "funded_catalog",
         "created_at",
         "updated_at",
     }
