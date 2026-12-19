@@ -26,6 +26,7 @@ from gpu_marketplace.storage.ports import (
     ArtifactErrorCode,
     ArtifactPurpose,
     ArtifactState,
+    FinalizeDisposition,
     ObjectManifest,
     ReserveUpload,
 )
@@ -454,6 +455,36 @@ def test_a_finalize_start_whose_answer_was_lost_leaves_one_open_operation(databa
     rejected(lambda: repository.begin_finalize(client, object_id), ArtifactErrorCode.UPLOAD_IN_PROGRESS)
     assert _operations(database, object_id) == [("UPLOAD", "CLOSED"), ("PROMOTE", "OPEN")]
     assert ledger(database, client) == (0, 100, 0)
+
+
+def test_the_call_that_publishes_is_created_and_every_later_read_is_replayed(database, repository) -> None:  # noqa: ANN001
+    client = new_client(database)
+    object_id = _staged(repository, client)
+    promote = repository.begin_finalize(client, object_id)
+
+    created = repository.complete_finalize_result(promote, "final-1")
+
+    assert created.disposition is FinalizeDisposition.CREATED
+    assert created.manifest == repository.get_manifest(client, object_id)
+    assert repository.begin_finalize(client, object_id) == created.manifest  # a replay is a manifest, not a ticket
+    assert ledger(database, client) == (100, 0, 0)
+
+
+def test_a_finalize_completed_after_a_lost_answer_is_replayed_and_never_created(database, repository) -> None:  # noqa: ANN001
+    client = new_client(database)
+    object_id = _staged(repository, client)
+    promote = repository.begin_finalize(client, object_id)
+    lossy = _AnswerLostUnit(repository._unit)
+    flaky = PostgresStorageRepository(lossy, LIMITS)
+
+    lossy.lose_next = True
+    rejected(lambda: flaky.complete_finalize_result(promote, "final-1"), ArtifactErrorCode.STORAGE_UNAVAILABLE)
+
+    again = repository.complete_finalize_result(promote, "final-1")  # the same report, read back from the closed operation
+    assert again.disposition is FinalizeDisposition.REPLAYED
+    assert again.manifest == repository.get_manifest(client, object_id)
+    assert _operations(database, object_id) == [("UPLOAD", "CLOSED"), ("PROMOTE", "CLOSED")]
+    assert ledger(database, client) == (100, 0, 0)  # one charge, whatever was reported
 
 
 class _AnswerLostUnit:
