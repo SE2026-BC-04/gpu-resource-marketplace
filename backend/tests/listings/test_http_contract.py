@@ -610,13 +610,10 @@ def test_reputation_and_snapshot_are_exact_public_projections(env):
 
 
 def test_funded_catalog_converts_exact_record_integers_and_preserves_unpriced_versions(env):
-    from types import SimpleNamespace
-
     from gpu_marketplace.listings.schemas import ListingDTO
 
-    base = vars(env.store.l1)
-    projected = SimpleNamespace(
-        **base,
+    projected = replace(
+        env.store.l1,
         price_per_gpu_second_base_units=9007199254740993,
         listing_version=2**63 - 1,
         price_version=2,
@@ -629,7 +626,7 @@ def test_funded_catalog_converts_exact_record_integers_and_preserves_unpriced_ve
         "provider_readiness": "UNKNOWN",
     }
 
-    projected.price_per_gpu_second_base_units = None
+    projected = replace(projected, price_per_gpu_second_base_units=None)
     catalog = ListingDTO.from_record(projected).funded_catalog
     assert catalog.price_per_gpu_second_base_units is None
     assert catalog.listing_version == str(2**63 - 1)
@@ -637,19 +634,16 @@ def test_funded_catalog_converts_exact_record_integers_and_preserves_unpriced_ve
 
 
 def test_funded_catalog_fails_closed_for_partial_or_malformed_record(env):
-    from types import SimpleNamespace
-
     from gpu_marketplace.listings.schemas import ListingDTO
 
-    base = vars(env.store.l1)
     for price, listing_version, price_version in [
         (12, None, 1),
         (True, 1, 1),
         (12, 0, 1),
         (12, 1, 2**63),
     ]:
-        record = SimpleNamespace(
-            **base,
+        record = replace(
+            env.store.l1,
             price_per_gpu_second_base_units=price,
             listing_version=listing_version,
             price_version=price_version,
