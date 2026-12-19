@@ -83,10 +83,12 @@ VERSIONS_OR_PRE_0024 = text(
     "(NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.gpu_listings'::pg_catalog.regclass"
     " AND attname = 'listing_version' AND NOT attisdropped) OR " + _VERSIONS_EXACT + ")"
 )
-# Whether the 0024 version columns exist at all (the same predicate ``VERSIONS_OR_PRE_0024`` uses). One statement per UoW.
-VERSION_COLUMNS_EXIST = text(
-    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.gpu_listings'::pg_catalog.regclass"
-    " AND attname = 'listing_version' AND NOT attisdropped)"
+# How many of the three 0024 columns exist: none is the supported pre-0024 schema, all three is 0024 or later, anything
+# between is a drifted schema and is refused. One statement per UoW.
+FUNDED_COLUMN_COUNT = text(
+    "SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = 'public.gpu_listings'::pg_catalog.regclass"
+    " AND attname IN ('price_per_gpu_second_base_units', 'listing_version', 'price_version')"
+    " AND attnum > 0 AND NOT attisdropped"
 )
 MAX_VERSION = 2**63 - 1
 
@@ -296,11 +298,14 @@ class PostgresListingRepository(Generic[W, L]):
         self._uow = uow
 
     def _funded_columns(self) -> bool:
-        """Funded projection on and the 0024 columns present. One catalog statement per UoW, never per item."""
+        """Funded projection on and all three 0024 columns present. One catalog statement per UoW, never per item."""
         if not self._uow._funded_projection:
             return False
         if self._uow._version_columns is None:
-            self._uow._version_columns = bool(self._uow._execute(VERSION_COLUMNS_EXIST).scalar_one())
+            present = self._uow._execute(FUNDED_COLUMN_COUNT).scalar_one()
+            if present not in (0, 3):  # a partly migrated or drifted schema is never read as pre-0024 or as funded
+                self._uow._fail()
+            self._uow._version_columns = present == 3
         return self._uow._version_columns
 
     def _select(self) -> Any:
