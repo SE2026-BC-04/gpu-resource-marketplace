@@ -68,6 +68,15 @@ describe("Listings authenticated API boundary", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it("accepts a canonical funded catalog snapshot and rejects malformed versions", async () => {
+    const projection = { price_per_gpu_second_base_units: "9007199254740993", listing_version: "3", price_version: "2", provider_readiness: "UNKNOWN" };
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(json({ ...sample(), funded_catalog: projection }))
+      .mockResolvedValueOnce(json({ ...sample(), funded_catalog: { ...projection, listing_version: 3 } }));
+    const api = createListingsApi(() => "token", vi.fn(), fetcher);
+    expect((await api.get(LISTING_ID)).funded_catalog).toEqual(projection);
+    await expect(api.get(LISTING_ID)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  });
+
   it("clears the shared session through the supplied handler on 401", async () => {
     const onUnauthorized = vi.fn();
     const api = createListingsApi(() => "test-token", onUnauthorized, vi.fn(async () => new Response("not JSON", { status: 401 })));
