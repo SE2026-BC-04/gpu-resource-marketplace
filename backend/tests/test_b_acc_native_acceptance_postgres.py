@@ -878,25 +878,35 @@ def test_one_intent_has_one_pin_and_neither_side_of_a_pin_can_be_deleted(migrate
 # --- acceptance that needs a module which has not landed: NOT_RUN, never PASS ---------
 
 B_ADMIT = (
-    "NOT_RUN: depends on B-ADMIT, which has not landed (admission transaction and its lock order against the "
-    "intent row are open: TV2_B_FIN_SCHEMA_INTERFACE.md section 2.2.1)"
+    "NOT_RUN: B-ADMIT has landed (#292) and these cases are partly covered natively in test_escrow_admission_postgres.py "
+    "(BA-03 two admissions of one intent make one Job, BA-11 admission against abort, BA-14 FIFO and no allocation). "
+    "What is still not proved here is named per case"
 )
 
 
 @pytest.mark.skip(reason=B_ADMIT)
 def test_bacc_r03_b02_concurrent_admission_of_one_intent_creates_exactly_one_queued_job() -> None:
-    """Sources: B-ACC groups R03 and B02 (tracker); AGENTS.md lock order Listing then Job, FIFO by enqueue_seq."""
+    """Sources: B-ACC groups R03 and B02 (tracker); AGENTS.md lock order Listing then Job, FIFO by enqueue_seq.
+
+    Covered: one intent admitted twice at once gives one Job (BA-03). Not proved: admissions of different intents of one
+    Listing racing each other, because the escrow fixture (``seed_escrow``) seeds a single intent per run.
+    """
 
 
 @pytest.mark.skip(reason=B_ADMIT)
 def test_bacc_r02_admission_of_competing_intents_never_exceeds_listing_capacity() -> None:
-    """Sources: B-ACC group R02; AGENTS.md atomic capacity and true FIFO head (never SKIP LOCKED on the Job head)."""
+    """Sources: B-ACC group R02; AGENTS.md atomic capacity and true FIFO head (never SKIP LOCKED on the Job head).
+
+    Admission only queues a Job and allocates nothing (BA-14 asserts zero allocations), so Listing capacity is enforced
+    by the allocation path, not here. Not proved: the capacity race itself, which belongs to the allocation tests.
+    """
 
 
 @pytest.mark.skip(
     reason=(
-        "NOT_RUN: depends on D-LIST (Listing version/price columns, revision after 0023) and B-ADMIT; "
-        "gpu_listings has no listing_version or price_version yet, so no recheck can be tested"
+        "NOT_RUN: partly covered. The Listing and price versions exist and BA-05b (test_escrow_admission_postgres.py) "
+        "proves a changed price or Listing version refuses with LISTING_CHANGED. Not proved: that the recheck happens "
+        "under the Listing lock against a concurrent writer of the Listing"
     )
 )
 def test_bacc_b02_admission_rechecks_listing_and_price_versions_under_the_listing_lock() -> None:
@@ -904,14 +914,22 @@ def test_bacc_b02_admission_rechecks_listing_and_price_versions_under_the_listin
 
 
 @pytest.mark.skip(
-    reason="NOT_RUN: depends on B-DIS (dispute filing and correction logic) and C-COMPARE; only B-DIS-SCHEMA has landed"
+    reason=(
+        "NOT_RUN: B-DIS has landed (#291). Covered: simultaneous filings insert one Dispute and simultaneous "
+        "resolutions correct once (test_dispute_open_postgres.py, test_dispute_resolution_postgres.py). Not proved: "
+        "filing against resolution at the exact 168h cutoff and across a daylight-saving change, and a real "
+        "protected-evidence source (C-COMPARE capability and migration 0031 are not accepted)"
+    )
 )
 def test_bacc_r06_r07_dispute_cutoff_race_and_one_effective_correction() -> None:
     """Sources: B-ACC groups R06 and R07; AGENTS.md half-open 168h window, correction and reputation exactly once."""
 
 
 @pytest.mark.skip(
-    reason="NOT_RUN: depends on B-SETTLE (terminal and obligation transaction) and C-ANCHOR; neither has landed"
+    reason=(
+        "NOT_RUN: the settlement decision (0027) has landed; the terminal writers of TV5 do not yet write the durable "
+        "obligation facts and C-ANCHOR (anchor obligation and salt, gpm_anchor_rw) has not landed"
+    )
 )
 def test_bacc_r05_b06_terminal_obligations_are_atomic_and_nothing_transfers_or_releases_twice() -> None:
     """Sources: B-ACC groups R05 and B06; AGENTS.md one terminal transition, one GPU release, one transfer."""
