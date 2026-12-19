@@ -242,6 +242,93 @@ def test_r11_manager_trace_preserves_operation_failure_and_identity(monkeypatch,
     assert event["timestamp"]
 
 
+def _ownership_failure(owner_id, *, cause_operation_id: int = 2):
+    from gpu_marketplace.common.uow_cleanup import CleanupDisposition
+    from gpu_marketplace.manager.resource_admission import (
+        ManagerResourceDbOwnershipSnapshot,
+        ManagerResourceLane,
+        ManagerResourceOwnershipError,
+        ManagerResourceVector,
+        OutstandingManagerOperation,
+    )
+    from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
+
+    def item(operation_id, lane, disposition):
+        operation = OutstandingManagerOperation(operation_id, lane, ManagerResourceVector(1, 1, 1))
+        return ManagerResourceDbOwnershipSnapshot(operation, disposition, frozenset(), False)
+
+    peer = item(1, ManagerResourceLane.OUTBOX, CleanupDisposition.UNRESOLVED)
+    failed = item(2, ManagerResourceLane.SCHEDULER, CleanupDisposition.UNRESOLVED)
+    unresolved = (peer, failed)
+    try:
+        raise DependencyUnavailable(sqlstate="08006")
+    except DependencyUnavailable as cause:
+        cause._r11_manager_id = cause_operation_id
+        cause._r11_owner = owner_id
+        try:
+            raise ManagerResourceOwnershipError(unresolved)
+        except ManagerResourceOwnershipError as error:
+            return error, failed, peer
+
+
+def test_trace_links_failed_operation_after_peer_finishes_post_snapshot(monkeypatch):
+    owner = object()
+    owner_id = id(owner)
+    error, failed, peer = _ownership_failure(owner_id)
+    active = {(owner_id, peer.operation.operation_id)}
+    from types import SimpleNamespace
+
+    snapshot = SimpleNamespace(
+        db_admissions_closed=True,
+        unresolved_db_ownership=error.unresolved_ownership,
+    )
+    monkeypatch.setattr(r11_manager_trace, "_active_db", active)
+    monkeypatch.setattr(r11_manager_trace, "_snapshot_active_db", {})
+    monkeypatch.setattr(r11_manager_trace, "_snapshot", lambda _owner: snapshot)
+    assert r11_manager_trace._traced_snapshot(owner) is snapshot
+    # The immutable ownership snapshot was taken while peer 1 was still running.
+    # Its clean completion happens before the log formatter executes.
+    active.remove((owner_id, peer.operation.operation_id))
+
+    assert r11_manager_trace._scheduler_failure_record(error) == failed
+
+
+def test_trace_refuses_peer_missing_at_ownership_snapshot(monkeypatch):
+    owner = object()
+    owner_id = id(owner)
+    error, _failed, _peer = _ownership_failure(owner_id)
+    from types import SimpleNamespace
+
+    snapshot = SimpleNamespace(
+        db_admissions_closed=True,
+        unresolved_db_ownership=error.unresolved_ownership,
+    )
+    monkeypatch.setattr(r11_manager_trace, "_active_db", set())
+    monkeypatch.setattr(r11_manager_trace, "_snapshot_active_db", {})
+    monkeypatch.setattr(r11_manager_trace, "_snapshot", lambda _owner: snapshot)
+    r11_manager_trace._traced_snapshot(owner)
+
+    assert r11_manager_trace._scheduler_failure_record(error) is None
+
+
+def test_trace_refuses_failure_without_matching_snapshot_operation(monkeypatch):
+    owner = object()
+    owner_id = id(owner)
+    error, _failed, peer = _ownership_failure(owner_id, cause_operation_id=9)
+    from types import SimpleNamespace
+
+    snapshot = SimpleNamespace(
+        db_admissions_closed=True,
+        unresolved_db_ownership=error.unresolved_ownership,
+    )
+    monkeypatch.setattr(r11_manager_trace, "_active_db", {(owner_id, peer.operation.operation_id)})
+    monkeypatch.setattr(r11_manager_trace, "_snapshot_active_db", {})
+    monkeypatch.setattr(r11_manager_trace, "_snapshot", lambda _owner: snapshot)
+    r11_manager_trace._traced_snapshot(owner)
+
+    assert r11_manager_trace._scheduler_failure_record(error) is None
+
+
 @pytest.mark.parametrize("index,change", [
     (0, {"exception_type": "AssertionError"}),
     (0, {"exception_type": "ValueError"}),
@@ -279,7 +366,10 @@ def test_scheduler_requires_one_attested_unresolved_operation(recovery, change):
     assert not starts
 
 
-@pytest.mark.parametrize("peer", ["idle", "running", "missing_report", "second_failure"])
+@pytest.mark.parametrize(
+    "peer",
+    ["idle", "running", "missing_report", "second_failure"],
+)
 def test_trace_links_real_checkout_translation_and_independent_counters(
     monkeypatch, capsys, peer, tmp_path, recovery
 ):
@@ -301,7 +391,10 @@ def test_trace_links_real_checkout_translation_and_independent_counters(
     from tools.r11_manager_trace import BoundedExecutor, JsonFormatter, uow
 
     trace = r11_manager_trace
+    monkeypatch.setattr(trace, "_active_db", set())
+    monkeypatch.setattr(trace, "_snapshot_active_db", {})
     monkeypatch.setattr(ManagerResourceAdmission, "submit_db", trace._traced_submit_db)
+    monkeypatch.setattr(ManagerResourceAdmission, "snapshot", trace._traced_snapshot)
     monkeypatch.setattr(BoundedExecutor, "_complete_on_loop", trace._traced_completion)
     monkeypatch.setattr(JsonFormatter, "format", trace._trace_format)
     monkeypatch.setattr(uow, "_check_out", trace._traced_checkout)
@@ -357,6 +450,7 @@ def test_trace_links_real_checkout_translation_and_independent_counters(
                 await scheduler.observe(handle)
             assert caught.value.unresolved_operation_ids == ((2,) if peer == "idle" else (1, 2))
             assert type(caught.value.__context__) is uow.DependencyUnavailable
+            assert id(caught.value.unresolved_ownership) in trace._snapshot_active_db
             ManagerSupervisor()._record_failure(ManagerGroup.SCHEDULING_ALLOCATION, caught.value)
         finally:
             release.set()

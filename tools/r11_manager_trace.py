@@ -17,10 +17,12 @@ from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmission,
     ManagerResourceOwnershipError,
 )
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence
 from gpu_marketplace.manager.supervisor import ManagerSupervisor
 from gpu_marketplace.repositories import unit_of_work as uow
 
 _submit_db = ManagerResourceAdmission.submit_db
+_snapshot = ManagerResourceAdmission.snapshot
 _checkout = uow._check_out
 _complete = BoundedExecutor._complete_on_loop
 _record_failure = ManagerSupervisor._record_failure
@@ -33,6 +35,25 @@ _fatal = threading.Event()
 _selected = threading.Lock()
 _active_lock = threading.Lock()
 _active_db = set()
+_snapshot_active_db: dict[int, tuple[int, frozenset[int]]] = {}
+
+
+def _traced_snapshot(self):
+    """Bind active-operation diagnostics to the same immutable owner snapshot."""
+    owner = id(self)
+    with _active_lock:
+        active_ids = frozenset(
+            operation_id for admission_owner, operation_id in _active_db
+            if admission_owner == owner
+        )
+        snapshot = _snapshot(self)
+    unresolved = snapshot.unresolved_db_ownership
+    if snapshot.db_admissions_closed and unresolved:
+        key = id(unresolved)
+        _snapshot_active_db[key] = (owner, active_ids)
+        while len(_snapshot_active_db) > 64:
+            _snapshot_active_db.pop(next(iter(_snapshot_active_db)))
+    return snapshot
 
 
 def _traced_checkout(session):
@@ -128,8 +149,9 @@ def _traced_failure(self, group, error):
 
 
 def _scheduler_failure_record(error):
-    # SchedulerResourceAdapter.observe raises the admission-wide snapshot
-    # while handling the failed handle. It also contains live DB reservations.
+    # The Supervisor is notified after the immutable admission snapshot was
+    # taken. Use activity captured at that snapshot boundary, not the mutable
+    # worker set observed later by the formatter.
     cause = error.__context__
     if type(cause) is not uow.DependencyUnavailable:
         return None
@@ -137,22 +159,53 @@ def _scheduler_failure_record(error):
     owner = getattr(cause, "_r11_owner", None)
     if type(failed_id) is not int or owner is None:
         return None
+    snapshot_activity = _snapshot_active_db.pop(id(error.unresolved_ownership), None)
+    if snapshot_activity is None or snapshot_activity[0] != owner:
+        return None
+    active_at_snapshot = snapshot_activity[1]
     failed = None
     with _active_lock:
         for item in error.unresolved_ownership:
             operation_id = item.operation.operation_id
             if operation_id == failed_id:
-                if failed is not None:
+                if (
+                    failed is not None
+                    or item.disposition not in {None, CleanupDisposition.UNRESOLVED}
+                    or item.evidence
+                    or item.conflicting_reports
+                ):
                     return None
                 failed = item
-            elif (
-                (owner, operation_id) not in _active_db
-                or item.disposition is not None
+                continue
+            if item.conflicting_reports:
+                return None
+            settled_evidence = {
+                CleanupDisposition.CLEAN: frozenset(
+                    {CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}
+                ),
+                CleanupDisposition.INVALIDATED: frozenset(
+                    {
+                        CleanupEvidence.SESSION_CLOSED,
+                        CleanupEvidence.CHECKOUT_ENDED,
+                        CleanupEvidence.PHYSICAL_DISCARD,
+                    }
+                ),
+                CleanupDisposition.NO_OWNERSHIP_ACQUIRED: frozenset(
+                    {CleanupEvidence.NO_ACQUISITION}
+                ),
+            }
+            if item.disposition in settled_evidence:
+                if item.evidence != settled_evidence[item.disposition]:
+                    return None
+                continue
+            if (
+                item.disposition not in {None, CleanupDisposition.UNRESOLVED}
                 or item.evidence
-                or item.conflicting_reports
             ):
-                # A missing report alone cannot distinguish a running peer
-                # from a completed operation with unknown cleanup.
+                return None
+            if operation_id not in active_at_snapshot:
+                # A completed peer without authoritative cleanup evidence is
+                # ambiguous and must remain uncorrelated.
                 return None
     return failed
 
@@ -187,4 +240,5 @@ if __name__ == "__main__":
     ManagerSupervisor._record_failure = _traced_failure
     JsonFormatter.format = _trace_format
     uow._check_out = _traced_checkout
+    ManagerResourceAdmission.snapshot = _traced_snapshot
     asyncio.run(manager_main())
