@@ -20,7 +20,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 
 from gpu_marketplace.repositories.storage import PostgresStorageRepository, StorageLimits
-from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, PostgresUnitOfWork
+from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, CommitUnknown, Committed, PostgresUnitOfWork
 from gpu_marketplace.storage.ports import (
     ArtifactError,
     ArtifactErrorCode,
@@ -387,3 +387,89 @@ def test_a_finished_snapshot_is_found_after_its_source_is_deleted(database, repo
     rejected(lambda: repository.find_snapshot(client, uuid4(), key), ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
     repository.mark_delete(client, manifest.ref.object_id)
     rejected(lambda: repository.find_snapshot(client, source.object_id, key), ArtifactErrorCode.OBJECT_NOT_FOUND)
+
+
+def _staged(repository: PostgresStorageRepository, owner_id: UUID, key: str = "request-key-1") -> UUID:
+    object_id = repository.reserve(owner_id, request(request_key=key)).object_id
+    repository.complete_upload(repository.begin_upload(owner_id, object_id), "staged-1")
+    return object_id
+
+
+def _operations(database: Engine, object_id: UUID) -> list[tuple[str, str]]:
+    with database.connect() as connection:
+        rows = connection.execute(
+            text("SELECT kind, state FROM storage_operations WHERE object_id = :id ORDER BY generation"),
+            {"id": object_id},
+        )
+        return [(row.kind, row.state) for row in rows]
+
+
+def test_concurrent_identical_finalizes_promote_one_object_and_replay_the_rest(database, repository) -> None:  # noqa: ANN001
+    for attempt in range(3):
+        client = new_client(database)
+        object_id = _staged(repository, client)
+
+        outcomes = _race(*[lambda: repository.begin_finalize(client, object_id)] * 2)
+
+        assert outcomes.count(ArtifactErrorCode.UPLOAD_IN_PROGRESS) == 1, attempt
+        winner = next(outcome for outcome in outcomes if not isinstance(outcome, ArtifactErrorCode))
+        manifest = repository.complete_finalize(winner, "final-1")
+        assert repository.begin_finalize(client, object_id) == manifest  # the loser's retry is a replay
+        assert repository.get_manifest(client, object_id) == manifest
+        assert _operations(database, object_id) == [("UPLOAD", "CLOSED"), ("PROMOTE", "CLOSED")]
+        assert ledger(database, client) == (100, 0, 0)
+
+
+def test_a_finalize_completion_whose_answer_was_lost_reads_back_as_the_same_operation(database, repository) -> None:  # noqa: ANN001
+    client = new_client(database)
+    object_id = _staged(repository, client)
+    promote = repository.begin_finalize(client, object_id)
+    lossy = _AnswerLostUnit(repository._unit)
+    flaky = PostgresStorageRepository(lossy, LIMITS)
+
+    lossy.lose_next = True
+    rejected(lambda: flaky.complete_finalize(promote, "final-1"), ArtifactErrorCode.STORAGE_UNAVAILABLE)
+
+    manifest = repository.get_manifest(client, object_id)  # the COMMIT was durable
+    assert (manifest.state, manifest.ref.content_version) == (ArtifactState.AVAILABLE, "final-1")
+    assert repository.complete_finalize(promote, "final-1") == manifest  # the same report again
+    assert repository.begin_finalize(client, object_id) == manifest
+    rejected(lambda: repository.complete_finalize(promote, "final-2"), ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
+    assert repository.get_manifest(client, object_id) == manifest
+    assert _operations(database, object_id) == [("UPLOAD", "CLOSED"), ("PROMOTE", "CLOSED")]
+    assert ledger(database, client) == (100, 0, 0)
+    assert ledger(database) == (0, 0, 200)
+
+
+def test_a_finalize_start_whose_answer_was_lost_leaves_one_open_operation(database, repository) -> None:  # noqa: ANN001
+    client = new_client(database)
+    object_id = _staged(repository, client)
+    lossy = _AnswerLostUnit(repository._unit)
+    flaky = PostgresStorageRepository(lossy, LIMITS)
+
+    lossy.lose_next = True
+    rejected(lambda: flaky.begin_finalize(client, object_id), ArtifactErrorCode.STORAGE_UNAVAILABLE)
+
+    assert _operations(database, object_id) == [("UPLOAD", "CLOSED"), ("PROMOTE", "OPEN")]
+    rejected(lambda: repository.begin_finalize(client, object_id), ArtifactErrorCode.UPLOAD_IN_PROGRESS)
+    assert _operations(database, object_id) == [("UPLOAD", "CLOSED"), ("PROMOTE", "OPEN")]
+    assert ledger(database, client) == (0, 100, 0)
+
+
+class _AnswerLostUnit:
+    """Runs the real unit of work, then reports the COMMIT as unknown although it is durable."""
+
+    def __init__(self, unit: PostgresUnitOfWork) -> None:
+        self._unit = unit
+        self.lose_next = False
+
+    def read(self, work, **kwargs):  # noqa: ANN001, ANN003, ANN201
+        return self._unit.read(work, **kwargs)
+
+    def write(self, work, **kwargs):  # noqa: ANN001, ANN003, ANN201
+        result = self._unit.write(work, **kwargs)
+        if not self.lose_next:
+            return result
+        self.lose_next = False
+        assert isinstance(result, Committed)
+        return CommitUnknown(None, result.value)
