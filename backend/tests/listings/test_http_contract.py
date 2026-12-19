@@ -609,6 +609,59 @@ def test_reputation_and_snapshot_are_exact_public_projections(env):
     }
 
 
+def test_funded_catalog_converts_exact_record_integers_and_preserves_unpriced_versions(env):
+    from types import SimpleNamespace
+
+    from gpu_marketplace.listings.schemas import ListingDTO
+
+    base = vars(env.store.l1)
+    projected = SimpleNamespace(
+        **base,
+        price_per_gpu_second_base_units=9007199254740993,
+        listing_version=2**63 - 1,
+        price_version=2,
+    )
+    catalog = ListingDTO.from_record(projected).funded_catalog
+    assert catalog.model_dump() == {
+        "price_per_gpu_second_base_units": "9007199254740993",
+        "listing_version": str(2**63 - 1),
+        "price_version": "2",
+        "provider_readiness": "UNKNOWN",
+    }
+
+    projected.price_per_gpu_second_base_units = None
+    catalog = ListingDTO.from_record(projected).funded_catalog
+    assert catalog.price_per_gpu_second_base_units is None
+    assert catalog.listing_version == str(2**63 - 1)
+    assert catalog.price_version == "2"
+
+
+def test_funded_catalog_fails_closed_for_partial_or_malformed_record(env):
+    from types import SimpleNamespace
+
+    from gpu_marketplace.listings.schemas import ListingDTO
+
+    base = vars(env.store.l1)
+    for price, listing_version, price_version in [
+        (12, None, 1),
+        (True, 1, 1),
+        (12, 0, 1),
+        (12, 1, 2**63),
+    ]:
+        record = SimpleNamespace(
+            **base,
+            price_per_gpu_second_base_units=price,
+            listing_version=listing_version,
+            price_version=price_version,
+        )
+        assert ListingDTO.from_record(record).funded_catalog.model_dump() == {
+            "price_per_gpu_second_base_units": None,
+            "listing_version": None,
+            "price_version": None,
+            "provider_readiness": "UNKNOWN",
+        }
+
+
 def test_keyset_paging_ties_tampering_and_context(env):
     env.store.records = {
         identity: replace(env.store.l1, id=identity)
