@@ -5,13 +5,19 @@ with the crosswalk parts of C01B/C02A/C03B, C03A, C02B, C02C/C02D/C04B/C04C, C03
 source, test, migration, ABI, grant, signer, parameter or activation. No test suite, scanner, database, Foundry or Anvil
 was run for this document. Nothing here is an acceptance, a landing approval or a G3/G4 decision.
 
+**Revision W23 (2026-12-19).** Updated from base `898dcf69` to the aggregate head `ed92cb4b` (git log `898dcf69..HEAD`,
+the reports W14..W22, and issue comments read with `gh`, read-only). New: section 1.0 (delta register), section 1.9 (TV1
+decisions received), updated rows in 1.2, 1.3, 1.5, 1.6, 1.7, and updated risk, landing order and D1..D9 (4.1..4.3). The
+original review note (section 3) and dependency/secret disposition (section 2) are unchanged except where marked.
+
 ## 0. Basis and how to read this
 
-- Base `898dcf69` on branch `wip/tv3-w18-crosswalk`. `origin/main` as known locally is `6f16290d`. The base differs
-  from `origin/main` by exactly five files (the aggregate PR #338, `feat/tv3-phase3-final`):
-  `backend/src/gpu_marketplace/chain_relay/settle.py`, `backend/src/gpu_marketplace/repositories/protected_reader.py`,
-  `backend/tests/test_settle_action.py`, `backend/tests/disputes/test_protected_reader_postgres.py`,
-  `docs/development/handoffs/phase3/TV3_C_SETTLE_BUILDER.md`.
+- Base `ed92cb4b` (head of the aggregate PR #338, `feat/tv3-phase3-final`, Draft) on branch `wip/tv3-w23-docs`; the
+  first revision of this document was written on `898dcf69`. `origin/main` as known locally is `6f16290d`
+  (unchanged since the first revision). The base differs from `origin/main` by 29 files, all part of #338 (builders
+  `chain_relay/settle.py` and `publish.py`, the protected reader provider, deadline wrapper, configuration, wire,
+  service and client, the faucet Anvil test, the PREFLIGHT Foundry test and fixture, the wallet adapter and its test,
+  and the handoff documents). Nothing of it is on `origin/main`.
 - Every path in the tables was checked with `git ls-files` on this tree. Paths marked `#338` exist here but not on
   `origin/main`.
 - Status values. **LANDED**: the file is on `origin/main`. **implemented-on-#338**: the file exists only on the #338
@@ -22,15 +28,42 @@ was run for this document. Nothing here is an acceptance, a landing approval or 
     read: `Backend and PostgreSQL tests (1..4)`, `Contracts Foundry and disposable Anvil verification`,
     `Frontend tests, typecheck, and production build`, `Validate source, locks, and Compose`,
     `Required technical quality gate`, all success.
-  - CI-338: run `50469498304` on the #338 head `898dcf69` (the base of this branch). Same jobs, all pass, as listed by
-    `gh pr checks 338`.
+  - CI-338: run `50469498304` on the #338 head `898dcf69` (first revision's base). Same jobs, all pass, as listed by
+    `gh pr checks 338`. Kept for the SETTLE rows only.
+  - CI-338b: run `50503188997` (Compose CI/CD) on the current #338 head `ed92cb4b`. Read with `gh pr checks 338` on
+    2026-12-19: `Backend and PostgreSQL tests (1..4)`, `Contracts Foundry and disposable Anvil verification`,
+    `Frontend tests, typecheck, and production build`, `Simulator regression`, `Five-service Compose smoke and image
+    build`, `SeaweedFS S3 compatibility (real backend)`, `Required technical quality gate`: all pass. This is the
+    reported Fast CI (14 success, 5 skipped by design); it is not Full CI and not delivery acceptance.
+  - **Author native** (labelled as such everywhere below): a result the TV3 author recorded in the W14..W22 reports
+    on a disposable PostgreSQL 16 cluster with a test-only schema and roles, a disposable Anvil 1.10.1, or a local
+    frontend run. It was not re-run by a second reviewer and is not CI.
   - What "PASS" means here: the CI **job** that executes the file succeeded. `backend-postgres` runs
     `pytest backend/tests tests -rs` in four shards. I did not read per-test results, JUnit artifacts (retention 7
     days) or skip lists, so a test skipped inside a passing job is not excluded. Per-test PASS is therefore `NOT_RUN`
     unless stated.
-  - No result is claimed for any other commit.
+  - No result is claimed for any other commit. A CI job PASS does not show that an environment-gated test ran: the
+    faucet Anvil test skips unless `GPU_MARKETPLACE_ANVIL_BINARY` is set, and `.github/workflows/ci-cd.yml` never sets
+    it (0 matches), so that file is skipped in CI-338b and its CI status is `NOT_RUN`.
 
 ## 1. Crosswalk per delivery
+
+### 1.0 Delta register since `898dcf69`
+
+Every item exists only on #338 (`implemented-on-#338`), none on `origin/main`. **CI-338b** is the job-level conclusion
+of run `50503188997` (per-test results not read); **author native** is described in section 0.
+
+| Item (delivery, commit) | Evidence path | CI-338b | Author native | Remaining |
+|---|---|---|---|---|
+| PUBLISH action builder (C-ANCHOR, `c295cda5`, `d821215b`) | `backend/src/gpu_marketplace/chain_relay/publish.py`, `backend/tests/test_publish_action.py`, `docs/development/handoffs/phase3/TV3_C_PUBLISH_BUILDER.md`; vector AD-008 (selector `0x29f774be`) | job PASS | `test_publish_action.py` 58 PASS; with settle, bind and `tests/anchoring` 208 PASS; `forge test --match-contract ResultAnchor` 29 PASS | Anchor obligation persistence (TV2), commitment inputs at publish time, signer lane (D1, D3); AD-008 vector metadata still says "PROPOSED, not frozen" (TV1 to confirm) |
+| PREFLIGHT calldata tests (C-PREFLIGHT, `a611188e`) | `contracts/test/PreflightSignedTxCalldata.t.sol`, `contracts/test/fixtures/signed-tx/positive_cases.json` (byte copy of the #294 vector), `C05B_TEST_MAP.md` | `Contracts Foundry...` job PASS | forge 1.10.1: 25 suites, 200 passed, 0 failed, 0 skipped (the new suite 10 passed); `check_abi`, `check_digests` ok | The fixture copy can drift from the `docs/` vector (not checked automatically); validator coverage R-2; static analysis; Anvil, relay, indexer |
+| Wallet adapter (C-WALLET, `2169b525`) | `frontend/src/api/wallet.ts`, `frontend/src/api/wallet.test.ts`, `docs/development/handoffs/phase3/TV3_C_WALLET_ADAPTER.md` | `Frontend tests...` job PASS | `wallet.test.ts` 30/30, `npm test` 319/319, typecheck and build PASS; red-first not strictly followed (reported) | Browser run with a test wallet NOT_RUN; route mounting and activation (TV1); E02D wiring (TV5) |
+| Reader pair version (C-COMPARE, `dde79dee`, `e968942f`) | `backend/src/gpu_marketplace/disputes/resolution_ports.py`, `backend/src/gpu_marketplace/repositories/protected_reader.py`, `backend/tests/disputes/test_protected_reader_postgres.py`, `test_protected_verdict.py` | job PASS; whether native cases ran against the CI disposable cluster not read | `tests/disputes` 187 PASS and `test_dispute_resolution_postgres.py` 85 PASS (W19, test-only schema); statements schema-qualified `public.` and the pair is the production contract (W22) | Real `signed_results.evidence_version` column and reader grants (TV2 `0031`), R291-03 |
+| Reader service and Manager client, hard deadline (C-COMPARE, `26f64196`, `637a608d`, `70054ab0`) | `backend/src/gpu_marketplace/disputes/reader_config.py`, `reader_wire.py`, `reader_service.py`, `reader_client.py`, `backend/src/gpu_marketplace/repositories/protected_reader_deadline.py`, `backend/tests/disputes/test_reader_service.py`, `test_protected_reader_deadline.py`, `test_protected_reader_service_postgres.py`, `TV3_C_COMPARE_READER_CONTRACT.md` (section 12) | job PASS (same caveat) | `tests/disputes` 429 PASS (reader pg 65, native end-to-end 18, deadline 8, service, wire and client unit 210); mutation check: a no-op cancel makes both cancellation tests fail | TLS, private network and published-port isolation (in-process ASGI only), real 0031 schema and ACL, latency, N and saturation numbers, Compose and secret provisioning (TV5), activation |
+| Reader parameters, deadline correction (this revision) | `docs/development/handoffs/phase3/TV3_C_COMPARE_READER_PARAMS.md` | not a test | not a test | Two connection acquisitions per verdict are now in the formula; all numbers PENDING_PARAMS; TV1 sets them after the measurements named in that document |
+| Faucet Anvil round trip (C-FAUCET, `0633a95b`) | `backend/tests/faucet/test_faucet_anvil_native.py` | file skipped in CI (the Anvil variable is not set); CI status `NOT_RUN` | with Anvil 1.10.1 and PostgreSQL 16: file 9 PASS and 1 strict XFAIL; `tests/faucet` 216 PASS, 1 XFAIL; without the environment 10 SKIPPED | Manager composition and loop, Indexer (rows written by the test owner), pinned 100e18 amount, finality depth (Anvil latest stands for finalized), Sepolia |
+| Finish caller proposal (C-FAUCET, `a8fde7bb`) | `docs/development/handoffs/phase3/TV3_C_FAUCET_FINISH_CALLER.md` | not a test | not a test | PROPOSED only, no code: TV1 decision on option A or B, schedule values, gas path owner, role checks, cap and lifetime source (D4, D6); TV2 read port for `RESERVED` claims |
+| **Defect: BIGINT `mint_amount`** (owner TV2, not fixed) | `backend/src/gpu_marketplace/repositories/faucet.py:160` (`PostgresFaucetStore.__init__`) bounds `mint_amount` by `MAX_BIGINT` (about 9.22e18) while the pinned claim amount is 100e18 (the column and `FaucetLimits` allow uint256), so no store can be built for the pinned deployment | n/a | the Anvil test scales both faucet amounts by 1/100 (same 1:5 ratio); the pinned case is a strict XFAIL that fails loudly once the bound is fixed | One-line bound fix, TV2, with its own review, before any pinned-amount activation |
 
 ### 1.1 C-TOKEN (C01B, C02A, C03B), L3
 
@@ -55,7 +88,7 @@ was run for this document. Nothing here is an acceptance, a landing approval or 
 | Shared EOA challenge, link, rebind proof (EIP-4361-style V1, recovery) | `backend/src/gpu_marketplace/chain_accounts/siwe_v1.py`, `backend/src/gpu_marketplace/chain_accounts/recovery_adapter.py`, `backend/tests/chain_accounts/test_siwe_v1.py`, `docs/architecture/phases/phase3-mvp/c-abi/vectors/siwe.json` | LANDED | PASS (job, CI-MAIN; per-test not read) |
 | Single use, domain, chain, account, expiry; atomic consume, version, replay, ownership | `backend/src/gpu_marketplace/chain_accounts/wallet_service.py`, `backend/tests/chain_accounts/test_wallet_service.py`, `backend/tests/test_wallet_service_postgres.py`, `backend/tests/test_wallet_store_postgres.py`, `backend/migrations/versions/0021_wallet_binding_schema.py` | LANDED | PASS (job, CI-MAIN; per-test not read) |
 | HTTP transport and router, limiter | `backend/src/gpu_marketplace/chain_accounts/wallet_router.py`, `wallet_transport.py`, `wallet_limiter.py` (same directory), `backend/tests/chain_accounts/test_wallet_router.py`, `test_wallet_transport.py`, `test_wallet_limiter.py`, `backend/tests/test_wallet_router_postgres.py` | LANDED, not mounted (TV1 A-COMP) | PASS (job, CI-MAIN; per-test not read) |
-| Frontend adapter | only `frontend/src/api/wallet.types.ts` (types). `grep` of `frontend/src` for `personal_sign`, `eth_requestAccounts`, `window.ethereum` finds only a comment in that types file | remaining | NOT_RUN |
+| Frontend adapter (injected EIP-1193 provider) | `frontend/src/api/wallet.ts`, `frontend/src/api/wallet.test.ts`, `docs/development/handoffs/phase3/TV3_C_WALLET_ADAPTER.md` (`window.ethereum` stays in the UI; EIP-6963 left to E02D) | implemented-on-#338 | PASS (CI-338b job `Frontend tests...`, per-test not read; author native: `wallet.test.ts` 30/30, `npm test` 319/319, typecheck and build). Browser run with a test wallet: NOT_RUN. Test bodies are built from the DTO types and the `siwe_v1` layout, not captured from a live server. |
 | Wallet identity against registry payee | none (C05B_TEST_MAP NOT_RUN) | remaining | NOT_RUN |
 | Domain, URI, statement, body limit, limiter numbers | PENDING_PARAMS | remaining (D5) | NOT_RUN |
 
@@ -67,9 +100,11 @@ was run for this document. Nothing here is an acceptance, a landing approval or 
 | Action persistence (reserve and enqueue atomic) | `backend/src/gpu_marketplace/repositories/faucet.py`, `backend/migrations/versions/0030_c_faucet_store.py`, `backend/tests/test_faucet_store_postgres.py`, `backend/tests/test_faucet_store_migration_postgres.py`, `backend/tests/test_faucet_service_store_native_postgres.py` | LANDED (TV2 store) | PASS (job, CI-MAIN; per-test not read) |
 | Claim finish over `FaucetStore.finish_claim` | `backend/src/gpu_marketplace/faucet/finish.py`, `backend/tests/faucet/test_finish.py` | LANDED | PASS (job, CI-MAIN; per-test not read) |
 | Only FAUCET_MINTER mints (contract level) | `contracts/test/PreflightCrossContract.t.sol` | LANDED | PASS (job, CI-MAIN) |
-| Which Manager process calls `finish`, retry schedule for `STILL_OPEN` | none | remaining (D6) | NOT_RUN |
-| Anvil mint round trip (reserve, relay, `mintClaim`, finish) | none; FS-15/16 are NOT_RUN in `docs/architecture/phases/phase3-mvp/handoff/TV3.md` | remaining | NOT_RUN |
-| Separate gas path | declared outside C-FAUCET (decision D2 of DEC-P3-CFAUCET-SERVICE-01 in `handoff/TV3.md`); no owner; no code | remaining (D4) | NOT_RUN |
+| Which Manager process calls `finish`, retry schedule for `STILL_OPEN` | proposal only: `docs/development/handoffs/phase3/TV3_C_FAUCET_FINISH_CALLER.md` (option A, tail of the RELAYER cycle, proposed; option B, a new group; all numbers PENDING_PARAMS; no code). TV1 has not chosen. | remaining (D6; proposal on #338) | NOT_RUN |
+| Anvil mint round trip (reserve, relay, `mintClaim`, finish) | `backend/tests/faucet/test_faucet_anvil_native.py` (replay, cooldown race, cap race, FAUCET_MINTER-only, lost send answer, unsent attempt, lost finish commit, `STILL_OPEN`); FS-15/16 in `docs/architecture/phases/phase3-mvp/handoff/TV3.md` were NOT_RUN before this file | implemented-on-#338 | CI: NOT_RUN (the file skips without `GPU_MARKETPLACE_ANVIL_BINARY`, which the workflow does not set). Author native: 9 PASS and 1 strict XFAIL with Anvil 1.10.1 and PostgreSQL 16, amounts scaled by 1/100. Not covered: Manager composition and loop, Indexer, pinned 100e18, finality, Sepolia. |
+| Pinned claim amount (100e18) accepted by `PostgresFaucetStore` | `backend/src/gpu_marketplace/repositories/faucet.py:160` bounds `mint_amount` by BIGINT; strict XFAIL `test_0` in the Anvil test | remaining (defect, owner TV2, not fixed) | NOT_RUN (the XFAIL is the recorded failure, author native) |
+| `RESERVED` claim list for the finish sweep | `FaucetStore` has no such read port (`TV3_C_FAUCET_FINISH_CALLER.md` section 3.1) | remaining (TV2 port decision) | NOT_RUN |
+| Separate gas path | declared outside C-FAUCET (decision D2 of DEC-P3-CFAUCET-SERVICE-01 in `handoff/TV3.md`); no owner; no code; the finish-caller proposal (section 9) asks TV1 to name an owner | remaining (D4) | NOT_RUN |
 | HTTP route for a claim; runtime role isolation of the FAUCET_MINTER key | none | remaining | NOT_RUN |
 | Daily cap, lifetime | PENDING_PARAMS | remaining (D5, D6) | NOT_RUN |
 
@@ -98,7 +133,7 @@ was run for this document. Nothing here is an acceptance, a landing approval or 
 | ResultAnchor immutable binding, duplicate handling (INV-09) | `contracts/src/ResultAnchor.sol`, `contracts/test/ResultAnchor.t.sol`, `contracts/test/ResultAnchor.invariant.t.sol` | LANDED | PASS (job, CI-MAIN) |
 | Separate action kind and role | `ActionKind.PUBLISH`, `ANCHOR_PUBLISHER` in `backend/src/gpu_marketplace/chain_relay/ports.py` and `relay.py`; anchoring independent of settlement in `contracts/test/PreflightCrossContract.t.sol` | LANDED | PASS (job, CI-MAIN) |
 | Anchor obligation decision (pure) | `settlement/policy.py` (`anchor_obligation_required`) | LANDED | PASS (job, CI-MAIN; per-test not read) |
-| `PUBLISH` action builder and digest vectors | none; `grep` of `backend/src` finds only the selector name in `relay.py` and `ports.py` | remaining | NOT_RUN |
+| `PUBLISH` action builder and digest vectors | `backend/src/gpu_marketplace/chain_relay/publish.py` (`publish_action_digest`, `publish_action`), `backend/tests/test_publish_action.py`, `docs/development/handoffs/phase3/TV3_C_PUBLISH_BUILDER.md`; vector AD-008 and negatives AD-N038..N043 run through the real `ResultAnchor` in `ResultAnchorVectorsTest` | implemented-on-#338 | PASS (CI-338b jobs `Backend and PostgreSQL tests (1..4)` and `Contracts Foundry...`, per-test not read; author native: 58 PASS, 208 PASS with settle, bind and `tests/anchoring`, `forge test --match-contract ResultAnchor` 29 PASS). AD-008 metadata still reads "PROPOSED, not frozen": TV1 to confirm. |
 | Anchor obligation persistence separate from settlement | none; `backend/migrations/versions/0027_settlement_obligation.py` has no anchor reference (audit reading) | remaining (TV2) | NOT_RUN |
 | Source of commitment inputs at publish time; separate signer or lane | none; custody pending | remaining (D1, D3) | NOT_RUN |
 | Publish and readback on Anvil; no raw receipt or internal id in calldata or events | none | remaining | NOT_RUN |
@@ -109,7 +144,8 @@ was run for this document. Nothing here is an acceptance, a landing approval or 
 |---|---|---|---|
 | Narrow comparison rule `c04a-1`, ports, fail-closed default provider | `backend/src/gpu_marketplace/disputes/comparison.py`, `comparison_ports.py`, `resolution_ports.py`, `verdict_provider.py` (same directory), `backend/tests/disputes/test_comparison.py`, `test_protected_verdict.py`, `test_verdict_provider.py` | LANDED (in-memory inputs only) | PASS (job, CI-MAIN; per-test not read) |
 | Handoff and authority seam | `docs/development/handoffs/phase3/TV3_C_COMPARE_SEAM.md` | LANDED | not a test |
-| Protected reader provider with isolation tests | `backend/src/gpu_marketplace/repositories/protected_reader.py`, `backend/tests/disputes/test_protected_reader_postgres.py` | implemented-on-#338 | PASS at job level for CI-338; whether the native cases ran with a real protected-reader role was not read. Remaining: no `evidence_version` column or reader role was found in `backend/migrations`; TV1 holds the SQL/ACL as G3 HOLD (comment 7866247415). |
+| Protected reader provider with isolation tests, pair evidence version, schema-qualified statements | `backend/src/gpu_marketplace/repositories/protected_reader.py` (`ACQUISITIONS_PER_VERDICT = 2`), `backend/src/gpu_marketplace/disputes/resolution_ports.py`, `backend/tests/disputes/test_protected_reader_postgres.py` | implemented-on-#338 | PASS at job level for CI-338b; whether the native cases ran against a real protected-reader role was not read, and the test-only schema is not the real one. Author native: `tests/disputes` 429 PASS on the test-only schema and roles. The pair is the production contract (DEC-P3-CCOMPARE-READER-G3-02); a single version is compatibility and test-only. Remaining: no `evidence_version` column or reader role in `backend/migrations`; SQL/ACL stays G3 HOLD except the two scoped grants of section 1.9. |
+| Isolated Protected Evidence Reader service, Manager client, typed budget, hard deadline with cancellation | `backend/src/gpu_marketplace/disputes/reader_service.py`, `reader_client.py`, `reader_wire.py`, `reader_config.py`, `backend/src/gpu_marketplace/repositories/protected_reader_deadline.py`, tests `test_reader_service.py`, `test_protected_reader_deadline.py`, `test_protected_reader_service_postgres.py`, contract `TV3_C_COMPARE_READER_CONTRACT.md` section 12 | implemented-on-#338 (no caller, no listener, no Compose unit) | PASS at job level for CI-338b; author native as above (mutation check included). NOT_RUN: TLS, private network and published-port isolation, real 0031, latency, N and saturation numbers, Compose and secrets (TV5), activation. All numbers are PENDING_PARAMS; the deadline formula is corrected in `TV3_C_COMPARE_READER_PARAMS.md` section 1.1 (two connection acquisitions per verdict). |
 | Real protected source, reader role, `evidence_version`, resolver lock-time recheck | TV2 migration `0031` proposal not on main or here | remaining (TV2, G3) | NOT_RUN |
 | Original receipt immutable (`signed_results` BEFORE UPDATE guard) | design selected by TV1 (Q3), no DDL | remaining (TV2, G3) | NOT_RUN |
 | R291-03 against real PostgreSQL, ACL negative (Manager and API cannot read reference or seed), resolve vs evidence-change race | none | remaining | NOT_RUN |
@@ -123,16 +159,18 @@ was run for this document. Nothing here is an acceptance, a landing approval or 
 | Vectors against the manifest-bound validator | `backend/tests/test_relay_manifest_binding.py` (see section 3: one representative case per N, not all 313) | LANDED | PASS (job, CI-MAIN; per-test not read) |
 | Cross-contract negative roles, pause scope, exits, redeploy isolation | `contracts/test/PreflightCrossContract.t.sol`, `contracts/test/JobEscrowDrain.t.sol`, map in `docs/architecture/phases/phase3-mvp/c-preflight/C05B_TEST_MAP.md` | LANDED | PASS (job, CI-MAIN) |
 | Golden vectors for BIND | `backend/tests/test_bind_action.py` | LANDED | PASS (job, CI-MAIN; per-test not read) |
-| Golden vectors for SETTLE | `backend/tests/test_settle_action.py` | implemented-on-#338 | job-level PASS for CI-338 only |
-| Calldata of the #294 positive cases executed on the contracts | blocked: `contracts/foundry.toml` `fs_permissions` allows read of `./test/fixtures` only, the vectors are under `docs/` | remaining | NOT_RUN |
-| PUBLISH digest vectors, settlement builder against `settle` on a chain | PUBLISH builder absent; SETTLE not executed on a chain | remaining | NOT_RUN |
+| Golden vectors for SETTLE | `backend/tests/test_settle_action.py` | implemented-on-#338 | job-level PASS for CI-338 and CI-338b |
+| Calldata of the #294 positive cases executed on the contracts | `contracts/test/PreflightSignedTxCalldata.t.sol` runs PV-001..PV-009 on the real contracts (digest equals stored, state effect, SETTLE PAY and REFUND, negative roles, replay); the vector is a byte copy under `contracts/test/fixtures/signed-tx/` because `fs_permissions` allows `./test/fixtures` only | implemented-on-#338 | PASS (CI-338b job `Contracts Foundry...`; author native: forge 1.10.1, 25 suites, 200 passed, new suite 10 passed). The copy is not checked against the `docs/` vector automatically. |
+| PUBLISH digest vectors | AD-008 through `ResultAnchorVectorsTest` and `publish.py` tests (section 1.5) | implemented-on-#338 | PASS as in section 1.5 |
+| SETTLE and PUBLISH builder output through Relay, Indexer and a chain | none | remaining | NOT_RUN |
 | Quote from price, snapshot and API quote signer (D-QUOTE) | none | remaining (TV4, D1) | NOT_RUN |
 | Finality, reorg, unknown outcome, readback; drain steps 1, 3, 6, 7 | none (relay, indexer, operations) | remaining | NOT_RUN |
 | Static analysis; fuzz calibration ownership | none approved | remaining (D9) | NOT_RUN |
 
-`C05B_TEST_MAP.md` still lists "Settlement builder against `settle`" and "Signed-transaction negatives N-01..N-23 ...
-against a validator" as NOT_RUN. Its first row is out of date (the validator test exists on main); updating that file is
-outside this documentation-only change and is left to the C-PREFLIGHT commit group.
+`C05B_TEST_MAP.md` on #338 (commit `a611188e`) removes the calldata row from NOT_RUN and adds the command and counts;
+its other rows stay NOT_RUN (static analysis, Anvil, relay, indexer, wallet identity, D-QUOTE, custody, drain steps 1, 3,
+6 and 7). Its "Signed-transaction negatives N-01..N-23 ... against a validator" row was not changed by that commit and
+is still out of date (the validator test exists on main); this documentation-only change does not edit that file.
 
 ### 1.8 C-ACC (C05C), L1*
 
@@ -140,10 +178,29 @@ outside this documentation-only change and is left to the C-PREFLIGHT commit gro
 |---|---|---|---|
 | Integrated API, Manager, relay, Anvil, indexer with real roles | pieces only, none owned by TV3: `backend/tests/test_b_acc_native_acceptance_postgres.py` (TV2 B-ACC, native PostgreSQL), `contracts/tools/verify_a02a_anvil.mjs` (TV1 A-RPC, disposable Anvil) | remaining | NOT_RUN |
 | Signer, capability, ACL isolation across processes | none for TV3 | remaining | NOT_RUN |
+| Delta since `898dcf69` and TV1 decisions received | sections 1.0 and 1.9 of this document | documentation | not a test |
 | Dependency, license, secret disposition | section 2 of this document | partial; gaps OPEN | not a test |
 | Relay validation security disposition | section 3 of this document | partial (agent-assisted); human review OPEN | not a test |
 | Conservation, reorg, replay on actual stack | none | remaining | NOT_RUN |
 | Approved Sepolia evidence | none; needs separate approved scope | remaining | NOT_RUN |
+
+### 1.9 TV1 decisions received (read from GitHub comments, read-only)
+
+All by TV1 (`thangSy221105`). Each is a scoped design or ownership disposition: **none authorizes a migration, a login, a
+production parameter, an activation, a merge or a delivery acceptance.**
+
+| Decision (comment) | Thread | What it settles for TV3 | What stays open |
+|---|---|---|---|
+| DEC-P3-CCOMPARE-READER-G3-02 (`7868290745`) | #189 | Accepts the explicit reader column list and the two-UUID `EvidenceVersion` (reference, receipt); a single version is compatibility and test-only. Scoped G3 for two inert grants only (CONNECT on the application database and USAGE on schema `public` for `gpm_evidence_reader`), owner TV2. Schema-qualified queries and a login `search_path` of `pg_catalog`. Dedicated isolated process and private Compose unit (TV5 composes); IPC **option B**, authenticated internal HTTP on a private network, no published port, direction-specific secret, TLS where a trust boundary is crossed. Approves the subject-bound verdict response. Requires the deadline to be recalculated (two acquisitions), a real hard deadline and bounded cleanup, states that a concurrency cap is not a rate limit, requires ADR-005 to be reconciled explicitly, measurement on the real 0031 schema and private IPC, and the DB budget coordinated with TV2 and TV5. | All numbers PENDING_PARAMS; no login, membership, credential or live grant; real pair recheck and R291-03; no merge, G4 or acceptance. The deadline correction is made in `TV3_C_COMPARE_READER_PARAMS.md` (this revision). |
+| DEC-P3-DCATALOG-FRESHNESS-01 (`7868708595`) | PR #330 | Approves the freshness design shape: one registry-stream evidence-age bound shared by catalog, quote and admission, from `indexer_stream_verifications.verified_at` written and compared on the primary DB clock (`verified_at <= now`, age strictly below the bound; at the bound, future time, missing config, mismatch, quarantine, stale evidence or unavailable capability gives UNKNOWN); TV3 owns the measurement and proposal. | Numeric bound, k and DB allowance PENDING_PARAMS; the cycle formula is not yet a proven worst case (bounded operation counts, retries, lock and pool waits, cancellation needed); runtime stays UNKNOWN until approved. The W20 proposal draft is outside the repository and not posted. |
+| DEC-P3-TV3-FINAL-REVIEW-01 (`7868725647`) | PR #338 | Reviewer ownership: TV1 final architecture, security, landing and acceptance; TV2 reader and pair contract, 0031 and ACLs, R291-03; TV4 catalog readiness and freshness; TV5 SETTLE, PUBLISH, wallet, faucet, reader IPC and composition. Lists the TV3 remaining scope (faucet caller and gas path with the Anvil round trip, anchor obligation persistence, reader and IPC, C-ACC integrated tests, freshness contribution, static-analysis and security gates, remaining crosswalk items). #338 stays Draft. | Reviewer assignments are not approvals; formal review requests wait for TV3's report and TV1's readiness. For an unapproved tool or parameter TV3 must report the exact missing gate. |
+| DEC-P3-CATALOG-READINESS-01 (`7866576505`) | PR #330 | TV3 owns the freshness proposal; no registration row is NOT_READY unless authoritative absence is established against the manifest-pinned registry on a fresh non-quarantined projection, otherwise UNKNOWN; unreadable quarantine is UNKNOWN; no additional API grant; a set-based projection with no N+1 and no stream locks. | Production parameter values, new ACL, activation and D-CATALOG acceptance. |
+
+Earlier decisions the above rest on, listed only so they are not lost: DEC-P3-FINAL-DEPENDENCIES-01 (`7864150831`),
+`7866247415` (0031 design confirmed, SQL/ACL G3 HOLD), DEC-P3-CCOMPARE-READER-01 (`7866577102`),
+DEC-P3-BDIS-0031-DESIGN-01 (`7867026526`) and DEC-P3-TV2-FINAL-G3-02 (`7867353195`). Note: the "D1, D2, D3" inside
+`7867026526` are the 0031 design decisions (downgrade, independent identities, restore runbook), **not** the D1..D3 of
+section 4.3.
 
 ## 2. C-ACC dependency, license and secret disposition
 
@@ -280,7 +337,7 @@ Findings are by reading. Severity is my suggestion for the owner; I did not repr
 | R-7 | P2 | `chain_id` upper bounds, nonce upper bound and gas limit upper bound are not range-checked beyond "positive int" and RLP integer shape; RLP integers of any width are accepted by `_int` | Defensive only; a node would reject them. I did not check that. | optional |
 | R-8 | P2 | P11 (non-`UNRESOLVED` stored attempt), P14 (generic exception wrapping) and P15 have no dedicated test found in the file. | | add tests |
 | R-10 | P2 | The test module imports private names (`_ACTION_CONTRACT`, `_ROLE_CONTRACT`, `_keccak`, `_rlp_decode`, `_rlp_encode`) | A rename of private helpers breaks the test; not a safety defect | none |
-| R-11 | NOTE | The #294 positive calldata has never been executed on the contracts (`fs_permissions` allows only `./test/fixtures`; the vectors are under `docs/`). `C05B_TEST_MAP.md` lists this as NOT_RUN | The binding between vectors and the compiled contracts rests on digest and ABI checks only | C-PREFLIGHT commit group |
+| R-11 | NOTE (updated W23) | At the first revision the #294 positive calldata had never been executed on the contracts. On #338 `PreflightSignedTxCalldata.t.sol` now runs it (author native 200 forge tests passed; CI-338b job PASS); the fixture is a copy of the `docs/` vector, not an `fs_permissions` change | The binding between vectors and the compiled contracts rests on digest and ABI checks only | C-PREFLIGHT commit group |
 | R-12 | NOTE | No replay-protection beyond nonce and `UNRESOLVED` state is in this module by design; send ordering, `authorize_send` comparison, and persisted-bytes equality belong to `relay.py` and are outside this note | | out of scope here |
 
 ### 3.3 Disposition
@@ -299,11 +356,11 @@ Findings are by reading. Severity is my suggestion for the owner; I did not repr
 | Delivery | Main risk | Rollback |
 |---|---|---|
 | C-TOKEN, C-ANCHOR (contracts) | no static analysis; deployment manifest and custody missing; contracts are frozen-ABI so any change is a new deployment | contracts are unwired; reverting a docs or test commit has no runtime effect; a bad deployment is handled by a new `deploymentId` (ROLES_DEPLOYMENT section 3), not by editing |
-| C-WALLET | frontend adapter absent; router unmounted; per-process limiter | nothing is active; no rollback needed |
-| C-FAUCET | no finish caller, no gas path, daily cap PENDING_PARAMS | store and service are inert; revert the commit group; migration `0030` follows the TV2 migration rules (not changed here) |
+| C-WALLET | the adapter exists only on #338 and has no UI caller; router unmounted; per-process limiter; no browser run | nothing is active; reverting the adapter files has no runtime effect |
+| C-FAUCET | no finish caller, no gas path, daily cap PENDING_PARAMS; the BIGINT `mint_amount` bound blocks the pinned amount (TV2); the Anvil test runs on scaled amounts and is skipped in CI | store and service are inert; the Anvil test and the proposal document are additive (revert the two commits); migration `0030` follows the TV2 migration rules (not changed here) |
 | C-ESCROW | SETTLE builder not on main; late-abort wording unconfirmed; conservation unproven on a real stack | `settle.py` is a pure module with no caller on main; reverting its merge has no data effect |
-| C-COMPARE | no protected source; resolver stays fail-closed (`CAPABILITY_UNAVAILABLE`); TV2 `0031` and G3 pending | keep the default provider; do not apply any reader role; `protected_reader.py` is unwired |
-| C-PREFLIGHT | validator coverage 23 of 313 (R-2); #294 calldata not executed; PUBLISH builder absent | test-only additions; reverting loses evidence, not behavior |
+| C-COMPARE | no protected source; resolver stays fail-closed (`CAPABILITY_UNAVAILABLE`); TV2 `0031` and G3 pending; the reader service has no caller, no listener and no Compose unit; every numeric parameter is PENDING_PARAMS | keep the default provider; do not apply any reader role; `protected_reader.py`, `protected_reader_deadline.py` and `reader_*.py` are unwired; reverting the merge commits removes them with no data effect |
+| C-PREFLIGHT | validator coverage 23 of 313 (R-2); the #294 calldata test uses a copy of the vector that can drift; SETTLE and PUBLISH not run through Relay and a chain | test-only additions; reverting loses evidence, not behavior |
 | C-ACC | integrated suite cannot exist before A-COMP, B-SETTLE, E-INTENT, E-JOB; licenses and scans OPEN | documentation only |
 
 Cross-cutting: this document makes no claim of acceptance. Any L3 acceptance still needs the two-reviewer path in
@@ -313,30 +370,35 @@ Cross-cutting: this document makes no claim of acceptance. Any L3 acceptance sti
 
 1. #338 dependency content in this order: `chain_relay/settle.py` plus tests plus its handoff (consumers TV2 B-SETTLE, TV5
    E-JOB/E-INTENT, TV1 A-RUN ordinary-merge the same commits), then `repositories/protected_reader.py` and its test only after TV2's `0031` G3 decision (it has no consumer until then).
-2. PUBLISH builder with golden vectors (C-ANCHOR), same pattern as `bind.py` and `settle.py`.
-3. C-PREFLIGHT run-through: full `forge test` on the final head, #294 calldata on the contracts (needs a permitted fixture path), settle and publish cases, validator coverage per R-2, update of `C05B_TEST_MAP.md`.
-4. C-WALLET frontend adapter (injected EIP-1193 provider) for TV5 E-UI.
-5. C-FAUCET Anvil round trip once D6 is answered.
+2. PUBLISH builder with golden vectors (C-ANCHOR), same pattern as `bind.py` and `settle.py` (implemented on #338).
+3. C-PREFLIGHT: the #294 calldata test is on #338; still to do: full `forge test` on the exact final head, validator coverage per R-2, settle and publish through Relay and a chain, the stale validator row of `C05B_TEST_MAP.md`.
+4. C-WALLET frontend adapter (injected EIP-1193 provider) for TV5 E-UI (implemented on #338).
+5. C-FAUCET: the Anvil round trip is on #338 (scaled amounts); the pinned amount needs the TV2 bound fix and the finish caller needs the D6 decision. The reader service and client (C-COMPARE) land only after TV2's `0031` and TV5's composition are accepted, together with the pair-contract reader.
 6. This crosswalk and its dispositions to TV1 for the C-TOKEN, C-ANCHOR, C-ESCROW acceptance check.
 7. C-ACC integrated suite last, after A-COMP, B-SETTLE, E-INTENT, E-JOB land (TV5 is final system integration lead per DEC-P3-FINAL-INTEGRATION-01).
 
 ### 4.3 Open decisions D1..D9 (copied from the TV3 final audit, section 3, with status)
 
-Status basis: issue #189 comments read with `gh` (read-only) up to the last one seen, 2026-12-19 11:41 UTC. I found no TV1
-answer to D1-D6, D8, D9. TV1 comment 7864150831 (DEC-P3-FINAL-DEPENDENCIES-01) selects the D7 design; comment 7866247415
-keeps SQL/ACL on G3 HOLD.
+Status basis (W23): comments read with `gh api` (read-only): issue #189 (290 comments, last 2026-12-19 15:45 UTC), PR
+#330 (13, last 14:22 UTC) and PR #338 (6, last 16:45 UTC). **Of D1..D9 TV1 has answered one, D7, and only in part**
+(design selected, two scoped grants approved, IPC option B approved; executable SQL/ACL, logins and activation still
+HOLD). D1-D6, D8 and D9 have no TV1 answer. TV1 did assign the C-FAUCET caller and gas-path work and the static-analysis
+and security gates to TV3 (7868725647) and told TV3 to report the exact missing gate for any unapproved tool or
+parameter; that is not a decision on D4, D6 or D9. D5 is touched only by DEC-P3-DCATALOG-FRESHNESS-01 (design shape of the
+registry evidence-age bound, no number). Basis of the first revision: #189 up to 11:41 UTC, with 7864150831 selecting the
+D7 design and 7866247415 keeping SQL/ACL on G3 HOLD.
 
 | ID | Topic | Exact question (audit text) | Status |
 |---|---|---|---|
-| D1 | Custody and rotation | Who holds, and under which custody (HSM, file, secret store), each of: quote signer, FAUCET_MINTER, REGISTRAR, BINDER, SETTLEMENT and ANCHOR_PUBLISHER keys? What is the rotation interval and the procedure when the quote signer rotates while quotes are unexpired (the contract keeps retired signers retired)? Is any role allowed to share a key or lane with another? | OPEN |
-| D2 | Chain identity | Which `chain_id`, `deploymentId`, contract addresses and block-explorer manifest are the single source for the Anvil profile, and who produces the deployment manifest that the relay, the wallet challenge `chain_id` and the quote domain all read? May the wallet challenge be bound to the same manifest value, with no separate configuration? | OPEN |
-| D3 | Role separation | Confirm in `ROLES_DEPLOYMENT.md` terms: separate keys and separate relay lanes for the six service roles, and DEFAULT_ADMIN and PAUSER held by a different holder than any service key. Who holds the `JobEscrow` admin and pauser, and may the faucet signer be the same machine as the settlement signer? | OPEN (the binding already refuses a shared holder or lane per role; custody and admin holders undecided) |
-| D4 | Fee and gas | Which account funds gas for the relay and for each lane on Anvil/Sepolia, what is the gas-price and gas-limit policy and the replacement-fee bump, and who owns the separate faucet gas path declared outside C-FAUCET (decision D2 in `handoff/TV3.md`)? | OPEN |
-| D5 | Freshness parameters | Values or owners for: chain-time freshness bound for `chain_time` in the faucet, quote TTL and registry pin freshness, finality depth for BIND/SETTLE/PUBLISH, and wallet challenge lifetime, body limit and rate-limit numbers (all PP). | OPEN (PENDING_PARAMS) |
-| D6 | Faucet finish caller | Which Manager process calls `ClaimFinisher.finish`, and what is the retry schedule for a `STILL_OPEN` claim? Daily cap and claim lifetime values? | OPEN |
-| D7 | C-COMPARE authority | Is a dedicated protected-reader database identity with column SELECT only on `simulation_references`, `signed_results`, `disputes`, plus a database-maintained `evidence_version`, accepted as the capability (TV2 proposal 7811377723)? If not, is resolution to stay deferred for the MVP release? | DESIGN SELECTED by TV1 (option A, narrow Manager `SELECT(job_id, evidence_version)`, isolated NOLOGIN reader group); executable SQL/ACL is G3 HOLD; TV2 `0031` packet and TV3 provider contract pending |
-| D8 | Late abort | Is a no-Job abort that ends in `settle` with the REFUND decision the intended meaning of "late abort" in C-ESCROW, with no separate contract function? | OPEN |
-| D9 | Static analysis | Which static-analysis tool and version, if any, is approved for C-PREFLIGHT, and is the fuzz calibration part of C05B or A07B? | OPEN |
+| D1 | Custody and rotation | Who holds, and under which custody (HSM, file, secret store), each of: quote signer, FAUCET_MINTER, REGISTRAR, BINDER, SETTLEMENT and ANCHOR_PUBLISHER keys? What is the rotation interval and the procedure when the quote signer rotates while quotes are unexpired (the contract keeps retired signers retired)? Is any role allowed to share a key or lane with another? | OPEN (no TV1 answer) |
+| D2 | Chain identity | Which `chain_id`, `deploymentId`, contract addresses and block-explorer manifest are the single source for the Anvil profile, and who produces the deployment manifest that the relay, the wallet challenge `chain_id` and the quote domain all read? May the wallet challenge be bound to the same manifest value, with no separate configuration? | OPEN (no TV1 answer) |
+| D3 | Role separation | Confirm in `ROLES_DEPLOYMENT.md` terms: separate keys and separate relay lanes for the six service roles, and DEFAULT_ADMIN and PAUSER held by a different holder than any service key. Who holds the `JobEscrow` admin and pauser, and may the faucet signer be the same machine as the settlement signer? | OPEN (no TV1 answer; the binding already refuses a shared holder or lane per role; custody and admin holders undecided) |
+| D4 | Fee and gas | Which account funds gas for the relay and for each lane on Anvil/Sepolia, what is the gas-price and gas-limit policy and the replacement-fee bump, and who owns the separate faucet gas path declared outside C-FAUCET (decision D2 in `handoff/TV3.md`)? | OPEN (no TV1 answer; `TV3_C_FAUCET_FINISH_CALLER.md` section 9 asks for an owner) |
+| D5 | Freshness parameters | Values or owners for: chain-time freshness bound for `chain_time` in the faucet, quote TTL and registry pin freshness, finality depth for BIND/SETTLE/PUBLISH, and wallet challenge lifetime, body limit and rate-limit numbers (all PP). | OPEN (PENDING_PARAMS). Partial: the design shape of the registry evidence-age bound is approved (DEC-P3-DCATALOG-FRESHNESS-01), no number; the other items have no answer |
+| D6 | Faucet finish caller | Which Manager process calls `ClaimFinisher.finish`, and what is the retry schedule for a `STILL_OPEN` claim? Daily cap and claim lifetime values? | OPEN (no TV1 answer; proposal in `TV3_C_FAUCET_FINISH_CALLER.md`, option A proposed, all numbers PENDING_PARAMS) |
+| D7 | C-COMPARE authority | Is a dedicated protected-reader database identity with column SELECT only on `simulation_references`, `signed_results`, `disputes`, plus a database-maintained `evidence_version`, accepted as the capability (TV2 proposal 7811377723)? If not, is resolution to stay deferred for the MVP release? | ANSWERED IN PART by TV1: design selected (option A, narrow Manager `SELECT(job_id, evidence_version)`, isolated NOLOGIN reader group); DEC-P3-CCOMPARE-READER-G3-02 (7868290745) accepts the column list and the pair `EvidenceVersion`, approves two scoped inert grants (CONNECT on the database, USAGE on schema `public`) for `gpm_evidence_reader`, and selects IPC option B with an isolated process (TV5 composes). Still open: executable 0031 SQL/ACL (TV2 packet, G3 HOLD), any login or membership, the real pair recheck and R291-03, parameters, activation |
+| D8 | Late abort | Is a no-Job abort that ends in `settle` with the REFUND decision the intended meaning of "late abort" in C-ESCROW, with no separate contract function? | OPEN (no TV1 answer) |
+| D9 | Static analysis | Which static-analysis tool and version, if any, is approved for C-PREFLIGHT, and is the fuzz calibration part of C05B or A07B? | OPEN (no TV1 answer; TV1 told TV3 to report the exact missing tool and version, none approved) |
 
 New questions raised by this document (not part of D1..D9): R-1 (where the BIND/SETTLE/PUBLISH obligation match is
 enforced), R-3 (who verifies on-chain role holding before a manifest binding exists), G-LIC-1..3 and G-DEP-1 (license and
@@ -344,9 +406,10 @@ dependency dispositions).
 
 ## 5. What was not done
 
-- No test, build, audit, scanner, Foundry or Anvil command was run for this document. All "PASS" entries are CI job
-  conclusions read from GitHub for the two runs named in section 0.
+- No test, build, audit, scanner, Foundry or Anvil command was run for this document or for its W23 revision. All "PASS"
+  entries are either CI job conclusions read from GitHub for the runs named in section 0, or results labelled "author
+  native" copied from the W14..W22 reports.
 - Per-test results, JUnit artifacts and CI log text were not read.
 - No source, test, migration, vector, ABI, workflow or lock file was changed.
-- Absence of the wallet adapter and of a `PUBLISH` builder rests on file listings and `grep` over `frontend/src` and
-  `backend/src` in this tree, not on a build.
+- The W23 revision checked file paths with `git ls-files` and issue comments with `gh api` (read-only); it did not read
+  per-test CI results, JUnit artifacts or CI logs, and did not re-run any author-native result.
