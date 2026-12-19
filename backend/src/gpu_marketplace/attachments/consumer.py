@@ -20,6 +20,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import is_dataclass
 from enum import StrEnum
+from hashlib import sha256
 from uuid import UUID
 
 from gpu_marketplace.storage.ports import (
@@ -167,6 +168,7 @@ class AttachmentConsumer:
                 raise AttachmentConsumerError(
                     AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
                 )
+            _validate_replayed_upload_content(chunks, request)
             result = self._finalize_upload_result(
                 principal=principal,
                 reservation_id=reservation_id,
@@ -674,6 +676,30 @@ def _validated_chunks(chunks: Iterable[bytes]) -> Iterable[bytes]:
                 AttachmentConsumerErrorCode.INVALID_ATTACHMENT
             )
         yield chunk
+
+
+def _validate_replayed_upload_content(
+    chunks: Iterable[bytes], request: ReserveUpload
+) -> None:
+    """Require the complete retry body to match its immutable declared identity."""
+    digest = sha256()
+    size = 0
+    try:
+        for chunk in _validated_chunks(chunks):
+            size += len(chunk)
+            if size > request.size_bytes:
+                raise AttachmentConsumerError(
+                    AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+                )
+            digest.update(chunk)
+    except AttachmentConsumerError:
+        raise
+    except Exception:  # noqa: BLE001 -- redact request stream failures.
+        raise AttachmentStoreFailure(
+            operation=AttachmentStoreOperation.UPLOAD, code=None
+        ) from None
+    if size != request.size_bytes or digest.hexdigest() != request.sha256:
+        raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
 
 
 def _close_download_source(source: object, *, suppress: bool = False) -> None:

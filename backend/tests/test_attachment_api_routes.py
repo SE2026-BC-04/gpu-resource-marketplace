@@ -5,7 +5,7 @@ import json
 import tempfile
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from threading import Event
 from time import monotonic
@@ -30,7 +30,11 @@ from gpu_marketplace.storage.ports import (
     ArtifactPurpose,
     ArtifactState,
     AttachmentRef,
+    FinalizeDisposition,
+    FinalizeResult,
     ObjectManifest,
+    ReserveUpload,
+    UploadReservation,
 )
 from gpu_marketplace.storage.s3_store import S3ObjectStore
 
@@ -39,6 +43,7 @@ _OBJECT = UUID("2a222222-2222-4222-8222-222222222222")
 _BODY = b"attachment-content"
 _SHA256 = sha256(_BODY).hexdigest()
 _CREATED = datetime(2026, 12, 16, 8, 9, 10, tzinfo=UTC)
+_UPLOAD_MAX_BYTES = 1024
 
 
 class MemoryArtifactStore:
@@ -89,6 +94,83 @@ class MemoryArtifactStore:
         return self.delete_state
 
 
+class UploadMemoryArtifactStore(MemoryArtifactStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reservations: dict[tuple[UUID, str], tuple[ReserveUpload, UploadReservation]] = {}
+        self.requests: dict[UUID, ReserveUpload] = {}
+        self.staged: dict[UUID, bytes] = {}
+        self.reserve_calls = 0
+        self.upload_calls = 0
+        self.finalize_calls = 0
+        self.unknown_finalize_once = False
+
+    def reserve_upload(self, *, principal, request: ReserveUpload) -> UploadReservation:
+        self.reserve_calls = getattr(self, "reserve_calls", 0) + 1
+        key = (principal.user_id, request.request_key)
+        prior = self.reservations.get(key)
+        if prior is not None:
+            old_request, reservation = prior
+            if old_request != request:
+                raise ArtifactError(ArtifactErrorCode.IDEMPOTENCY_CONFLICT)
+            return reservation
+        reservation = UploadReservation(uuid4(), uuid4(), datetime.now(UTC) + timedelta(minutes=1))
+        self.reservations[key] = (request, reservation)
+        self.requests[reservation.reservation_id] = request
+        return reservation
+
+    def get_manifest(self, *, principal, object_id: UUID) -> ObjectManifest:
+        self.get_calls += 1
+        manifest = self.manifests.get(object_id)
+        if manifest is not None and manifest.owner_id == principal.user_id:
+            return manifest
+        if any(
+            owner == principal.user_id and reservation.object_id == object_id
+            for (owner, _), (_, reservation) in self.reservations.items()
+        ):
+            raise ArtifactError(ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
+        raise ArtifactError(ArtifactErrorCode.OBJECT_NOT_FOUND)
+
+    def upload(self, *, principal, reservation_id: UUID, chunks) -> None:
+        self.upload_calls += 1
+        content = b"".join(chunks)
+        request = self.requests[reservation_id]
+        if (
+            len(content) != request.size_bytes
+            or sha256(content).hexdigest() != request.sha256
+        ):
+            raise ArtifactError(ArtifactErrorCode.DIGEST_MISMATCH)
+        self.staged[reservation_id] = content
+
+    def finalize_upload_result(self, *, principal, reservation_id: UUID) -> FinalizeResult:
+        self.finalize_calls += 1
+        request = self.requests[reservation_id]
+        reservation = next(
+            reservation
+            for (_, _), (stored_request, reservation) in self.reservations.items()
+            if stored_request.request_key == request.request_key
+            and reservation.reservation_id == reservation_id
+        )
+        prior = self.manifests.get(reservation.object_id)
+        if prior is not None:
+            result = FinalizeResult(prior, FinalizeDisposition.REPLAYED)
+        else:
+            content = self.staged[reservation_id]
+            manifest = _manifest(
+                principal.user_id,
+                object_id=reservation.object_id,
+                content_type=request.content_type,
+                body=content,
+            )
+            manifest = replace(manifest, purpose=request.purpose)
+            self.manifests[reservation.object_id] = manifest
+            result = FinalizeResult(manifest, FinalizeDisposition.CREATED)
+        if self.unknown_finalize_once:
+            self.unknown_finalize_once = False
+            raise ArtifactError(ArtifactErrorCode.STORAGE_UNAVAILABLE)
+        return result
+
+
 def _manifest(
     owner: UUID = _OWNER,
     *,
@@ -136,6 +218,7 @@ def _client(
     unauthenticated: bool = False,
     raise_stream_errors: bool = True,
     budget: DownloadSpoolBudget | None = None,
+    max_file_bytes: int = _UPLOAD_MAX_BYTES,
 ) -> TestClient:
     app = FastAPI()
     identity = principal or AuthenticatedPrincipal(_OWNER, "CLIENT")
@@ -150,9 +233,130 @@ def _client(
             consumer=AttachmentConsumer(store=store),
             principal_dependency=current_principal,
             download_budget=budget or _budget(),
+            max_file_bytes=max_file_bytes,
         )
     )
     return TestClient(app, raise_server_exceptions=raise_stream_errors)
+
+
+def _upload_headers(*, content: bytes = _BODY, digest: str = _SHA256) -> dict[str, str]:
+    return {
+        "Idempotency-Key": "upload-key-01",
+        "X-Artifact-Purpose": "DURABLE_USER",
+        "X-Artifact-SHA256": digest,
+        "Content-Type": "application/octet-stream",
+        "Content-Length": str(len(content)),
+    }
+
+
+def test_upload_route_returns_created_then_authoritative_exact_replay() -> None:
+    store = UploadMemoryArtifactStore()
+    client = _client(store)
+
+    created = client.post("/api/v1/artifacts/uploads", content=_BODY, headers=_upload_headers())
+    replayed = client.post("/api/v1/artifacts/uploads", content=_BODY, headers=_upload_headers())
+
+    assert created.status_code == 201
+    assert replayed.status_code == 200
+    assert replayed.json() == created.json()
+    assert set(created.json()) == {
+        "object_id",
+        "content_version",
+        "sha256",
+        "size_bytes",
+        "purpose",
+        "state",
+        "content_type",
+        "created_at",
+    }
+    assert store.upload_calls == 1
+    assert store.finalize_calls == 2
+
+
+def test_upload_route_fails_closed_on_unknown_finalize_then_replays_authoritatively() -> None:
+    store = UploadMemoryArtifactStore()
+    store.unknown_finalize_once = True
+    client = _client(store)
+
+    uncertain = client.post("/api/v1/artifacts/uploads", content=_BODY, headers=_upload_headers())
+    replayed = client.post("/api/v1/artifacts/uploads", content=_BODY, headers=_upload_headers())
+
+    assert uncertain.status_code == 503
+    assert uncertain.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+    assert "private" not in uncertain.text
+    assert replayed.status_code == 200
+    assert replayed.json()["sha256"] == _SHA256
+    assert store.upload_calls == 1
+    assert store.finalize_calls == 2
+
+
+def test_upload_route_rejects_mismatched_bytes_on_idempotent_replay() -> None:
+    store = UploadMemoryArtifactStore()
+    client = _client(store)
+
+    created = client.post("/api/v1/artifacts/uploads", content=_BODY, headers=_upload_headers())
+    mismatch = client.post(
+        "/api/v1/artifacts/uploads",
+        content=b"evil" + b"attachment-content"[4:],
+        headers=_upload_headers(),
+    )
+
+    assert created.status_code == 201
+    assert mismatch.status_code == 422
+    assert mismatch.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert store.upload_calls == 1
+    assert store.finalize_calls == 1
+
+
+def test_upload_route_rejects_declared_oversize_before_store_access() -> None:
+    store = UploadMemoryArtifactStore()
+    response = _client(store, max_file_bytes=len(_BODY) - 1).post(
+        "/api/v1/artifacts/uploads", content=_BODY, headers=_upload_headers()
+    )
+
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+    assert store.reserve_calls == 0
+    assert store.upload_calls == 0
+    assert store.finalize_calls == 0
+
+
+def test_upload_route_enforces_cap_while_streaming_even_if_declared_size_is_smaller() -> None:
+    store = UploadMemoryArtifactStore()
+    body = b"x" * 65
+    headers = _upload_headers(content=b"x", digest=sha256(b"x").hexdigest())
+    response = _client(store, max_file_bytes=64).post(
+        "/api/v1/artifacts/uploads", content=body, headers=headers
+    )
+
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+    assert store.reserve_calls == 1
+    assert store.finalize_calls == 0
+
+
+def test_upload_route_rejects_unauthenticated_client_before_storage_access() -> None:
+    store = UploadMemoryArtifactStore()
+    response = _client(store, unauthenticated=True).post(
+        "/api/v1/artifacts/uploads", content=_BODY, headers=_upload_headers()
+    )
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+    assert store.reserve_calls == 0
+
+
+def test_upload_route_rejects_malformed_content_length_without_storage_access() -> None:
+    store = UploadMemoryArtifactStore()
+    headers = _upload_headers()
+    headers["Content-Length"] = "4x"
+    response = _client(store).post(
+        "/api/v1/artifacts/uploads", content=_BODY, headers=headers
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert store.reserve_calls == 0
 
 
 def test_manifest_route_projects_exact_safe_fields_and_preserves_pending_state() -> (

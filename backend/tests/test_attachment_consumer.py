@@ -548,6 +548,29 @@ def test_prepare_upload_result_reconciles_unknown_commit_as_replayed() -> None:
     assert store.finalize_calls == 2
 
 
+@pytest.mark.parametrize("replay_body", [b"evil", b"dat", b"data!"])
+def test_prepare_upload_replay_rejects_body_that_does_not_match_declared_identity(
+    replay_body: bytes,
+) -> None:
+    principal = _principal()
+    store = FakeArtifactStore()
+    consumer = AttachmentConsumer(store=store)
+    request = _request()
+    created = consumer.prepare_upload_result(
+        principal=principal, request=request, chunks=[b"data"]
+    )
+
+    with pytest.raises(AttachmentConsumerError) as raised:
+        consumer.prepare_upload_result(
+            principal=principal, request=request, chunks=[replay_body]
+        )
+
+    assert raised.value.code == "INVALID_ATTACHMENT"
+    assert created.disposition is FinalizeDisposition.CREATED
+    assert len(store.upload_calls) == 1
+    assert store.finalize_calls == 1
+
+
 def test_finalize_replay_resumes_verifying_state_without_reupload() -> None:
     principal = _principal()
     store = FakeArtifactStore()

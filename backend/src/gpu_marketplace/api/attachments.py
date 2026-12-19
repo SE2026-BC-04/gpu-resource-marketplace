@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import re
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -38,12 +39,17 @@ from gpu_marketplace.storage.ports import (
     DOWNLOAD_CHUNK_BYTES,
     DOWNLOAD_PROVIDER_PEAK_BYTES,
     ArtifactErrorCode,
+    ArtifactPurpose,
     ArtifactState,
+    FinalizeDisposition,
+    FinalizeResult,
     ObjectManifest,
+    ReserveUpload,
 )
 
 logger = logging.getLogger(__name__)
 PrincipalDependency = Callable[..., AuthenticatedPrincipal]
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 # Keep this exhaustive as the canonical ArtifactStore adds no parallel HTTP errors.
 _ARTIFACT_ERROR_STATUS: dict[ArtifactErrorCode, int] = {
@@ -164,6 +170,8 @@ class AttachmentAPIRoute(APIRoute):
                     code, message = "UNAUTHORIZED", "Authentication is required."
                 elif failure.status_code == 403:
                     code, message = "FORBIDDEN", "This operation is not permitted."
+                elif failure.status_code == 413:
+                    code, message = "PAYLOAD_TOO_LARGE", "Request body exceeds the allowed size."
                 elif failure.status_code == 422:
                     code, message = (
                         "VALIDATION_ERROR",
@@ -267,6 +275,29 @@ def _safe_content_type(value: object) -> str:
             AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
         )
     return value
+
+
+def _single_upload_header(request: Request, name: str) -> str:
+    values = request.headers.getlist(name)
+    if len(values) != 1 or not values[0]:
+        raise HTTPException(status_code=422)
+    return values[0]
+
+
+def _upload_size(request: Request, *, max_file_bytes: int) -> int:
+    raw = _single_upload_header(request, "content-length")
+    if re.fullmatch(r"[0-9]+", raw, flags=re.ASCII) is None:
+        raise HTTPException(status_code=422)
+    normalized = raw.lstrip("0") or "0"
+    maximum = str(max_file_bytes)
+    if len(normalized) > len(maximum) or (
+        len(normalized) == len(maximum) and normalized > maximum
+    ):
+        raise HTTPException(status_code=413)
+    size = int(normalized)
+    if size <= 0:
+        raise HTTPException(status_code=422)
+    return size
 
 
 @dataclass(frozen=True)
@@ -581,13 +612,123 @@ def create_attachment_router(
     consumer: AttachmentConsumer,
     principal_dependency: PrincipalDependency,
     download_budget: DownloadSpoolBudget,
+    max_file_bytes: int,
 ) -> APIRouter:
-    """Create the agreed read/download/delete routes without mounting them."""
+    """Create unmounted attachment routes; composition must inject validated limits."""
+    if type(max_file_bytes) is not int or max_file_bytes <= 0:
+        raise ValueError("max_file_bytes must be a positive validated integer.")
     router = APIRouter(
         prefix="/api/v1/artifacts",
         tags=["Artifacts"],
         route_class=AttachmentAPIRoute,
     )
+
+    @router.post("/uploads")
+    async def upload_attachment(
+        request: Request,
+        principal: AuthenticatedPrincipal = Depends(principal_dependency),  # noqa: B008
+    ) -> Response:
+        client = _require_authenticated_client(principal)
+        request_key = _single_upload_header(request, "idempotency-key")
+        purpose_value = _single_upload_header(request, "x-artifact-purpose")
+        try:
+            purpose = ArtifactPurpose(purpose_value)
+        except ValueError:
+            raise HTTPException(status_code=422) from None
+        digest = _single_upload_header(request, "x-artifact-sha256")
+        if _SHA256.fullmatch(digest) is None:
+            raise HTTPException(status_code=422)
+        content_type_value = _single_upload_header(request, "content-type")
+        try:
+            content_type = _safe_content_type(content_type_value)
+        except AttachmentConsumerError:
+            raise HTTPException(status_code=422) from None
+        size_bytes = _upload_size(request, max_file_bytes=max_file_bytes)
+        upload_request = ReserveUpload(
+            purpose=purpose,
+            size_bytes=size_bytes,
+            sha256=digest,
+            content_type=content_type,
+            request_key=request_key,
+        )
+
+        send, receive = anyio.create_memory_object_stream[bytes](1)
+        body_error: list[str | None] = [None]
+        upload_result: list[FinalizeResult] = []
+        upload_failure: list[AttachmentConsumerError | AttachmentStoreFailure] = []
+
+        async def feed_request_body() -> None:
+            received = 0
+            try:
+                async for chunk in request.stream():
+                    if not isinstance(chunk, bytes):
+                        body_error[0] = "INVALID_BODY"
+                        break
+                    if not chunk:
+                        continue
+                    received += len(chunk)
+                    if received > max_file_bytes:
+                        body_error[0] = "TOO_LARGE"
+                        break
+                    if received > size_bytes:
+                        body_error[0] = "LENGTH_MISMATCH"
+                        break
+                    await send.send(chunk)
+                if body_error[0] is None and received != size_bytes:
+                    body_error[0] = "LENGTH_MISMATCH"
+            except anyio.get_cancelled_exc_class():
+                raise
+            except Exception:  # noqa: BLE001 -- redact request stream details.
+                body_error[0] = "STREAM_UNAVAILABLE"
+            finally:
+                await send.aclose()
+
+        def synchronous_chunks() -> Iterator[bytes]:
+            while True:
+                try:
+                    yield anyio.from_thread.run(receive.receive)
+                except anyio.EndOfStream:
+                    if body_error[0] is not None:
+                        raise AttachmentConsumerError(
+                            AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+                        )
+                    return
+
+        def prepare_upload() -> None:
+            try:
+                upload_result.append(
+                    consumer.prepare_upload_result(
+                        principal=client,
+                        request=upload_request,
+                        chunks=synchronous_chunks(),
+                    )
+                )
+            except (AttachmentConsumerError, AttachmentStoreFailure) as failure:
+                # Keep typed consumer outcomes outside AnyIO's task group so the
+                # route maps them to their approved public status instead of a
+                # generic ExceptionGroup/500 response.
+                upload_failure.append(failure)
+
+        async with send, receive:
+            async with anyio.create_task_group() as group:
+                group.start_soon(feed_request_body)
+                await anyio.to_thread.run_sync(prepare_upload)
+                group.cancel_scope.cancel()
+
+        if upload_failure:
+            if body_error[0] == "TOO_LARGE":
+                raise HTTPException(status_code=413) from None
+            if body_error[0] == "STREAM_UNAVAILABLE":
+                raise HTTPException(status_code=503) from None
+            raise upload_failure[0]
+        result = upload_result[0]
+
+        response_model = AttachmentManifestResponse.from_manifest(result.manifest)
+        status_code = 201 if result.disposition is FinalizeDisposition.CREATED else 200
+        return JSONResponse(
+            status_code=status_code,
+            content=response_model.model_dump(mode="json"),
+        )
 
     @router.get("/{object_id}", response_model=AttachmentManifestResponse)
     def get_attachment(
