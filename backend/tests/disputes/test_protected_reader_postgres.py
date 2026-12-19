@@ -448,7 +448,10 @@ def test_every_read_is_one_statement_and_none_names_the_seed(world: World) -> No
     selects = [s for s in world.statements if s.lstrip().upper().startswith("SELECT")]
     assert len(selects) == 2  # the read, and the confirmation of the version, each a single statement
     assert all(
-        " disputes " in f" {s} " and "JOIN signed_results" in s and "JOIN simulation_references" in s for s in selects
+        " public.disputes " in f" {s} "
+        and "JOIN public.signed_results" in s
+        and "JOIN public.simulation_references" in s
+        for s in selects
     )
     assert not any("seed_value" in s for s in world.statements)
     assert not [
@@ -761,3 +764,76 @@ def test_the_seam_takes_a_real_bool_only(world: World) -> None:
     for wrong in (1, "yes", None):
         with pytest.raises(TypeError):
             ProtectedReferenceProvider(world.reader.connect, receipt_version=wrong)  # type: ignore[arg-type]
+
+
+# --- schema qualification and search_path (DEC-P3-CCOMPARE-READER-G3-02, item 1) ------------------------------------
+# The reader login of the future deployment pins search_path to pg_catalog; every table must then be named ``public.x``.
+
+SHADOW_SCHEMA = "gpm_test_only_shadow"
+
+
+def test_every_table_of_both_statements_is_schema_qualified() -> None:
+    import re
+
+    for statement in (SNAPSHOT_SQL, SNAPSHOT_PAIR_SQL):
+        sql = str(statement)
+        references = re.findall(r"\b(?:FROM|JOIN)\s+(\S+)", sql)
+        assert len(references) == 3
+        assert all(reference.startswith("public.") for reference in references)
+        assert {reference.removeprefix("public.") for reference in references} == set(ALLOWED)
+
+
+def test_the_single_version_form_is_documented_as_compatibility_only_and_the_pair_as_production() -> None:
+    assert "COMPATIBILITY/TEST-ONLY" in (protected_reader.PostgresEvidenceSource.__doc__ or "")
+    assert "Production contract" in (protected_reader.ProtectedReferenceProvider.__doc__ or "")
+    assert protected_reader.ACQUISITIONS_PER_VERDICT == 2
+
+
+def pin_search_path(world: World, value: str) -> None:
+    with world.owner.begin() as connection:
+        connection.execute(text(f"ALTER ROLE {READER} SET search_path = {value}"))
+    world.reader.dispose()  # a new session picks up the role setting
+
+
+@pytest.mark.parametrize("pair", [False, True], ids=["single-compat", "pair"])
+def test_the_statement_works_for_a_login_whose_search_path_is_pg_catalog_only(pair_world: World, pair: bool) -> None:
+    pin_search_path(pair_world, "pg_catalog")
+    with pair_world.reader.connect() as connection:
+        assert connection.execute(text("SHOW search_path")).scalar() == "pg_catalog"
+        with pytest.raises(DBAPIError):  # control: an unqualified name does not resolve for this login
+            connection.execute(text("SELECT count(*) FROM disputes"))
+        connection.rollback()
+    result = ProtectedReferenceProvider(pair_world.reader.connect, receipt_version=pair).verdict(pair_world.subject)
+    assert type(result) is ProtectedVerdict and result.comparison is Comparison.MATCH
+    reference, receipt = stored_pair(pair_world)
+    assert result.evidence == (EvidenceVersion(reference, receipt) if pair else EvidenceVersion(reference))
+
+
+@pytest.mark.parametrize("pair", [False, True], ids=["single-compat", "pair"])
+def test_an_object_planted_in_another_schema_cannot_shadow_a_table(pair_world: World, pair: bool) -> None:
+    subject = pair_world.subject
+    with pair_world.owner.begin() as connection:
+        connection.execute(text(f"CREATE SCHEMA {SHADOW_SCHEMA}"))
+        for table, columns in ALLOWED.items():
+            connection.execute(text(f"CREATE TABLE {SHADOW_SCHEMA}.{table} (LIKE public.{table} INCLUDING DEFAULTS)"))
+            names = ", ".join(sorted(columns | ({"evidence_version"} if table == "signed_results" else set())))
+            connection.execute(text(f"GRANT SELECT ({names}) ON {SHADOW_SCHEMA}.{table} TO {GROUP}"))
+        connection.execute(text(f"GRANT USAGE ON SCHEMA {SHADOW_SCHEMA} TO {GROUP}"))
+        # The planted Dispute has the same id but is not OPEN: if it won, the verdict would be SUBJECT_NOT_ELIGIBLE.
+        connection.execute(
+            text(
+                f"INSERT INTO {SHADOW_SCHEMA}.disputes (id, job_id, signed_result_id, status) "
+                "VALUES (:i, :j, :r, 'RESOLVED')"
+            ),
+            {"i": subject.dispute_id, "j": subject.job_id, "r": subject.result_id},
+        )
+    try:
+        pin_search_path(pair_world, f"{SHADOW_SCHEMA}, public, pg_catalog")
+        with pair_world.reader.connect() as connection:  # control: an unqualified name WOULD resolve to the plant
+            assert connection.execute(text("SELECT status FROM disputes")).scalar() == "RESOLVED"
+            connection.rollback()
+        result = ProtectedReferenceProvider(pair_world.reader.connect, receipt_version=pair).verdict(subject)
+        assert type(result) is ProtectedVerdict and result.comparison is Comparison.MATCH
+    finally:
+        with pair_world.owner.begin() as connection:
+            connection.execute(text(f"DROP SCHEMA IF EXISTS {SHADOW_SCHEMA} CASCADE"))

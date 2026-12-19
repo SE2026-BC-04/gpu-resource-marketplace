@@ -46,36 +46,49 @@ SNAPSHOT_SQL = text(
            s.result_id, s.job_id, s.outcome, s.failure_reason, s.result_digest,
            r.job_id, r.algorithm_version, r.expected_outcome, r.expected_failure_reason, r.expected_digest,
            r.evidence_version
-    FROM disputes d
-    LEFT JOIN signed_results s ON s.result_id = d.signed_result_id
-    LEFT JOIN simulation_references r ON r.job_id = d.job_id
+    FROM public.disputes d
+    LEFT JOIN public.signed_results s ON s.result_id = d.signed_result_id
+    LEFT JOIN public.simulation_references r ON r.job_id = d.job_id
     WHERE d.id = :dispute_id
     """
 )
 
 # D2 option (b) of DEC-P3-BDIS-0031-DESIGN-01: the SAME statement plus the receipt version, so the pair of versions comes
-# from one snapshot. It is used only when the source is built with ``receipt_version=True``, which is allowed only once
-# the real ``signed_results.evidence_version`` column and its reader grant exist (G3 of 0031). It adds exactly one column.
+# from one snapshot. It is the PRODUCTION statement (pair contract of DEC-P3-CCOMPARE-READER-G3-02) and is used when the
+# source is built with ``receipt_version=True``, which needs the real ``signed_results.evidence_version`` column and its
+# reader grant (G3 of 0031, TV2). It adds exactly one column. The statement above is compatibility/test-only.
 SNAPSHOT_PAIR_SQL = text(
     """
     SELECT d.id, d.job_id, d.signed_result_id, d.status,
            s.result_id, s.job_id, s.outcome, s.failure_reason, s.result_digest,
            r.job_id, r.algorithm_version, r.expected_outcome, r.expected_failure_reason, r.expected_digest,
            r.evidence_version, s.evidence_version
-    FROM disputes d
-    LEFT JOIN signed_results s ON s.result_id = d.signed_result_id
-    LEFT JOIN simulation_references r ON r.job_id = d.job_id
+    FROM public.disputes d
+    LEFT JOIN public.signed_results s ON s.result_id = d.signed_result_id
+    LEFT JOIN public.simulation_references r ON r.job_id = d.job_id
     WHERE d.id = :dispute_id
     """
 )
+
+# Exact number of times ONE verdict calls the connection factory: the read, then the confirmation of the version. The
+# two reads deliberately do NOT share a connection (the confirmation must be an independent snapshot taken after the
+# comparison, and every existing drift test relies on the second acquisition), so a total deadline is computed with this
+# count: see ``disputes.reader_config.ReaderBudget`` and ``repositories.protected_reader_deadline``.
+ACQUISITIONS_PER_VERDICT = 2
 
 
 class PostgresEvidenceSource:
     """``ProtectedEvidenceSource`` over the injected reader connection. Stateless; safe to share between threads.
 
-    ``receipt_version`` (default False) selects the pair form (reference version, receipt version). It is a seam: leave it
-    off until the real ``signed_results.evidence_version`` column and its reader grant exist; with it off the statement
-    never names the column, so the source works against the schema that has only the reference version.
+    ``receipt_version`` (default False) selects the single-version form (the reference version alone). It is
+    COMPATIBILITY/TEST-ONLY: DEC-P3-CCOMPARE-READER-G3-02 makes the pair (reference version, receipt version) the
+    production contract, because a receipt-only change is not seen by the single form (see the drift test of the
+    pair suite). Production builds the source with ``receipt_version=True``, which needs the real
+    ``signed_results.evidence_version`` column and its reader grant (0031, TV2); with the flag off the statement never
+    names the column, so the source also works against a schema that has only the reference version.
+
+    Every table is schema-qualified (``public.``): the statement does not depend on the login's ``search_path`` and an
+    object of the same name in another schema cannot shadow a table.
     """
 
     def __init__(self, connect: ReaderConnectionFactory, *, receipt_version: bool = False) -> None:
@@ -154,7 +167,13 @@ def _snapshot(row: tuple[object, ...], pair: bool = False) -> EvidenceSnapshot |
 
 
 class ProtectedReferenceProvider:
-    """``ProtectedVerdictPort`` over the protected reader. Build it only with an injected reader connection factory."""
+    """``ProtectedVerdictPort`` over the protected reader. Build it only with an injected reader connection factory.
+
+    Production contract: ``receipt_version=True`` (the pair). The default single-version form is compatibility/test-only
+    and its verdicts are not an eligible production adjudication input (DEC-P3-CCOMPARE-READER-G3-02). One verdict calls
+    ``connect`` exactly ``ACQUISITIONS_PER_VERDICT`` times and has NO deadline of its own: the hard deadline belongs to
+    ``protected_reader_deadline.BoundedReferenceProvider``.
+    """
 
     def __init__(self, connect: ReaderConnectionFactory, *, receipt_version: bool = False) -> None:
         self._provider = ProtectedVerdictProvider(PostgresEvidenceSource(connect, receipt_version=receipt_version))
