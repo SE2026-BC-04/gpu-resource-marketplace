@@ -4,6 +4,8 @@ Agent-assisted TV3 note, not a human review.
 
 Delivery C-COMPARE (legacy C04A). Answers DEC-P3-CCOMPARE-READER-01 (#189 comment 7866577102, Q7) and DEC-P3-BDIS-0031-DESIGN-01 item "TV3" (#189 comment 7867026526). Companion drafts: `pr_reader_params_DRAFT.md` (numbers, PENDING_PARAMS) and `reply_tv2_0031_DRAFT.md`.
 
+Update (W22, DEC-P3-CCOMPARE-READER-G3-02, #189 comment 7868290745): TV1 selected **option B** (authenticated internal HTTP, dedicated private network, no published port) and approved the pair `EvidenceVersion` and the limited ACL. The code of section 12 implements the service, the Manager client, the hard deadline and the SQL qualification. Parameters below stay **PROPOSED / PENDING_PARAMS**; no activation, deployment, secret, Compose file, migration, grant or login was created.
+
 Status: **PROPOSED.** Nothing here is a migration, role, login, grant, secret, deployment file or endpoint, and nothing was applied anywhere. `NoTrustedEvidence` / `UnavailableSource` stay the fail-closed defaults until an integrated acceptance. No production choice is made below: where two options are listed, the choice belongs to TV1 (with TV5 for composition).
 
 Base: provider code `backend/src/gpu_marketplace/repositories/protected_reader.py` (injected connection factory, one statement per read, every database error becomes `CAPABILITY_UNAVAILABLE`), plus the C-COMPARE commit that adds the `receipt_version` seam (pair form of D2 option (b)).
@@ -38,7 +40,7 @@ Base: provider code `backend/src/gpu_marketplace/repositories/protected_reader.p
 - **Open for TV1/TV5:** AGENTS.md says "no new service without explicit permission". Q7 selects a dedicated process, but a separate Compose service / unit is a deployment decision. This draft assumes a separate process on a private network or socket and asks for that to be confirmed explicitly (question 1 in the list at the end).
 - Runs with a read-only filesystem and no write path except a pid/socket location; no shell, no debugger port.
 
-## 2. Transport and authentication of the verdict-only IPC (two options, no production choice)
+## 2. Transport and authentication of the verdict-only IPC (option B selected by TV1; option A kept for the record)
 
 Common to both: one request type, one response type, strict body (section 3), no streaming, no batch, no admin or health route that returns data (health is a bare readiness code, section 7). Never reachable from a browser, the API or the Simulator. No public endpoint.
 
@@ -47,9 +49,10 @@ Common to both: one request type, one response type, strict body (section 3), no
 - Cons: Linux/container only (our Windows development machine cannot run it natively, so tests need a stand-in transport); the shared volume couples two deployments; peer-credential check is not portable; harder to run in a plain CI job.
 - Authentication: directory/socket mode 0600 for the Manager's user, peer-uid check, plus an application-level request MAC with a dedicated secret (so a compromised process of the same user without the secret still fails).
 
-**Option B: HTTP on a private (non-published) container network, one dedicated Bearer secret.**
+**Option B (SELECTED by TV1): HTTP on a private (non-published) container network, one dedicated Bearer secret.**
 - Pros: same shape as the existing authenticated internal HTTP of ADR-005 (direction-specific >= 256-bit service secret, strict timeouts); portable to Windows development and CI; trivial to test with the same stack.
 - Cons: a network listener exists; network reachability must be restricted to the Manager (private network, no published port) and the secret travels in a header (TLS or a mutually trusted private network is then needed; mTLS adds certificate lifecycle); more surface for a misconfiguration (published port, shared network with the API).
+- TLS: required where the network crosses a trust boundary; isolation and confidentiality of the private network are to be verified and documented by the composition (TV5). Not proved by this code (NOT_RUN).
 - Authentication: `Authorization: Bearer` with a **new, direction-specific secret (Manager -> Reader)**, >= 256 bits, **distinct** from the JWT secret, the two ADR-005 internal service tokens and any Worker key; constant-time comparison; no token in a URL, query string, log or error.
 
 Either option: Manager is the only client; the secret is checked before the body is parsed; a failed check returns a uniform answer with no detail (status only, no JSON explaining why); repeated failures are rate-limited by the concurrency cap (section 8), not by a retry loop.
@@ -101,16 +104,16 @@ Response (refusal): a closed typed code only: `SUBJECT_NOT_ELIGIBLE`, `IDENTITY_
 
 ## 9. Database-side facts to verify before any activation (for TV2/TV1 G3, not asserted here)
 
-- **Schema qualification / `search_path`:** the provider statement currently names `disputes`, `signed_results`, `simulation_references` unqualified and relies on the login's `search_path`. Proposal: qualify with `public.` (the schema the packet uses) and pin the login's `search_path` to `pg_catalog, public` (or `pg_catalog` once every name is qualified), so a hostile object in another schema cannot shadow a table. This needs a small follow-up change to the provider SQL and one existing assertion (the statement-shape test); it is **not** done in this commit because the real schema name must first be confirmed (question 4). Packet 0031 already qualifies its own SQL.
+- **Schema qualification / `search_path`: DONE in code (W22).** Both statements now name `public.disputes`, `public.signed_results`, `public.simulation_references`; native tests run them with a test-only login whose `search_path` is `pg_catalog` only and with a planted same-name object in another schema (it cannot shadow a table). The future login still pins `search_path = pg_catalog` (operator step, not done here). Original proposal text: the provider statement named `disputes`, `signed_results`, `simulation_references` unqualified and relies on the login's `search_path`. Proposal: qualify with `public.` (the schema the packet uses) and pin the login's `search_path` to `pg_catalog, public` (or `pg_catalog` once every name is qualified), so a hostile object in another schema cannot shadow a table. This needs a small follow-up change to the provider SQL and one existing assertion (the statement-shape test); it is **not** done in this commit because the real schema name must first be confirmed (question 4). Packet 0031 already qualifies its own SQL.
 - **PUBLIC / inherited privileges:** readiness must prove the group has no privilege through `PUBLIC` (database `CONNECT`/`TEMP`, schema `CREATE`/`USAGE` beyond the explicit grants, any function `EXECUTE`), no grant option, and no inherited path from another role; the group is `NOINHERIT` and a member of nothing; read `pg_auth_members` recursively. On PostgreSQL 16 membership also has `INHERIT`/`SET` options: the login must be granted the group with `INHERIT TRUE, SET FALSE` (so it cannot `SET ROLE` out), and the check must read those options, not only existence (our native test `SET ROLE` of another role is refused, but only against a test-only role).
 - **Login membership semantics:** exactly one member (the operator-created login) of exactly one group; no member of the Manager or API groups; the Manager login is not a member of the reader group (its own narrow `SELECT (job_id, evidence_version)` and `SELECT (evidence_version)` is separate).
 - **Triggers/functions:** the reader has no `EXECUTE` on the fence functions and no `TRIGGER`; the reference and receipt guards run `SECURITY INVOKER` as the writer, never as the reader.
 
-## 10. Native tests of the boundary (proposed; NOT_RUN today)
+## 10. Native tests of the boundary (see section 12 for what now exists)
 
 The provider part is covered on a disposable cluster with a test-only schema (59 tests in `test_protected_reader_postgres.py`, all PASS on this commit; not evidence about the real schema). Proposed for the process boundary, once approved and built: strict request parsing (extra/duplicate key, oversize, non-UUID), auth failure uniformity and no timing-visible body difference, subject binding (`IDENTITY_MISMATCH`, not OPEN), closed response shape, over-cap rejection without queue, missing/invalid config refuses to start, every failure class maps to `CAPABILITY_UNAVAILABLE` with an empty log, redaction scan of the log for every protected value and token, and role/membership/privilege matrix on the **real** migrated schema after G3.
 
-## 11. Open questions and who decides
+## 11. Open questions and who decides (answered by TV1 in DEC-P3-CCOMPARE-READER-G3-02: 1 yes, separate private unit with TV5 composition; 2 option B; 3 yes, `expected_category` only for MISMATCH; 4 schema `public`, qualified, `pg_catalog` pin; 5 TV2 adds CONNECT and USAGE `public`; 6 `INHERIT TRUE, SET FALSE, ADMIN FALSE` at the future membership step; 7 values stay PENDING_PARAMS)
 
 1. Separate process = separate Compose service/unit (AGENTS.md "no new service"): explicit confirmation. **TV1**, composition by **TV5**.
 2. IPC transport: option A (Unix socket) or B (private HTTP + dedicated Bearer). **TV1** with TV5; TV3 can build either behind one interface.
@@ -119,5 +122,20 @@ The provider part is covered on a disposable cluster with a test-only schema (59
 5. Add `CONNECT` on the database and `USAGE` on schema `public` for `gpm_evidence_reader` to packet 3.4, the ACL table and readiness. **TV2**.
 6. PG16 membership options (`INHERIT TRUE, SET FALSE`) for the future login grant. **TV1/operator** at the membership step.
 7. Numbers: see `pr_reader_params_DRAFT.md`; **TV1** sets, TV5 composes.
+
+## 12. Implemented in W22 (what exists, what is NOT_RUN)
+
+Modules (all under `backend/src/gpu_marketplace/`, no new dependency, no listening socket, no environment read):
+- `disputes/reader_config.py`: typed, default-free configuration. A missing, mistyped, unknown or inconsistent value is a closed `ConfigRefusal` (never a default). Secret: at least 256 bits, kept only as a SHA-256 digest, must differ from every other token the caller names.
+- `disputes/reader_wire.py`: the closed request (exactly `dispute_id`, `job_id`, `signed_result_id`, canonical lowercase UUIDs) and response (verdict with `expected_category` exactly for MISMATCH, the opaque version pair and the rule revision; or a closed refusal code). Strict: duplicate, extra and missing keys, wrong types, NaN, BOM and trailing data are rejected. The single version is encoded and accepted only with an explicit test flag.
+- `disputes/reader_service.py`: `create_reader_app(verdicts, config)` returns an ASGI app (one POST route, `/internal/evidence-reader/v1/verdict`). Credential checked before the body is read (digest compare in constant time); body bound; concurrency cap without a queue; every failure (not ready, auth, method, path, content type, oversize, malformed, over cap, failing or wrong verdict port, shutdown) is the same `503` with the same fixed body. Lifespan shutdown closes the verdict port. Nothing is logged.
+- `repositories/protected_reader_deadline.py`: `BoundedReferenceProvider`, a `ProtectedVerdictPort` with a hard deadline, `cancel_safe` of every open connection at the deadline or at shutdown (bounded by `cleanup_ms`), a slot that is freed only when the worker really ended, and exact counters (`stats.acquisitions`).
+- `disputes/reader_client.py`: `HttpProtectedVerdictClient` (Manager side, `ProtectedVerdictPort`), injectable transport, injected timeouts and secret, any transport/parse/auth failure is `CAPABILITY_UNAVAILABLE`; `httpx_transport` is the production transport (no redirect, no environment proxy).
+
+Connection budget (replaces the sum in the PARAMS draft, which assumed one read): one verdict acquires the connection factory exactly `ACQUISITIONS_PER_VERDICT = 2` times (read, then confirmation), one after the other. Connection reuse was NOT adopted: the confirmation must be an independent snapshot taken after the comparison. The deadline therefore satisfies `deadline >= 2 x (pool_acquire + connect + statement)`; the reader answers within `deadline + cleanup`; a client timeout below `deadline + cleanup + ipc_overhead` can cut off a good answer. The deadline cannot interrupt the pool wait or the connect itself: those are bounded only by the driver and pool settings of the injected factory, which the caller declares in the budget. P5 of the PARAMS draft (`P4 + P1 + 2 x P2`) is superseded by this arithmetic and must be corrected there (PENDING_PARAMS, TV1).
+
+Tests (disposable PostgreSQL, test-only schema and roles; not the real 0031 schema or ACL): `tests/disputes/test_reader_service.py` (config, wire, service, client; no database), `tests/disputes/test_protected_reader_deadline.py` (deadline, cancel, cap, exact count with fake connections), `tests/disputes/test_protected_reader_service_postgres.py` (client -> service -> provider -> PostgreSQL: pair verdict, typed refusals, unauthorized caller leaves no statement, hostile request and response, drift between read and confirmation, a statement blocked by `ACCESS EXCLUSIVE` cancelled at the deadline and the backend released, shutdown cancellation, overload, redaction, `search_path = pg_catalog`), and the extended `test_protected_reader_postgres.py` (qualification, shadowing).
+
+NOT_RUN / not proved here: TLS and the real private network (the app is called in process; no socket exists), the published-port and unauthorized-peer checks at network level, the real 0031 schema, roles, grants and readiness fingerprints (TV2), R291-03 and the lock-time pair recheck (TV2), measured latency, N, saturation and connection counts on the real schema (all numbers stay PENDING_PARAMS), Compose composition and secret provisioning (TV5), activation. `NoTrustedEvidence` / `UnavailableSource` remain the fail-closed defaults.
 
 Not requested, not done: no migration, role, login, grant, secret, endpoint, Compose service, activation or G4.
