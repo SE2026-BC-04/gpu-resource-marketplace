@@ -49,6 +49,7 @@ class FakeVerdicts:
     gate: threading.Event | None = None
     calls: int = 0
     other_subject: bool = False  # answer about a subject that was not asked for
+    rule_revision: str = COMPARISON_RULE_REVISION
 
     def verdict(self, subject: DisputeSubject) -> ProtectedVerdict | Refused:
         self.calls += 1
@@ -61,7 +62,7 @@ class FakeVerdicts:
             return Refused(subject, self.refuse)
         assert self.comparison is not None
         return ProtectedVerdict(
-            subject, self.comparison, self.expected, EvidenceVersion(uuid4()), COMPARISON_RULE_REVISION
+            subject, self.comparison, self.expected, EvidenceVersion(uuid4()), self.rule_revision
         )
 
 
@@ -213,6 +214,25 @@ def test_refused_verdict_leaves_open_and_schedules_the_retry(owner: Engine, nati
         state = retry_state(owner, dispute_id)
         assert (state.status, state.resolution_attempts, state.in_window) == ("OPEN", attempt, True)
         make_due(owner, dispute_id)
+    after = snapshot(owner, seeded)
+    assert (after["contribution"], after["aggregate"], after["receipt"]) == (
+        before["contribution"],
+        before["aggregate"],
+        before["receipt"],
+    )
+
+
+def test_a_verdict_of_another_rule_revision_is_a_refusal_and_corrects_nothing(owner: Engine, native) -> None:  # noqa: F811
+    seeded = seed_job(owner)
+    dispute_id = insert_open_dispute(owner, seeded)
+    before = snapshot(owner, seeded)
+    verdicts = FakeVerdicts(Comparison.MISMATCH, C.WORKER_FAULT, rule_revision="c04a-2")
+    adapter = resolver(native, verdicts)
+
+    assert adapter.resolve(UUID(dispute_id)) == Resolution(ResolutionState.RETRY_SCHEDULED, UUID(dispute_id))
+
+    state = retry_state(owner, dispute_id)
+    assert (state.status, state.resolution_attempts, state.in_window) == ("OPEN", 1, True)
     after = snapshot(owner, seeded)
     assert (after["contribution"], after["aggregate"], after["receipt"]) == (
         before["contribution"],

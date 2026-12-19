@@ -24,6 +24,8 @@ from gpu_marketplace.storage.ports import (
     ArtifactState,
     AttachmentPin,
     AttachmentRef,
+    FinalizeDisposition,
+    FinalizeResult,
     ObjectManifest,
     ReserveUpload,
     UploadReservation,
@@ -85,11 +87,20 @@ class S3ArtifactStore:
         self._repository.complete_upload(ticket, version)
 
     def finalize_upload(self, *, principal: ArtifactPrincipal, reservation_id: UUID) -> ObjectManifest:
+        return self.finalize_upload_result(principal=principal, reservation_id=reservation_id).manifest
+
+    def finalize_upload_result(self, *, principal: ArtifactPrincipal, reservation_id: UUID) -> FinalizeResult:
+        """The manifest and whether this call created the object or found it already final.
+
+        An object that was ``AVAILABLE`` when this call took its lock is ``REPLAYED``. Only the call that runs the
+        publication and learns its commit is ``CREATED``. A live competing writer is ``UPLOAD_IN_PROGRESS`` (nothing is
+        claimed); an unknown ``COMMIT`` is ``STORAGE_UNAVAILABLE`` and is never reported as created.
+        """
         step = self._repository.begin_finalize(_client(principal), reservation_id)
         if isinstance(step, ObjectManifest):
-            return step
+            return FinalizeResult(step, FinalizeDisposition.REPLAYED)
         version = self._copy(step, _staging(step.object_id), step.staging_version_id)
-        return self._repository.complete_finalize(step, version)
+        return self._repository.complete_finalize_result(step, version)
 
     def snapshot_to_temp(
         self, *, principal: ArtifactPrincipal, source: AttachmentRef, request_key: str
