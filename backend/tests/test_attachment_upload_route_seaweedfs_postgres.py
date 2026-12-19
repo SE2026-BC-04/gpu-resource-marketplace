@@ -12,15 +12,19 @@ import asyncio
 import hashlib
 import json
 import os
+import re
+import subprocess
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
 
 import pytest
-from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import BotoCoreError, ClientError, EndpointConnectionError
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
@@ -217,6 +221,158 @@ def _storage_versions(objects: Any, bucket: str, object_id: str) -> tuple[list[s
     return store.versions(f"staging/{object_id}"), store.versions(f"final/{object_id}")
 
 
+def _restart_owned_seaweedfs(project: str) -> str:
+    """Restart only the service in the explicitly named disposable S3 project."""
+    if re.fullmatch(r"gpm-s3-compat-tv5-route-restart-[a-z0-9-]{4,40}", project) is None:
+        pytest.skip("NOT_RUN: no explicitly named TV5 disposable SeaweedFS project")
+
+    listed = subprocess.run(
+        [
+            "docker",
+            "ps",
+            "--filter",
+            f"label=com.docker.compose.project={project}",
+            "--filter",
+            "label=com.docker.compose.service=seaweedfs",
+            "--filter",
+            "label=com.gpu-marketplace.environment=disposable-s3-compat",
+            "--format",
+            "{{.ID}}",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    containers = listed.stdout.splitlines()
+    assert len(containers) == 1, "expected exactly one SeaweedFS container in the isolated test project"
+    container_id = containers[0]
+    inspected = subprocess.run(
+        ["docker", "inspect", "--format", "{{json .Config.Labels}}", container_id],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    labels = json.loads(inspected.stdout)
+    assert labels.get("com.docker.compose.project") == project
+    assert labels.get("com.docker.compose.service") == "seaweedfs"
+    assert labels.get("com.gpu-marketplace.environment") == "disposable-s3-compat"
+    endpoint = urlsplit(os.environ["GPM_STORAGE_TEST_S3_ENDPOINT"])
+    assert endpoint.hostname == "127.0.0.1" and endpoint.port is not None
+    before = subprocess.run(
+        ["docker", "port", container_id, "8333/tcp"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    ).stdout.strip()
+    assert before == f"127.0.0.1:{endpoint.port}", "test endpoint must match the fixed disposable port mapping"
+    restarted = subprocess.run(
+        ["docker", "restart", "--timeout", "10", container_id],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    assert restarted.returncode == 0, "disposable SeaweedFS container restart failed"
+    after = subprocess.run(
+        ["docker", "port", container_id, "8333/tcp"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    ).stdout.strip()
+    assert after == before, f"disposable test port remapped during restart: {before!r} -> {after!r}"
+    return container_id
+
+
+def _write_seaweedfs_diagnostics(container_id: str) -> Path | None:
+    directory = os.environ.get("GPM_STORAGE_TEST_DIAGNOSTICS_DIR")
+    if not directory:
+        return None
+    state_format = (
+        "{{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}"
+        "{{else}}none{{end}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}"
+    )
+    state = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            "--format",
+            state_format,
+            container_id,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    logs = subprocess.run(
+        ["docker", "logs", "--timestamps", "--tail", "120", container_id],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    sensitive_values = sorted(
+        {
+            value
+            for name, value in os.environ.items()
+            if len(value) >= 8
+            and any(marker in name.upper() for marker in ("PASSWORD", "SECRET", "TOKEN", "DATABASE_URL", "PRIVATE_KEY"))
+        },
+        key=len,
+        reverse=True,
+    )
+    content = "state: " + state.stdout.strip() + "\nlogs:\n" + logs.stdout + logs.stderr
+    for value in sensitive_values:
+        content = content.replace(value, "[REDACTED]")
+    path = Path(directory) / "seaweedfs-restart-diagnostics.txt"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def _wait_for_s3(
+    objects: Any,
+    bucket: str,
+    container_id: str,
+    object_id: str,
+    version: str,
+    expected_size: int,
+    expected_sha256: str,
+    *,
+    timeout_seconds: float = 120.0,
+) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    last_error: str | None = None
+    while time.monotonic() < deadline:
+        try:
+            response = objects.get_object(
+                Bucket=bucket,
+                Key=f"final/{object_id}",
+                VersionId=version,
+            )
+            try:
+                payload = response["Body"].read()
+            finally:
+                response["Body"].close()
+            if len(payload) != expected_size or hashlib.sha256(payload).hexdigest() != expected_sha256:
+                pytest.fail("SeaweedFS returned a different object version or content after restart")
+            return
+        except (BotoCoreError, ClientError) as error:
+            last_error = type(error).__name__
+            time.sleep(0.25)
+    diagnostics = _write_seaweedfs_diagnostics(container_id)
+    pytest.fail(
+        "disposable SeaweedFS did not become ready after restart within "
+        f"{timeout_seconds:.0f}s (last error type: {last_error}; "
+        f"sanitized diagnostics: {diagnostics or 'not configured'})"
+    )
+
+
 def test_mounted_http_created_content_and_owner_isolation(database, logins, tmp_path, monkeypatch) -> None:  # noqa: ANN001
     owner_id, foreign_id = new_client(database), new_client(database)
     body = b"real-seaweedfs-mounted-upload"
@@ -276,6 +432,131 @@ def test_mounted_http_reports_authoritative_replay_for_exact_key(database, login
         assert closed.is_set()
         assert recorder.statuses == [201, 200, 204]
     finally:
+        api_engine.dispose()
+
+
+def test_mounted_http_manifest_and_content_survive_seaweedfs_restart(
+    database, logins, tmp_path, monkeypatch
+) -> None:  # noqa: ANN001
+    """Exercise the mounted route against the same object store across a real container restart."""
+    project = os.environ.get("GPM_S3_BACKEND_PROJECT", "")
+    if re.fullmatch(r"gpm-s3-compat-tv5-route-restart-[a-z0-9-]{4,40}", project) is None:
+        pytest.skip("NOT_RUN: requires the explicitly scoped TV5 disposable SeaweedFS runner")
+    if os.environ.get("GPM_STORAGE_TEST_S3_STABLE_ENDPOINT") != "1":
+        pytest.skip("NOT_RUN: mounted restart requires a disposable endpoint whose host port is fixed across restart")
+
+    owner_id = new_client(database)
+    body = b"mounted-attachment-content-survives-seaweedfs-restart"
+    key = f"route-restart-{uuid4().hex}"
+    objects, bucket = _real_s3(read_timeout=2.0)
+    probe, probe_bucket = _real_s3(read_timeout=2.0)
+    api_engine, app, _, closed = _compose(logins, owner_id, objects, bucket, tmp_path, monkeypatch)
+    recorder = _StartRecorder(app)
+    try:
+        with TestClient(recorder) as client:
+            created = client.post("/api/v1/artifacts/uploads", content=body, headers=_headers(body, key=key))
+            assert created.status_code == 201, created.text
+            object_id = created.json()["object_id"]
+            assert created.json()["sha256"] == hashlib.sha256(body).hexdigest()
+            assert created.json()["size_bytes"] == len(body)
+            with database.connect() as connection:
+                version = connection.execute(
+                    text("SELECT content_version FROM storage_objects WHERE id=:id"),
+                    {"id": UUID(object_id)},
+                ).scalar_one()
+
+            restart_started = time.monotonic()
+            container_id = _restart_owned_seaweedfs(project)
+            _wait_for_s3(
+                probe,
+                probe_bucket,
+                container_id,
+                object_id,
+                version,
+                len(body),
+                hashlib.sha256(body).hexdigest(),
+            )
+            restart_to_exact_object_readback_seconds = time.monotonic() - restart_started
+
+            manifest = client.get(f"/api/v1/artifacts/{object_id}")
+            content_responses = [client.get(f"/api/v1/artifacts/{object_id}/content")]
+            if content_responses[0].status_code == 503:
+                assert content_responses[0].json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+                content_responses.append(client.get(f"/api/v1/artifacts/{object_id}/content"))
+            content = content_responses[-1]
+            if content.status_code != 200:
+                with database.connect() as connection:
+                    version = connection.execute(
+                        text("SELECT content_version FROM storage_objects WHERE id=:id"),
+                        {"id": UUID(object_id)},
+                    ).scalar_one()
+
+                def direct_read(client_object: Any) -> dict[str, Any]:
+                    try:
+                        result = client_object.get_object(
+                            Bucket=bucket,
+                            Key=f"final/{object_id}",
+                            VersionId=version,
+                        )
+                        try:
+                            payload = result["Body"].read()
+                        finally:
+                            result["Body"].close()
+                        return {
+                            "status": "OK",
+                            "size_bytes": len(payload),
+                            "sha256": hashlib.sha256(payload).hexdigest(),
+                        }
+                    except (BotoCoreError, ClientError) as error:
+                        return {"status": type(error).__name__}
+
+                print(
+                    "ATTACHMENT_RESTART_DIAGNOSTIC "
+                    + json.dumps(
+                        {
+                            "route_statuses": [response.status_code for response in content_responses],
+                            "app_s3_client": direct_read(objects),
+                            "fresh_s3_client": direct_read(probe),
+                            "seaweedfs_logs": str(_write_seaweedfs_diagnostics(container_id)),
+                        },
+                        sort_keys=True,
+                    )
+                )
+            deleted = client.delete(f"/api/v1/artifacts/{object_id}")
+            versions_after_delete = _storage_versions(objects, bucket, object_id)
+
+        assert manifest.status_code == 200
+        assert manifest.json()["state"] == "AVAILABLE"
+        assert manifest.json()["sha256"] == hashlib.sha256(body).hexdigest()
+        assert manifest.json()["size_bytes"] == len(body)
+        assert content.status_code == 200
+        assert content.content == body
+        assert [response.status_code for response in content_responses] in ([200], [503, 200])
+        assert deleted.status_code == 204
+        assert versions_after_delete == ([], [])
+        assert ledger(database, owner_id) == (0, 0, 0)
+        assert closed.is_set()
+        assert recorder.statuses == [201, 200, *[response.status_code for response in content_responses], 204]
+        print(
+            "ATTACHMENT_RESTART_RECOVERY "
+            + json.dumps(
+                {
+                    "restart_to_exact_object_readback_seconds": round(
+                        restart_to_exact_object_readback_seconds, 3
+                    ),
+                    "http_statuses": recorder.statuses,
+                    "content_read_statuses": [response.status_code for response in content_responses],
+                    "version_and_content_verified": True,
+                    "delete_cleanup_verified": versions_after_delete == ([], []),
+                    "size_bytes": len(body),
+                    "sha256": hashlib.sha256(body).hexdigest(),
+                    "scope": "disposable PostgreSQL and SeaweedFS; in-process mounted ASGI app; test-only fixed loopback port",
+                },
+                sort_keys=True,
+            )
+        )
+    finally:
+        probe.close()
         api_engine.dispose()
 
 
