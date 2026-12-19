@@ -1,0 +1,3250 @@
+{
+  "ruleset": "CACC-SLITHER-V1",
+  "scanner": {
+    "name": "slither-analyzer",
+    "version": "0.11.6"
+  },
+  "config_sha256": "5dae761ad63512ee3ec8d2b422ea2ab5ec3cb225df85cd4ef2c953c0cc8242fa",
+  "config_file": "tools/static-analysis/slither.config.json",
+  "detectors": {
+    "shipped": 101,
+    "ran": 102,
+    "inventory": [
+      {
+        "check": "abiencoderv2-array",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "arbitrary-send-erc20",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "array-by-reference",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "encode-packed-collision",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "incorrect-shift",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "msg-value-in-nonpayable",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "multiple-constructors",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "name-reused",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "protected-vars",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "public-mappings-nested",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "rtlo",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "shadowing-state",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "suicidal",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "uninitialized-state",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "uninitialized-storage",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "unprotected-upgrade",
+        "impact": "High",
+        "confidence": "High"
+      },
+      {
+        "check": "arbitrary-send-erc20-permit",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "arbitrary-send-eth",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "controlled-array-length",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "controlled-delegatecall",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "delegatecall-loop",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "incorrect-exp",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "incorrect-return",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "msg-value-loop",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "reentrancy-balance",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "reentrancy-eth",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "return-leave",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "storage-array",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "unchecked-transfer",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "weak-prng",
+        "impact": "High",
+        "confidence": "Medium"
+      },
+      {
+        "check": "domain-separator-collision",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "enum-conversion",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "erc20-interface",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "erc721-interface",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "incorrect-equality",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "locked-ether",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "mapping-deletion",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "pyth-deprecated-functions",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "pyth-unchecked-confidence",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "pyth-unchecked-publishtime",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "shadowing-abstract",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "tautological-compare",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "tautology",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "write-after-write",
+        "impact": "Medium",
+        "confidence": "High"
+      },
+      {
+        "check": "boolean-cst",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "chronicle-unchecked-price",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "constant-function-asm",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "constant-function-state",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "divide-before-multiply",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "gelato-unprotected-randomness",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "out-of-order-retryable",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "reentrancy-no-eth",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "reused-constructor",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "tx-origin",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "unchecked-lowlevel",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "unchecked-send",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "uninitialized-local",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "unused-return",
+        "impact": "Medium",
+        "confidence": "Medium"
+      },
+      {
+        "check": "chainlink-feed-registry",
+        "impact": "Low",
+        "confidence": "High"
+      },
+      {
+        "check": "incorrect-modifier",
+        "impact": "Low",
+        "confidence": "High"
+      },
+      {
+        "check": "optimism-deprecation",
+        "impact": "Low",
+        "confidence": "High"
+      },
+      {
+        "check": "shadowing-builtin",
+        "impact": "Low",
+        "confidence": "High"
+      },
+      {
+        "check": "shadowing-local",
+        "impact": "Low",
+        "confidence": "High"
+      },
+      {
+        "check": "uninitialized-fptr-cst",
+        "impact": "Low",
+        "confidence": "High"
+      },
+      {
+        "check": "variable-scope",
+        "impact": "Low",
+        "confidence": "High"
+      },
+      {
+        "check": "void-cst",
+        "impact": "Low",
+        "confidence": "High"
+      },
+      {
+        "check": "calls-loop",
+        "impact": "Low",
+        "confidence": "Medium"
+      },
+      {
+        "check": "events-access",
+        "impact": "Low",
+        "confidence": "Medium"
+      },
+      {
+        "check": "events-maths",
+        "impact": "Low",
+        "confidence": "Medium"
+      },
+      {
+        "check": "incorrect-unary",
+        "impact": "Low",
+        "confidence": "Medium"
+      },
+      {
+        "check": "missing-zero-check",
+        "impact": "Low",
+        "confidence": "Medium"
+      },
+      {
+        "check": "reentrancy-benign",
+        "impact": "Low",
+        "confidence": "Medium"
+      },
+      {
+        "check": "reentrancy-events",
+        "impact": "Low",
+        "confidence": "Medium"
+      },
+      {
+        "check": "return-bomb",
+        "impact": "Low",
+        "confidence": "Medium"
+      },
+      {
+        "check": "timestamp",
+        "impact": "Low",
+        "confidence": "Medium"
+      },
+      {
+        "check": "assembly",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "assert-state-change",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "boolean-equal",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "cyclomatic-complexity",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "deprecated-standards",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "erc20-indexed",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "function-init-state",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "incorrect-using-for",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "low-level-calls",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "missing-inheritance",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "naming-convention",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "pragma",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "redundant-statements",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "solc-version",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "unimplemented-functions",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "unindexed-event-address",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "unused-state",
+        "impact": "Informational",
+        "confidence": "High"
+      },
+      {
+        "check": "costly-loop",
+        "impact": "Informational",
+        "confidence": "Medium"
+      },
+      {
+        "check": "dead-code",
+        "impact": "Informational",
+        "confidence": "Medium"
+      },
+      {
+        "check": "reentrancy-unlimited-gas",
+        "impact": "Informational",
+        "confidence": "Medium"
+      },
+      {
+        "check": "too-many-digits",
+        "impact": "Informational",
+        "confidence": "Medium"
+      },
+      {
+        "check": "cache-array-length",
+        "impact": "Optimization",
+        "confidence": "High"
+      },
+      {
+        "check": "constable-states",
+        "impact": "Optimization",
+        "confidence": "High"
+      },
+      {
+        "check": "external-function",
+        "impact": "Optimization",
+        "confidence": "High"
+      },
+      {
+        "check": "immutable-states",
+        "impact": "Optimization",
+        "confidence": "High"
+      },
+      {
+        "check": "var-read-using-this",
+        "impact": "Optimization",
+        "confidence": "High"
+      }
+    ]
+  },
+  "scope": {
+    "solc": "0.8.34",
+    "first_party": [
+      "src/ActionDigest.sol",
+      "src/ComputeToken.sol",
+      "src/GPURegistry.sol",
+      "src/JobEscrow.sol",
+      "src/ResultAnchor.sol"
+    ],
+    "compiled_sources": 35,
+    "contracts_analyzed": 34
+  },
+  "counts": {
+    "all": {
+      "High": 1,
+      "Medium": 10,
+      "Low": 13,
+      "Informational": 59,
+      "Optimization": 0
+    },
+    "first_party": {
+      "High": 0,
+      "Medium": 1,
+      "Low": 4,
+      "Informational": 1,
+      "Optimization": 0
+    },
+    "vendor": {
+      "High": 1,
+      "Medium": 9,
+      "Low": 9,
+      "Informational": 58,
+      "Optimization": 0
+    },
+    "unclassified": {
+      "High": 0,
+      "Medium": 0,
+      "Low": 0,
+      "Informational": 0,
+      "Optimization": 0
+    }
+  },
+  "gate": {
+    "passed": false,
+    "unresolved_high_medium": [
+      "cb31e5c02549cc32f4545b03e02378382fdd3b60ba8def41bb31d0a2892de618",
+      "321d1fef2c65c414ce9e32cb9ca06c928081468c8933fabce1bcc04e4c7b370d",
+      "3e21bbc49957da86de9174ff7938f28694f051eb8f5f0769d249e7712176df74",
+      "46101a439a6ca4b477925b21e196352ac107c065eb02d78b99627af63f68cecd",
+      "6531447186da49c2c9cc56c9a15cd0be691dd1fb1816f73202712f99b6a61167",
+      "684a24495ce698fd6c27846d3fda6a1e1ad15b20dce1039f86c14d55326366df",
+      "7a163fd49492e563becb7693a0f13bfb295c6b635f15c5c7084bbda666027c60",
+      "b635b99497ad5edd9e835a8fc9e828a18047ffdcb71b57ffda992cca0ae9fea8",
+      "d92beaa20741db07d76a2539a33a5a8e9e783c16af88df8f03acb484a2ca30b7",
+      "df415df764da49062ba6548e91cfb4dbda97c89506870402a02f7c6ccac9e9c2",
+      "96bc681857a2ede56839ee55549a044b700072252180e981b0ecf62cf079293f"
+    ]
+  },
+  "findings": [
+    {
+      "id": "cb31e5c02549cc32f4545b03e02378382fdd3b60ba8def41bb31d0a2892de618",
+      "check": "incorrect-exp",
+      "impact": "High",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Math.mulDiv(uint256,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277) has bitwise-xor operator ^ instead of the exponentiation operator **: \n\t - inverse = (3 * denominator) ^ 2 (node_modules/@openzeppelin/contracts/utils/math/Math.sol#259)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "mulDiv",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 206,
+          "last_line": 277,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "inverse = (3 * denominator) ^ 2",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 259,
+          "last_line": 259,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "321d1fef2c65c414ce9e32cb9ca06c928081468c8933fabce1bcc04e4c7b370d",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Math.mulDiv(uint256,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277) performs a multiplication on the result of a division:\n\t- low = low / twos (node_modules/@openzeppelin/contracts/utils/math/Math.sol#247)\n\t- result = low * inverse (node_modules/@openzeppelin/contracts/utils/math/Math.sol#274)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "mulDiv",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 206,
+          "last_line": 277,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "low = low / twos",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 247,
+          "last_line": 247,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "result = low * inverse",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 274,
+          "last_line": 274,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "3e21bbc49957da86de9174ff7938f28694f051eb8f5f0769d249e7712176df74",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Math.invMod(uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#317-363) performs a multiplication on the result of a division:\n\t- quotient = gcd / remainder (node_modules/@openzeppelin/contracts/utils/math/Math.sol#339)\n\t- (gcd,remainder) = (remainder,gcd - remainder * quotient) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#341-348)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "invMod",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 317,
+          "last_line": 363,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "quotient = gcd / remainder",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 339,
+          "last_line": 339,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "(gcd,remainder) = (remainder,gcd - remainder * quotient)",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 341,
+          "last_line": 348,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "46101a439a6ca4b477925b21e196352ac107c065eb02d78b99627af63f68cecd",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Math.mulDiv(uint256,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277) performs a multiplication on the result of a division:\n\t- denominator = denominator / twos (node_modules/@openzeppelin/contracts/utils/math/Math.sol#244)\n\t- inverse *= 2 - denominator * inverse (node_modules/@openzeppelin/contracts/utils/math/Math.sol#268)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "mulDiv",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 206,
+          "last_line": 277,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "denominator = denominator / twos",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 244,
+          "last_line": 244,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "inverse *= 2 - denominator * inverse",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 268,
+          "last_line": 268,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "6531447186da49c2c9cc56c9a15cd0be691dd1fb1816f73202712f99b6a61167",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Math.mulDiv(uint256,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277) performs a multiplication on the result of a division:\n\t- denominator = denominator / twos (node_modules/@openzeppelin/contracts/utils/math/Math.sol#244)\n\t- inverse = (3 * denominator) ^ 2 (node_modules/@openzeppelin/contracts/utils/math/Math.sol#259)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "mulDiv",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 206,
+          "last_line": 277,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "denominator = denominator / twos",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 244,
+          "last_line": 244,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "inverse = (3 * denominator) ^ 2",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 259,
+          "last_line": 259,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "684a24495ce698fd6c27846d3fda6a1e1ad15b20dce1039f86c14d55326366df",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Math.mulDiv(uint256,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277) performs a multiplication on the result of a division:\n\t- denominator = denominator / twos (node_modules/@openzeppelin/contracts/utils/math/Math.sol#244)\n\t- inverse *= 2 - denominator * inverse (node_modules/@openzeppelin/contracts/utils/math/Math.sol#266)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "mulDiv",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 206,
+          "last_line": 277,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "denominator = denominator / twos",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 244,
+          "last_line": 244,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "inverse *= 2 - denominator * inverse",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 266,
+          "last_line": 266,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "7a163fd49492e563becb7693a0f13bfb295c6b635f15c5c7084bbda666027c60",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Math.mulDiv(uint256,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277) performs a multiplication on the result of a division:\n\t- denominator = denominator / twos (node_modules/@openzeppelin/contracts/utils/math/Math.sol#244)\n\t- inverse *= 2 - denominator * inverse (node_modules/@openzeppelin/contracts/utils/math/Math.sol#267)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "mulDiv",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 206,
+          "last_line": 277,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "denominator = denominator / twos",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 244,
+          "last_line": 244,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "inverse *= 2 - denominator * inverse",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 267,
+          "last_line": 267,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "b635b99497ad5edd9e835a8fc9e828a18047ffdcb71b57ffda992cca0ae9fea8",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Math.mulDiv(uint256,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277) performs a multiplication on the result of a division:\n\t- denominator = denominator / twos (node_modules/@openzeppelin/contracts/utils/math/Math.sol#244)\n\t- inverse *= 2 - denominator * inverse (node_modules/@openzeppelin/contracts/utils/math/Math.sol#264)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "mulDiv",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 206,
+          "last_line": 277,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "denominator = denominator / twos",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 244,
+          "last_line": 244,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "inverse *= 2 - denominator * inverse",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 264,
+          "last_line": 264,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "d92beaa20741db07d76a2539a33a5a8e9e783c16af88df8f03acb484a2ca30b7",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Math.mulDiv(uint256,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277) performs a multiplication on the result of a division:\n\t- denominator = denominator / twos (node_modules/@openzeppelin/contracts/utils/math/Math.sol#244)\n\t- inverse *= 2 - denominator * inverse (node_modules/@openzeppelin/contracts/utils/math/Math.sol#263)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "mulDiv",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 206,
+          "last_line": 277,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "denominator = denominator / twos",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 244,
+          "last_line": 244,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "inverse *= 2 - denominator * inverse",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 263,
+          "last_line": 263,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "df415df764da49062ba6548e91cfb4dbda97c89506870402a02f7c6ccac9e9c2",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Math.mulDiv(uint256,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277) performs a multiplication on the result of a division:\n\t- denominator = denominator / twos (node_modules/@openzeppelin/contracts/utils/math/Math.sol#244)\n\t- inverse *= 2 - denominator * inverse (node_modules/@openzeppelin/contracts/utils/math/Math.sol#265)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "mulDiv",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 206,
+          "last_line": 277,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "denominator = denominator / twos",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 244,
+          "last_line": 244,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "inverse *= 2 - denominator * inverse",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 265,
+          "last_line": 265,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "96bc681857a2ede56839ee55549a044b700072252180e981b0ecf62cf079293f",
+      "check": "unused-return",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "first_party",
+      "description": "JobEscrow._checkSignature(JobEscrow.Quote,bytes) (src/JobEscrow.sol#257-263) ignores return value by (recovered,err,None) = ECDSA.tryRecover(digest,signature) (src/JobEscrow.sol#259)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_checkSignature",
+          "file": "src/JobEscrow.sol",
+          "first_line": 257,
+          "last_line": 263,
+          "is_dependency": false
+        },
+        {
+          "type": "node",
+          "name": "(recovered,err,None) = ECDSA.tryRecover(digest,signature)",
+          "file": "src/JobEscrow.sol",
+          "first_line": 259,
+          "last_line": 259,
+          "is_dependency": false
+        }
+      ]
+    },
+    {
+      "id": "08ff68d9f3c9bd0279a315c83170d0c6a7ecc83cba9a558eae5385674c58e3c7",
+      "check": "timestamp",
+      "impact": "Low",
+      "confidence": "Medium",
+      "scope": "first_party",
+      "description": "JobEscrow.bind(bytes32,bytes32) (src/JobEscrow.sol#161-177) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- block.timestamp >= escrow.expiresAt (src/JobEscrow.sol#170)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "bind",
+          "file": "src/JobEscrow.sol",
+          "first_line": 161,
+          "last_line": 177,
+          "is_dependency": false
+        },
+        {
+          "type": "node",
+          "name": "block.timestamp >= escrow.expiresAt",
+          "file": "src/JobEscrow.sol",
+          "first_line": 170,
+          "last_line": 170,
+          "is_dependency": false
+        }
+      ]
+    },
+    {
+      "id": "1cf861baf7663d38aeed1fcbf7966d644f6e5810c4dbe3dbf9b9b9483ce3e577",
+      "check": "timestamp",
+      "impact": "Low",
+      "confidence": "Medium",
+      "scope": "first_party",
+      "description": "JobEscrow.fund(JobEscrow.Quote,bytes) (src/JobEscrow.sol#133-159) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- block.timestamp >= quote.expiresAt (src/JobEscrow.sol#141)\n\t- quote.expiresAt - block.timestamp > maxQuoteTtl (src/JobEscrow.sol#142)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "fund",
+          "file": "src/JobEscrow.sol",
+          "first_line": 133,
+          "last_line": 159,
+          "is_dependency": false
+        },
+        {
+          "type": "node",
+          "name": "block.timestamp >= quote.expiresAt",
+          "file": "src/JobEscrow.sol",
+          "first_line": 141,
+          "last_line": 141,
+          "is_dependency": false
+        },
+        {
+          "type": "node",
+          "name": "quote.expiresAt - block.timestamp > maxQuoteTtl",
+          "file": "src/JobEscrow.sol",
+          "first_line": 142,
+          "last_line": 142,
+          "is_dependency": false
+        }
+      ]
+    },
+    {
+      "id": "3d609854ce29a046c5147690f4c42ec97e2c9f70c223e7dd22120dae612107bc",
+      "check": "timestamp",
+      "impact": "Low",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "AccessControlDefaultAdminRules.acceptDefaultAdminTransfer() (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#225-232) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- _msgSender() != newDefaultAdmin (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#227)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "acceptDefaultAdminTransfer",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 225,
+          "last_line": 232,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "_msgSender() != newDefaultAdmin",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 227,
+          "last_line": 227,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "3f5feb167f054b83f543ccf0e7ea9d57e8eece052917099418c28b56cc085e19",
+      "check": "timestamp",
+      "impact": "Low",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "AccessControlDefaultAdminRules._grantRole(bytes32,address) (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#131-139) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- defaultAdmin() != address(0) (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#133)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_grantRole",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 131,
+          "last_line": 139,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "defaultAdmin() != address(0)",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 133,
+          "last_line": 133,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "6e8a3bdad9fe0373503bad973f56d581f45d1cba5655b19f70022c1414cb2aa9",
+      "check": "timestamp",
+      "impact": "Low",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "AccessControlDefaultAdminRules._hasSchedulePassed(uint48) (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#369-371) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- schedule < block.timestamp (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#370)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_hasSchedulePassed",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 369,
+          "last_line": 371,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "schedule < block.timestamp",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 370,
+          "last_line": 370,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "8a6ef862b6205094ac2263271521fecf68dddc5c16b43fc3a73a1aa6c6757a9e",
+      "check": "timestamp",
+      "impact": "Low",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "AccessControlDefaultAdminRules.renounceRole(bytes32,address) (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#111-120) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- role == DEFAULT_ADMIN_ROLE && account == defaultAdmin() (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#112)\n\t- newDefaultAdmin != address(0) || ! _isScheduleSet(schedule) || ! _hasSchedulePassed(schedule) (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#114)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "renounceRole",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 111,
+          "last_line": 120,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "role == DEFAULT_ADMIN_ROLE && account == defaultAdmin()",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 112,
+          "last_line": 112,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "newDefaultAdmin != address(0) || ! _isScheduleSet(schedule) || ! _hasSchedulePassed(schedule)",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 114,
+          "last_line": 114,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "9028c9ad9e151fb78c02d52e19afe3f771d2b0d35fe180d90a635ed015a479c0",
+      "check": "timestamp",
+      "impact": "Low",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "AccessControlDefaultAdminRules.pendingDefaultAdminDelay() (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#180-183) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- (_isScheduleSet(schedule) && ! _hasSchedulePassed(schedule)) (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#182)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "pendingDefaultAdminDelay",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 180,
+          "last_line": 183,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "(_isScheduleSet(schedule) && ! _hasSchedulePassed(schedule))",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 182,
+          "last_line": 182,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "a080508515f53b74be8cfac6810d41171edc330bc4fce1a5f3593a5ff99167f4",
+      "check": "timestamp",
+      "impact": "Low",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "AccessControlDefaultAdminRules._acceptDefaultAdminTransfer() (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#239-248) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- ! _isScheduleSet(schedule) || ! _hasSchedulePassed(schedule) (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#241)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_acceptDefaultAdminTransfer",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 239,
+          "last_line": 248,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "! _isScheduleSet(schedule) || ! _hasSchedulePassed(schedule)",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 241,
+          "last_line": 241,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "c9474ed382fe659a80e76507fc045b46967c63a88ac04a19830150b5f3067705",
+      "check": "timestamp",
+      "impact": "Low",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "AccessControlDefaultAdminRules._isScheduleSet(uint48) (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#362-364) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- schedule != 0 (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#363)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_isScheduleSet",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 362,
+          "last_line": 364,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "schedule != 0",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 363,
+          "last_line": 363,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "cf11025052aa763d326730f3f6d59a90b625d9e228b74b45d3402cb09a39a67f",
+      "check": "timestamp",
+      "impact": "Low",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "AccessControlDefaultAdminRules.defaultAdminDelay() (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#174-177) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- (_isScheduleSet(schedule) && _hasSchedulePassed(schedule)) (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#176)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "defaultAdminDelay",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 174,
+          "last_line": 177,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "(_isScheduleSet(schedule) && _hasSchedulePassed(schedule))",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 176,
+          "last_line": 176,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "f0c26f919c0fd58d3a44d61a19616e750776fc0838457f22f0bd6afa0cbdabb1",
+      "check": "timestamp",
+      "impact": "Low",
+      "confidence": "Medium",
+      "scope": "first_party",
+      "description": "ComputeToken.mintClaim(bytes32,address,uint64,uint64) (src/ComputeToken.sol#54-72) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- claimEpoch != block.timestamp / 86400 (src/ComputeToken.sol#61)\n\t- block.timestamp >= expiresAt (src/ComputeToken.sol#62)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "mintClaim",
+          "file": "src/ComputeToken.sol",
+          "first_line": 54,
+          "last_line": 72,
+          "is_dependency": false
+        },
+        {
+          "type": "node",
+          "name": "claimEpoch != block.timestamp / 86400",
+          "file": "src/ComputeToken.sol",
+          "first_line": 61,
+          "last_line": 61,
+          "is_dependency": false
+        },
+        {
+          "type": "node",
+          "name": "block.timestamp >= expiresAt",
+          "file": "src/ComputeToken.sol",
+          "first_line": 62,
+          "last_line": 62,
+          "is_dependency": false
+        }
+      ]
+    },
+    {
+      "id": "f8035f2df0f11e301652a47e1a322e64011156b9ff3083b3b3fc26ac7c336f64",
+      "check": "timestamp",
+      "impact": "Low",
+      "confidence": "Medium",
+      "scope": "first_party",
+      "description": "JobEscrow.reclaimExpired(bytes32) (src/JobEscrow.sol#180-191) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- block.timestamp < escrow.expiresAt (src/JobEscrow.sol#184)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "reclaimExpired",
+          "file": "src/JobEscrow.sol",
+          "first_line": 180,
+          "last_line": 191,
+          "is_dependency": false
+        },
+        {
+          "type": "node",
+          "name": "block.timestamp < escrow.expiresAt",
+          "file": "src/JobEscrow.sol",
+          "first_line": 184,
+          "last_line": 184,
+          "is_dependency": false
+        }
+      ]
+    },
+    {
+      "id": "f8235e2e0d345b25d0c7c63c881c61892eded83a6c2f1f84042da3b693b63e53",
+      "check": "timestamp",
+      "impact": "Low",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "AccessControlDefaultAdminRules._revokeRole(bytes32,address) (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#142-147) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- role == DEFAULT_ADMIN_ROLE && account == defaultAdmin() (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#143)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_revokeRole",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 142,
+          "last_line": 147,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "role == DEFAULT_ADMIN_ROLE && account == defaultAdmin()",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 143,
+          "last_line": 143,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "02f5259e080856d63e5545d201ae538dd6b493b8f5a09e4287364c8b9a650872",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "SafeCast.toUint(bool) (node_modules/@openzeppelin/contracts/utils/math/SafeCast.sol#1157-1161) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/math/SafeCast.sol#1158-1160)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "toUint",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/SafeCast.sol",
+          "first_line": 1157,
+          "last_line": 1161,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/SafeCast.sol",
+          "first_line": 1158,
+          "last_line": 1160,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "054be2726c041e3fb58c31a34494cdcecaeaee608fbdb1976c6606f26d6559fd",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "StorageSlot.getAddressSlot(bytes32) (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#66-70) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#67-69)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "getAddressSlot",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 66,
+          "last_line": 70,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 67,
+          "last_line": 69,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "07de372df94c05347afe1c70e8d8840305e76ccc1afb44ef8f7894330f237864",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "MessageHashUtils.toEthSignedMessageHash(bytes32) (node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol#32-38) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol#33-37)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "toEthSignedMessageHash",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol",
+          "first_line": 32,
+          "last_line": 38,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol",
+          "first_line": 33,
+          "last_line": 37,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "171b718164f29158ac088e2b82ca85ccfd79cf986b0d37ffbe82b33fffd4b810",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "SafeERC20._safeTransfer(IERC20,address,uint256,bool) (node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol#176-200) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol#179-199)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_safeTransfer",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol",
+          "first_line": 176,
+          "last_line": 200,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol",
+          "first_line": 179,
+          "last_line": 199,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "1d9c8dc4b0d4f966e8912b1a90b4b796cd26780540342e153263f7b13a68c76b",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "ECDSA.tryRecoverCalldata(bytes32,bytes) (node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol#85-104) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol#95-99)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "tryRecoverCalldata",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol",
+          "first_line": 85,
+          "last_line": 104,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol",
+          "first_line": 95,
+          "last_line": 99,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "1fc458f799c39499b7d6bbc36761d6360921e3c90ba6991cd09f084db9c8ffa9",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Math.tryModExp(bytes,bytes,bytes) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#451-473) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/math/Math.sol#463-472)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "tryModExp",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 451,
+          "last_line": 473,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 463,
+          "last_line": 472,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "21684b209ba0488d2402f71bd0b02a0cd89e3aa4816931bf48baed9a68f039b0",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "ShortStrings.toString(ShortString) (node_modules/@openzeppelin/contracts/utils/ShortStrings.sol#63-72) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/ShortStrings.sol#67-70)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "toString",
+          "file": "node_modules/@openzeppelin/contracts/utils/ShortStrings.sol",
+          "first_line": 63,
+          "last_line": 72,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/ShortStrings.sol",
+          "first_line": 67,
+          "last_line": 70,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "264c3ea2ec5f81f48f40bc32de2e71f4534bc537579c0899d8e1bc23ed94c652",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "StorageSlot.getUint256Slot(bytes32) (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#93-97) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#94-96)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "getUint256Slot",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 93,
+          "last_line": 97,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 94,
+          "last_line": 96,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "2b68210da2254a4c774852dc2843b179736db658113678337f8783ea24567681",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Bytes._unsafeReadBytesOffset(bytes,uint256) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#326-331) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Bytes.sol#328-330)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_unsafeReadBytesOffset",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 326,
+          "last_line": 331,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 328,
+          "last_line": 330,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "41e61d98f9bff261dbf8a11664f6c8b8c3af74cc177f0b573c779abdfc2223bd",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Math.log2(uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#619-658) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/math/Math.sol#655-657)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "log2",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 619,
+          "last_line": 658,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 655,
+          "last_line": 657,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "4d3a671c5e7a65e622a8d2c04b0c6e905f058c8b85eea36c76fabb99eba339be",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Strings.toChecksumHexString(address) (node_modules/@openzeppelin/contracts/utils/Strings.sol#108-126) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Strings.sol#113-115)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "toChecksumHexString",
+          "file": "node_modules/@openzeppelin/contracts/utils/Strings.sol",
+          "first_line": 108,
+          "last_line": 126,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Strings.sol",
+          "first_line": 113,
+          "last_line": 115,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "4ffcc4bc56133512f291e0c8f23819ab8446934f704bebe05592aa8eea731e00",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "StorageSlot.getBooleanSlot(bytes32) (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#75-79) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#76-78)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "getBooleanSlot",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 75,
+          "last_line": 79,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 76,
+          "last_line": 78,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "59d29456e4e62641cc23515aa0bb393d7dae4fd0be0fceecdb3fb29b94d34488",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "ECDSA.parseCalldata(bytes) (node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol#245-268) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol#246-267)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "parseCalldata",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol",
+          "first_line": 245,
+          "last_line": 268,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol",
+          "first_line": 246,
+          "last_line": 267,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "5a10d00c770ab303360b63085e17d03f2337465ca7836c9939b8aeeb06d648aa",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "MessageHashUtils.toDataWithIntendedValidatorHash(address,bytes32) (node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol#71-81) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol#75-80)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "toDataWithIntendedValidatorHash",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol",
+          "first_line": 71,
+          "last_line": 81,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol",
+          "first_line": 75,
+          "last_line": 80,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "612a9dc8c9c1dbfe7add1f8af0f4900582be8dddb47a4de76e5fa917021b0b88",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "StorageSlot.getBytes32Slot(bytes32) (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#84-88) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#85-87)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "getBytes32Slot",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 84,
+          "last_line": 88,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 85,
+          "last_line": 87,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "69b423846ed978d0b5b5b4ef2cf749ce3cc0d690145d8c338a5bc423705c367f",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "SafeERC20._safeApprove(IERC20,address,uint256,bool) (node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol#255-279) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol#258-278)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_safeApprove",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol",
+          "first_line": 255,
+          "last_line": 279,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol",
+          "first_line": 258,
+          "last_line": 278,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "6ab1e1747dbc6d1fdd5981a182316d2004e37d00c32c3bbe6864dda6614f2b48",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Bytes.replace(bytes,uint256,bytes,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#154-172) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Bytes.sol#167-169)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "replace",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 154,
+          "last_line": 172,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 167,
+          "last_line": 169,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "6b9e67291c502e0170fe7e856173b7dfdc60a14ed74cc695b43324c0047fff70",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Panic.panic(uint256) (node_modules/@openzeppelin/contracts/utils/Panic.sol#50-56) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Panic.sol#51-55)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "panic",
+          "file": "node_modules/@openzeppelin/contracts/utils/Panic.sol",
+          "first_line": 50,
+          "last_line": 56,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Panic.sol",
+          "first_line": 51,
+          "last_line": 55,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "75081d69b36828ba91ac1151c685b1aebadd0ba1df9c8d90ad44a18feb32c7ff",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Bytes.splice(bytes,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#117-129) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Bytes.sol#123-126)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "splice",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 117,
+          "last_line": 129,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 123,
+          "last_line": 126,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "76502d1be4f6d19cafe0691c0f0f12ee6bd060f0d2e31208ded3c04716e69dd3",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "StorageSlot.getInt256Slot(bytes32) (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#102-106) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#103-105)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "getInt256Slot",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 102,
+          "last_line": 106,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 103,
+          "last_line": 105,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "8887dfdd2cca0932aa8a47d4fee242700d79106ed3de5917f8bbaa3b3d09c35b",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Bytes.toNibbles(bytes) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#210-245) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Bytes.sol#211-244)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "toNibbles",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 210,
+          "last_line": 245,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 211,
+          "last_line": 244,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "8c68fe113cf75fb4b3e01efbf8a286d356af4fe6d560253ef4480fef00f1ffd7",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "MessageHashUtils.toTypedDataHash(bytes32,bytes32) (node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol#92-100) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol#93-99)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "toTypedDataHash",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol",
+          "first_line": 92,
+          "last_line": 100,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol",
+          "first_line": 93,
+          "last_line": 99,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "8d02d8a507fc80b562bbea7681bb933a839065109fa9f0bd0623f07db75641c8",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Strings._unsafeWriteBytesOffset(bytes,uint256,bytes1) (node_modules/@openzeppelin/contracts/utils/Strings.sol#526-531) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Strings.sol#528-530)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_unsafeWriteBytesOffset",
+          "file": "node_modules/@openzeppelin/contracts/utils/Strings.sol",
+          "first_line": 526,
+          "last_line": 531,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Strings.sol",
+          "first_line": 528,
+          "last_line": 530,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "8f9187b9370698bf3762fb8387168ac3547d1608a4623dce784744bb06c256b5",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "MessageHashUtils.toDomainTypeHash(bytes1) (node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol#182-227) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol#185-226)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "toDomainTypeHash",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol",
+          "first_line": 182,
+          "last_line": 227,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol",
+          "first_line": 185,
+          "last_line": 226,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "8fc877a96d4067319b343c0d9bd2cdbf0f95fd84f867bf804c0023402d21d0a3",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "StorageSlot.getBytesSlot(bytes) (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#138-142) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#139-141)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "getBytesSlot",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 138,
+          "last_line": 142,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 139,
+          "last_line": 141,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "904241742512a631da133983681f96e6e07a9d1b70326c4a1f75d014fed6ff14",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Strings.escapeJSON(string) (node_modules/@openzeppelin/contracts/utils/Strings.sol#461-505) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Strings.sol#468-470)\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Strings.sol#499-502)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "escapeJSON",
+          "file": "node_modules/@openzeppelin/contracts/utils/Strings.sol",
+          "first_line": 461,
+          "last_line": 505,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Strings.sol",
+          "first_line": 468,
+          "last_line": 470,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Strings.sol",
+          "first_line": 499,
+          "last_line": 502,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "96230fa76ad1044328b7e0d998fea87dc0155981c0466586dee3ed183036b1e8",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Math.mulDiv(uint256,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/math/Math.sol#229-236)\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/math/Math.sol#242-251)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "mulDiv",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 206,
+          "last_line": 277,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 229,
+          "last_line": 236,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 242,
+          "last_line": 251,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "98a38daf187a050903d837022e875b739edc787fbc4a7747baf53e811ba118d5",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Math.mul512(uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#37-46) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/math/Math.sol#41-45)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "mul512",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 37,
+          "last_line": 46,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 41,
+          "last_line": 45,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "9afc2c43f065cf3fe1452981a6b55dc27c6bc95642e598da45fa226493eac6cb",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "StorageSlot.getStringSlot(bytes32) (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#111-115) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#112-114)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "getStringSlot",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 111,
+          "last_line": 115,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 112,
+          "last_line": 114,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "9c9a62b0d8bd994f6489fc53e9c267a08738e9d73d6a0bb2550579d19fd616ab",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Strings.toString(uint256) (node_modules/@openzeppelin/contracts/utils/Strings.sol#42-60) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Strings.sol#47-49)\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Strings.sol#52-54)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "toString",
+          "file": "node_modules/@openzeppelin/contracts/utils/Strings.sol",
+          "first_line": 42,
+          "last_line": 60,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Strings.sol",
+          "first_line": 47,
+          "last_line": 49,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Strings.sol",
+          "first_line": 52,
+          "last_line": 54,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "a3713752719363bc9a1061a233c3fe41e5f83c17e73e773ff826405e18599e2e",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "ECDSA.parse(bytes) (node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol#217-240) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol#218-239)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "parse",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol",
+          "first_line": 217,
+          "last_line": 240,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol",
+          "first_line": 218,
+          "last_line": 239,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "a71708395626672417771d87ab5c365818996d0104dabf6b62914f5d3c8c5ad1",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "ECDSA.tryRecover(bytes32,bytes) (node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol#61-80) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol#71-75)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "tryRecover",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol",
+          "first_line": 61,
+          "last_line": 80,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol",
+          "first_line": 71,
+          "last_line": 75,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "c02c94693f1ed27b751965ce8bd5baa2b81c36986dfaeec48291316f2fd50140",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Strings._unsafeReadBytesOffset(bytes,uint256) (node_modules/@openzeppelin/contracts/utils/Strings.sol#513-518) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Strings.sol#515-517)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_unsafeReadBytesOffset",
+          "file": "node_modules/@openzeppelin/contracts/utils/Strings.sol",
+          "first_line": 513,
+          "last_line": 518,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Strings.sol",
+          "first_line": 515,
+          "last_line": 517,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "c242b16f9d7ba2c0f8be576b5fc71ae1951eea16908028f4cd35e032f919a8e5",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "StorageSlot.getStringSlot(string) (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#120-124) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#121-123)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "getStringSlot",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 120,
+          "last_line": 124,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 121,
+          "last_line": 123,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "c9b577be3ced93f22739fffdb6412c478ac11ba4fbfb832a24f271848789988b",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Math.tryMul(uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#73-84) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/math/Math.sol#76-80)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "tryMul",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 73,
+          "last_line": 84,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 76,
+          "last_line": 80,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "caed652e47a43e185998c77581624a067e7fc04ed2f575ac4e35adf387aec115",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Bytes.slice(bytes,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#86-98) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Bytes.sol#93-95)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "slice",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 86,
+          "last_line": 98,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 93,
+          "last_line": 95,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "d157c527fb903d6284db1c35ee7cf183db1be54b3e53913f3390c37f30279328",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Math.tryMod(uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#102-110) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/math/Math.sol#105-108)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "tryMod",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 102,
+          "last_line": 110,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 105,
+          "last_line": 108,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "d4fee22f13e59a3fe9db6750252db29a47d4fdb32128fb1942827c0910e4a97e",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Math.tryDiv(uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#89-97) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/math/Math.sol#92-95)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "tryDiv",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 89,
+          "last_line": 97,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 92,
+          "last_line": 95,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "d78e7e85e12d6bdb74bebffb61bcb33e173d4336ea4af18ae3bd87951c3eef33",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "StorageSlot.getBytesSlot(bytes32) (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#129-133) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#130-132)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "getBytesSlot",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 129,
+          "last_line": 133,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 130,
+          "last_line": 132,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "de7b79eb75a330e845a10745e40ec72277defc0ed834c15639acddc1b9979874",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Math._zeroBytes(bytes) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#478-490) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/math/Math.sol#482-484)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_zeroBytes",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 478,
+          "last_line": 490,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 482,
+          "last_line": 484,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "decf6fd758d052aae22b7826218cade514c9f5db9b747dca732101188dad83bc",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Math.tryModExp(uint256,uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#411-435) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/math/Math.sol#413-434)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "tryModExp",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 411,
+          "last_line": 435,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 413,
+          "last_line": 434,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "e80e676319609904024bc7d6c9c303768dded29efd228990c918a11d543821f2",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "SafeERC20._safeTransferFrom(IERC20,address,address,uint256,bool) (node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol#212-244) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol#221-243)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_safeTransferFrom",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol",
+          "first_line": 212,
+          "last_line": 244,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol",
+          "first_line": 221,
+          "last_line": 243,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "f09d18586120cd164de3ccdde29694a945939c1775f6f7795cec1cc3aec34442",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Bytes.concat(bytes[]) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#183-203) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/Bytes.sol#194-196)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "concat",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 183,
+          "last_line": 203,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 194,
+          "last_line": 196,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "f2906f6dc51a3ca6ec6db0c163e036667be25739e938918f805dd4954be968d7",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Math.add512(uint256,uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#25-30) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/math/Math.sol#26-29)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "add512",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 25,
+          "last_line": 30,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 26,
+          "last_line": 29,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "f40aae5a8261398a8243e2f31b249cb81205bba167fb6fac3d29bce06ce3f56a",
+      "check": "assembly",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "MessageHashUtils.toDomainSeparator(bytes1,bytes32,bytes32,uint256,address,bytes32) (node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol#137-179) uses assembly\n\t- INLINE ASM (node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol#147-178)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "toDomainSeparator",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol",
+          "first_line": 137,
+          "last_line": 179,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol",
+          "first_line": 147,
+          "last_line": 178,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "3b017a983100c1d6eb45a0bf18237dfea5cb2363b86303c9d30db5d587d685b6",
+      "check": "pragma",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "first_party",
+      "description": "6 different versions of Solidity are used:\n\t- Version constraint ^0.8.20 is used by:\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/access/AccessControl.sol#4)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#4)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/token/ERC20/ERC20.sol#4)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/token/ERC20/extensions/ERC20Capped.sol#4)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol#4)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/utils/Context.sol#4)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/utils/Panic.sol#4)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/utils/ReentrancyGuard.sol#4)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/utils/ShortStrings.sol#4)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#5)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol#4)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/utils/introspection/ERC165.sol#4)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/utils/math/Math.sol#4)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/utils/math/SafeCast.sol#5)\n\t\t-^0.8.20 (node_modules/@openzeppelin/contracts/utils/math/SignedMath.sol#4)\n\t- Version constraint >=0.8.4 is used by:\n\t\t->=0.8.4 (node_modules/@openzeppelin/contracts/access/IAccessControl.sol#4)\n\t\t->=0.8.4 (node_modules/@openzeppelin/contracts/access/extensions/IAccessControlDefaultAdminRules.sol#4)\n\t\t->=0.8.4 (node_modules/@openzeppelin/contracts/interfaces/draft-IERC6093.sol#4)\n\t- Version constraint >=0.6.2 is used by:\n\t\t->=0.6.2 (node_modules/@openzeppelin/contracts/interfaces/IERC1363.sol#4)\n\t\t->=0.6.2 (node_modules/@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol#4)\n\t- Version constraint >=0.4.16 is used by:\n\t\t->=0.4.16 (node_modules/@openzeppelin/contracts/interfaces/IERC165.sol#4)\n\t\t->=0.4.16 (node_modules/@openzeppelin/contracts/interfaces/IERC20.sol#4)\n\t\t->=0.4.16 (node_modules/@openzeppelin/contracts/interfaces/IERC5267.sol#4)\n\t\t->=0.4.16 (node_modules/@openzeppelin/contracts/interfaces/IERC5313.sol#4)\n\t\t->=0.4.16 (node_modules/@openzeppelin/contracts/token/ERC20/IERC20.sol#4)\n\t\t->=0.4.16 (node_modules/@openzeppelin/contracts/utils/introspection/IERC165.sol#4)\n\t- Version constraint ^0.8.24 is used by:\n\t\t-^0.8.24 (node_modules/@openzeppelin/contracts/utils/Bytes.sol#4)\n\t\t-^0.8.24 (node_modules/@openzeppelin/contracts/utils/Strings.sol#4)\n\t\t-^0.8.24 (node_modules/@openzeppelin/contracts/utils/cryptography/EIP712.sol#4)\n\t\t-^0.8.24 (node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol#4)\n\t- Version constraint 0.8.34 is used by:\n\t\t-0.8.34 (src/ActionDigest.sol#2)\n\t\t-0.8.34 (src/ComputeToken.sol#2)\n\t\t-0.8.34 (src/GPURegistry.sol#2)\n\t\t-0.8.34 (src/JobEscrow.sol#2)\n\t\t-0.8.34 (src/ResultAnchor.sol#2)",
+      "elements": [
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/access/AccessControl.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/ERC20.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/extensions/ERC20Capped.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/Context.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/Panic.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/ReentrancyGuard.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/ShortStrings.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 5,
+          "last_line": 5,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/introspection/ERC165.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/SafeCast.sol",
+          "first_line": 5,
+          "last_line": 5,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/SignedMath.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.8.4",
+          "file": "node_modules/@openzeppelin/contracts/access/IAccessControl.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.8.4",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/IAccessControlDefaultAdminRules.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.8.4",
+          "file": "node_modules/@openzeppelin/contracts/interfaces/draft-IERC6093.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.6.2",
+          "file": "node_modules/@openzeppelin/contracts/interfaces/IERC1363.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.6.2",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.4.16",
+          "file": "node_modules/@openzeppelin/contracts/interfaces/IERC165.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.4.16",
+          "file": "node_modules/@openzeppelin/contracts/interfaces/IERC20.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.4.16",
+          "file": "node_modules/@openzeppelin/contracts/interfaces/IERC5267.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.4.16",
+          "file": "node_modules/@openzeppelin/contracts/interfaces/IERC5313.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.4.16",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/IERC20.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.4.16",
+          "file": "node_modules/@openzeppelin/contracts/utils/introspection/IERC165.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.24",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.24",
+          "file": "node_modules/@openzeppelin/contracts/utils/Strings.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.24",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/EIP712.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.24",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "0.8.34",
+          "file": "src/ActionDigest.sol",
+          "first_line": 2,
+          "last_line": 2,
+          "is_dependency": false
+        },
+        {
+          "type": "pragma",
+          "name": "0.8.34",
+          "file": "src/ComputeToken.sol",
+          "first_line": 2,
+          "last_line": 2,
+          "is_dependency": false
+        },
+        {
+          "type": "pragma",
+          "name": "0.8.34",
+          "file": "src/GPURegistry.sol",
+          "first_line": 2,
+          "last_line": 2,
+          "is_dependency": false
+        },
+        {
+          "type": "pragma",
+          "name": "0.8.34",
+          "file": "src/JobEscrow.sol",
+          "first_line": 2,
+          "last_line": 2,
+          "is_dependency": false
+        },
+        {
+          "type": "pragma",
+          "name": "0.8.34",
+          "file": "src/ResultAnchor.sol",
+          "first_line": 2,
+          "last_line": 2,
+          "is_dependency": false
+        }
+      ]
+    },
+    {
+      "id": "4571ebe4cf56f60e9faa3cd034ec4804df973f16e0b93ff6097e334c7409fe92",
+      "check": "solc-version",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Version constraint ^0.8.20 contains known severe issues (https://solidity.readthedocs.io/en/latest/bugs.html)\n\t- VerbatimInvalidDeduplication\n\t- FullInlinerNonExpressionSplitArgumentEvaluationOrder\n\t- MissingSideEffectsOnSelectorAccess.\nIt is used by:\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/access/AccessControl.sol#4)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol#4)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/token/ERC20/ERC20.sol#4)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/token/ERC20/extensions/ERC20Capped.sol#4)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol#4)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/utils/Context.sol#4)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/utils/Panic.sol#4)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/utils/ReentrancyGuard.sol#4)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/utils/ShortStrings.sol#4)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/utils/StorageSlot.sol#5)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol#4)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/utils/introspection/ERC165.sol#4)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/utils/math/Math.sol#4)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/utils/math/SafeCast.sol#5)\n\t- ^0.8.20 (node_modules/@openzeppelin/contracts/utils/math/SignedMath.sol#4)",
+      "elements": [
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/access/AccessControl.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/ERC20.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/extensions/ERC20Capped.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/Context.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/Panic.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/ReentrancyGuard.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/ShortStrings.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/StorageSlot.sol",
+          "first_line": 5,
+          "last_line": 5,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/introspection/ERC165.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/SafeCast.sol",
+          "first_line": 5,
+          "last_line": 5,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": "^0.8.20",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/SignedMath.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "462d4fe4fdaf007967c29836a77ce6e3c41c93486ac1fb5ffdae8bfa927d3934",
+      "check": "solc-version",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Version constraint >=0.4.16 contains known severe issues (https://solidity.readthedocs.io/en/latest/bugs.html)\n\t- DirtyBytesArrayToStorage\n\t- ABIDecodeTwoDimensionalArrayMemory\n\t- KeccakCaching\n\t- EmptyByteArrayCopy\n\t- DynamicArrayCleanup\n\t- ImplicitConstructorCallvalueCheck\n\t- TupleAssignmentMultiStackSlotComponents\n\t- MemoryArrayCreationOverflow\n\t- privateCanBeOverridden\n\t- SignedArrayStorageCopy\n\t- ABIEncoderV2StorageArrayWithMultiSlotElement\n\t- DynamicConstructorArgumentsClippedABIV2\n\t- UninitializedFunctionPointerInConstructor_0.4.x\n\t- IncorrectEventSignatureInLibraries_0.4.x\n\t- ExpExponentCleanup\n\t- NestedArrayFunctionCallDecoder\n\t- ZeroFunctionSelector.\nIt is used by:\n\t- >=0.4.16 (node_modules/@openzeppelin/contracts/interfaces/IERC165.sol#4)\n\t- >=0.4.16 (node_modules/@openzeppelin/contracts/interfaces/IERC20.sol#4)\n\t- >=0.4.16 (node_modules/@openzeppelin/contracts/interfaces/IERC5267.sol#4)\n\t- >=0.4.16 (node_modules/@openzeppelin/contracts/interfaces/IERC5313.sol#4)\n\t- >=0.4.16 (node_modules/@openzeppelin/contracts/token/ERC20/IERC20.sol#4)\n\t- >=0.4.16 (node_modules/@openzeppelin/contracts/utils/introspection/IERC165.sol#4)",
+      "elements": [
+        {
+          "type": "pragma",
+          "name": ">=0.4.16",
+          "file": "node_modules/@openzeppelin/contracts/interfaces/IERC165.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.4.16",
+          "file": "node_modules/@openzeppelin/contracts/interfaces/IERC20.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.4.16",
+          "file": "node_modules/@openzeppelin/contracts/interfaces/IERC5267.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.4.16",
+          "file": "node_modules/@openzeppelin/contracts/interfaces/IERC5313.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.4.16",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/IERC20.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.4.16",
+          "file": "node_modules/@openzeppelin/contracts/utils/introspection/IERC165.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "7f03185aacd037ebbf1681286eac42fc34acc45279b764b2a0e4ec1ad9daebef",
+      "check": "solc-version",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Version constraint >=0.6.2 contains known severe issues (https://solidity.readthedocs.io/en/latest/bugs.html)\n\t- MissingSideEffectsOnSelectorAccess\n\t- AbiReencodingHeadOverflowWithStaticArrayCleanup\n\t- DirtyBytesArrayToStorage\n\t- NestedCalldataArrayAbiReencodingSizeValidation\n\t- ABIDecodeTwoDimensionalArrayMemory\n\t- KeccakCaching\n\t- EmptyByteArrayCopy\n\t- DynamicArrayCleanup\n\t- MissingEscapingInFormatting\n\t- ArraySliceDynamicallyEncodedBaseType\n\t- ImplicitConstructorCallvalueCheck\n\t- TupleAssignmentMultiStackSlotComponents\n\t- MemoryArrayCreationOverflow.\nIt is used by:\n\t- >=0.6.2 (node_modules/@openzeppelin/contracts/interfaces/IERC1363.sol#4)\n\t- >=0.6.2 (node_modules/@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol#4)",
+      "elements": [
+        {
+          "type": "pragma",
+          "name": ">=0.6.2",
+          "file": "node_modules/@openzeppelin/contracts/interfaces/IERC1363.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.6.2",
+          "file": "node_modules/@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "f98d46b870f866e769417762f9b58efb74b363bf53ec736ef0b621204448b315",
+      "check": "solc-version",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Version constraint >=0.8.4 contains known severe issues (https://solidity.readthedocs.io/en/latest/bugs.html)\n\t- FullInlinerNonExpressionSplitArgumentEvaluationOrder\n\t- MissingSideEffectsOnSelectorAccess\n\t- AbiReencodingHeadOverflowWithStaticArrayCleanup\n\t- DirtyBytesArrayToStorage\n\t- DataLocationChangeInInternalOverride\n\t- NestedCalldataArrayAbiReencodingSizeValidation\n\t- SignedImmutables.\nIt is used by:\n\t- >=0.8.4 (node_modules/@openzeppelin/contracts/access/IAccessControl.sol#4)\n\t- >=0.8.4 (node_modules/@openzeppelin/contracts/access/extensions/IAccessControlDefaultAdminRules.sol#4)\n\t- >=0.8.4 (node_modules/@openzeppelin/contracts/interfaces/draft-IERC6093.sol#4)",
+      "elements": [
+        {
+          "type": "pragma",
+          "name": ">=0.8.4",
+          "file": "node_modules/@openzeppelin/contracts/access/IAccessControl.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.8.4",
+          "file": "node_modules/@openzeppelin/contracts/access/extensions/IAccessControlDefaultAdminRules.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        },
+        {
+          "type": "pragma",
+          "name": ">=0.8.4",
+          "file": "node_modules/@openzeppelin/contracts/interfaces/draft-IERC6093.sol",
+          "first_line": 4,
+          "last_line": 4,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "5b08301e8648d88e4cc740cc85995aa02917ecb8ccef3ef89d067cf5d80e4685",
+      "check": "naming-convention",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Function EIP712._EIP712Version() (node_modules/@openzeppelin/contracts/utils/cryptography/EIP712.sol#157-159) is not in mixedCase",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_EIP712Version",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/EIP712.sol",
+          "first_line": 157,
+          "last_line": 159,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "db96ea04e6546eb3d22674155940655c8a832e0e60c564b72e5f02f0c4ebf387",
+      "check": "naming-convention",
+      "impact": "Informational",
+      "confidence": "High",
+      "scope": "vendor",
+      "description": "Function EIP712._EIP712Name() (node_modules/@openzeppelin/contracts/utils/cryptography/EIP712.sol#146-148) is not in mixedCase",
+      "elements": [
+        {
+          "type": "function",
+          "name": "_EIP712Name",
+          "file": "node_modules/@openzeppelin/contracts/utils/cryptography/EIP712.sol",
+          "first_line": 146,
+          "last_line": 148,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "10f719f08bd608378dcfa92b9b87d7104953046750f40ddcd6f8c77bd504877a",
+      "check": "too-many-digits",
+      "impact": "Informational",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Bytes.toNibbles(bytes) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#210-245) uses literals with too many digits:\n\t- chunk_toNibbles_asm_0 = 0x00000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffff & chunk_toNibbles_asm_0 << 32 | chunk_toNibbles_asm_0 (node_modules/@openzeppelin/contracts/utils/Bytes.sol#226-229)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "toNibbles",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 210,
+          "last_line": 245,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "chunk_toNibbles_asm_0 = 0x00000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffff & chunk_toNibbles_asm_0 << 32 | chunk_toNibbles_asm_0",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 226,
+          "last_line": 229,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "37099ebc569262e04282f20de01c8b048680e2a4355932c0e3bd808a2bef7f4b",
+      "check": "too-many-digits",
+      "impact": "Informational",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Math.log2(uint256) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#619-658) uses literals with too many digits:\n\t- r = r | byte(uint256,uint256)(x >> r,0x0000010102020202030303030303030300000000000000000000000000000000) (node_modules/@openzeppelin/contracts/utils/math/Math.sol#656)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "log2",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 619,
+          "last_line": 658,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "r = r | byte(uint256,uint256)(x >> r,0x0000010102020202030303030303030300000000000000000000000000000000)",
+          "file": "node_modules/@openzeppelin/contracts/utils/math/Math.sol",
+          "first_line": 656,
+          "last_line": 656,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "5c0b598507d1697674c5e292672c23f09d1df755babcec8746c61b4644eb380a",
+      "check": "too-many-digits",
+      "impact": "Informational",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "ShortStrings.slitherConstructorConstantVariables() (node_modules/@openzeppelin/contracts/utils/ShortStrings.sol#40-122) uses literals with too many digits:\n\t- FALLBACK_SENTINEL = 0x00000000000000000000000000000000000000000000000000000000000000FF (node_modules/@openzeppelin/contracts/utils/ShortStrings.sol#42)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "slitherConstructorConstantVariables",
+          "file": "node_modules/@openzeppelin/contracts/utils/ShortStrings.sol",
+          "first_line": 40,
+          "last_line": 122,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "FALLBACK_SENTINEL = 0x00000000000000000000000000000000000000000000000000000000000000FF",
+          "file": "node_modules/@openzeppelin/contracts/utils/ShortStrings.sol",
+          "first_line": 42,
+          "last_line": 42,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "8ac9aa4c0279bf816857c309e46d8b6b689fa04dfa34c2fbe0113ce940274f63",
+      "check": "too-many-digits",
+      "impact": "Informational",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Bytes.reverseBytes32(bytes32) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#258-272) uses literals with too many digits:\n\t- value = ((value >> 32) & 0x00000000FFFFFFFF00000000FFFFFFFF00000000FFFFFFFF00000000FFFFFFFF) | ((value & 0x00000000FFFFFFFF00000000FFFFFFFF00000000FFFFFFFF00000000FFFFFFFF) << 32) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#265-267)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "reverseBytes32",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 258,
+          "last_line": 272,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "value = ((value >> 32) & 0x00000000FFFFFFFF00000000FFFFFFFF00000000FFFFFFFF00000000FFFFFFFF) | ((value & 0x00000000FFFFFFFF00000000FFFFFFFF00000000FFFFFFFF00000000FFFFFFFF) << 32)",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 265,
+          "last_line": 267,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "a712f76fe8ca730fc28e88827bbcbc4f76f8e9ed21d6da756d32498a0ebc7af6",
+      "check": "too-many-digits",
+      "impact": "Informational",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Bytes.toNibbles(bytes) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#210-245) uses literals with too many digits:\n\t- chunk_toNibbles_asm_0 = 0x0000000000000000ffffffffffffffff0000000000000000ffffffffffffffff & chunk_toNibbles_asm_0 << 64 | chunk_toNibbles_asm_0 (node_modules/@openzeppelin/contracts/utils/Bytes.sol#222-225)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "toNibbles",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 210,
+          "last_line": 245,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "chunk_toNibbles_asm_0 = 0x0000000000000000ffffffffffffffff0000000000000000ffffffffffffffff & chunk_toNibbles_asm_0 << 64 | chunk_toNibbles_asm_0",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 222,
+          "last_line": 225,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "d247b812c4883e6529f625c0a64572cfc26152ac54fe8fb57307599afeda9711",
+      "check": "too-many-digits",
+      "impact": "Informational",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Bytes.reverseBytes16(bytes16) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#275-286) uses literals with too many digits:\n\t- value = ((value & 0xFFFFFFFF00000000FFFFFFFF00000000) >> 32) | ((value & 0x00000000FFFFFFFF00000000FFFFFFFF) << 32) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#282-284)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "reverseBytes16",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 275,
+          "last_line": 286,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "value = ((value & 0xFFFFFFFF00000000FFFFFFFF00000000) >> 32) | ((value & 0x00000000FFFFFFFF00000000FFFFFFFF) << 32)",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 282,
+          "last_line": 284,
+          "is_dependency": true
+        }
+      ]
+    },
+    {
+      "id": "fca20d7d3c93e7f48731dc95d5002acf93924353c1ec37b0bcdb8c6bac48b7c2",
+      "check": "too-many-digits",
+      "impact": "Informational",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "description": "Bytes.reverseBytes32(bytes32) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#258-272) uses literals with too many digits:\n\t- value = ((value >> 64) & 0x0000000000000000FFFFFFFFFFFFFFFF0000000000000000FFFFFFFFFFFFFFFF) | ((value & 0x0000000000000000FFFFFFFFFFFFFFFF0000000000000000FFFFFFFFFFFFFFFF) << 64) (node_modules/@openzeppelin/contracts/utils/Bytes.sol#268-270)",
+      "elements": [
+        {
+          "type": "function",
+          "name": "reverseBytes32",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 258,
+          "last_line": 272,
+          "is_dependency": true
+        },
+        {
+          "type": "node",
+          "name": "value = ((value >> 64) & 0x0000000000000000FFFFFFFFFFFFFFFF0000000000000000FFFFFFFFFFFFFFFF) | ((value & 0x0000000000000000FFFFFFFFFFFFFFFF0000000000000000FFFFFFFFFFFFFFFF) << 64)",
+          "file": "node_modules/@openzeppelin/contracts/utils/Bytes.sol",
+          "first_line": 268,
+          "last_line": 270,
+          "is_dependency": true
+        }
+      ]
+    }
+  ]
+}

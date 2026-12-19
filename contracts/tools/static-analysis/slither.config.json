@@ -1,0 +1,22 @@
+{
+  "detectors_to_run": "all",
+  "detectors_to_exclude": "",
+  "detectors_to_include": "",
+  "exclude_informational": false,
+  "exclude_optimization": false,
+  "exclude_low": false,
+  "exclude_medium": false,
+  "exclude_high": false,
+  "exclude_dependencies": false,
+  "filter_paths": "",
+  "include_paths": "",
+  "fail_pedantic": false,
+  "fail_low": false,
+  "fail_medium": false,
+  "fail_high": false,
+  "disable_color": true,
+  "solc_disable_warnings": false,
+  "compile_force_framework": "foundry",
+  "foundry_compile_all": false,
+  "ignore_compile": false
+}
