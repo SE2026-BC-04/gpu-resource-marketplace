@@ -1,0 +1,132 @@
+"""Protected reader of C-COMPARE (C04A): the real ``ProtectedEvidenceSource`` and the provider built on it.
+
+The connection is INJECTED. It must be the login of the protected-reader group (column ``SELECT`` only, no write, no
+``seed_value``, member of no other group). This module creates no role, login, grant or password, and reads no
+configuration: with no factory the provider is not built and ``NoTrustedEvidence`` stays the default of the resolver.
+
+Exactly ONE statement reads the Dispute, its accepted receipt and its reference, so the evidence version and every
+compared value come from one snapshot. It never names ``seed_value``. Nothing is logged. A database error is not kept,
+chained or returned: it can carry a column or a value, so it becomes ``CAPABILITY_UNAVAILABLE``.
+
+The provider calls the source outside every lock of the resolver (DEC-P3-BDIS-COMPARE-CALL-05, option A); this module
+holds no lock and takes no advisory lock. The lock-time recheck of the version belongs to the resolver (TV2).
+Proposed grants and SQL: ``docs`` delta ``g3_protected_reader_delta`` (PROPOSED, not an authorization).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.engine import Connection
+
+from gpu_marketplace.disputes.comparison import COMPARISON_RULE_REVISION, ReceiptFields, ReferenceFields
+from gpu_marketplace.disputes.comparison_ports import DisputeSubject, Refusal, Refused
+from gpu_marketplace.disputes.resolution_ports import EvidenceVersion, ProtectedVerdict
+from gpu_marketplace.disputes.verdict_provider import EvidenceSnapshot, ProtectedVerdictProvider
+
+# A connection of the protected-reader login, scoped to one read. The factory owns pooling, timeouts and read-only mode.
+ReaderConnectionFactory = Callable[[], AbstractContextManager[Connection]]
+
+# The column list is the whole of what the reader may see. ``seed_value`` is not here and must never be.
+SNAPSHOT_COLUMNS = (
+    "disputes: id, job_id, signed_result_id, status",
+    "signed_results: result_id, job_id, outcome, failure_reason, result_digest",
+    (
+        "simulation_references: job_id, algorithm_version, expected_outcome, expected_failure_reason, expected_digest, "
+        "evidence_version"
+    ),
+)
+
+SNAPSHOT_SQL = text(
+    """
+    SELECT d.id, d.job_id, d.signed_result_id, d.status,
+           s.result_id, s.job_id, s.outcome, s.failure_reason, s.result_digest,
+           r.job_id, r.algorithm_version, r.expected_outcome, r.expected_failure_reason, r.expected_digest,
+           r.evidence_version
+    FROM disputes d
+    LEFT JOIN signed_results s ON s.result_id = d.signed_result_id
+    LEFT JOIN simulation_references r ON r.job_id = d.job_id
+    WHERE d.id = :dispute_id
+    """
+)
+
+
+class PostgresEvidenceSource:
+    """``ProtectedEvidenceSource`` over the injected reader connection. Stateless; safe to share between threads."""
+
+    def __init__(self, connect: ReaderConnectionFactory) -> None:
+        if not callable(connect):
+            raise TypeError("connect is a callable returning a context manager of the reader connection")
+        self._connect = connect
+
+    def _row(self, subject: DisputeSubject) -> tuple[object, ...] | None:
+        with self._connect() as connection:
+            try:
+                return connection.execute(SNAPSHOT_SQL, {"dispute_id": subject.dispute_id}).one_or_none()
+            finally:
+                connection.rollback()  # a read: nothing to commit, and the snapshot ends here
+
+    def read(self, subject: DisputeSubject) -> EvidenceSnapshot | Refusal:
+        try:
+            row = self._row(subject)
+            if row is None:
+                return Refusal.SUBJECT_NOT_ELIGIBLE
+            return _snapshot(row)
+        except Exception:  # noqa: BLE001 - a database error can carry a column or a value: keep nothing of it
+            return Refusal.CAPABILITY_UNAVAILABLE
+
+    def current_version(self, subject: DisputeSubject) -> EvidenceVersion | None:
+        try:
+            row = self._row(subject)
+            if row is None:
+                return None
+            snapshot = _snapshot(row)
+            if type(snapshot) is not EvidenceSnapshot or snapshot.subject != subject:
+                return None
+            return snapshot.evidence if type(snapshot.evidence) is EvidenceVersion else None
+        except Exception:  # noqa: BLE001 - see read()
+            return None
+
+
+def _snapshot(row: tuple[object, ...]) -> EvidenceSnapshot | Refusal:
+    (dispute_id, job_id, signed_result_id, status, result_id, receipt_job_id, outcome, failure_reason, digest) = row[:9]
+    (reference_job_id, algorithm_version, expected_outcome, expected_reason, expected_digest, version) = row[9:]
+    if status != "OPEN":
+        return Refusal.SUBJECT_NOT_ELIGIBLE
+    subject = DisputeSubject(dispute_id=dispute_id, job_id=job_id, result_id=signed_result_id)  # type: ignore[arg-type]
+    if result_id is None:
+        return Refusal.EVIDENCE_UNAVAILABLE
+    if reference_job_id is None:
+        return Refusal.REFERENCE_UNAVAILABLE
+    return EvidenceSnapshot(
+        subject=subject,
+        evidence=EvidenceVersion(version) if type(version) is UUID else version,  # type: ignore[arg-type]
+        rule_revision=COMPARISON_RULE_REVISION,
+        receipt=ReceiptFields(receipt_job_id, result_id, outcome, failure_reason, digest),  # type: ignore[arg-type]
+        reference=ReferenceFields(
+            reference_job_id,
+            algorithm_version,
+            expected_outcome,
+            expected_reason,
+            expected_digest,  # type: ignore[arg-type]
+        ),
+    )
+
+
+class ProtectedReferenceProvider:
+    """``ProtectedVerdictPort`` over the protected reader. Build it only with an injected reader connection factory."""
+
+    def __init__(self, connect: ReaderConnectionFactory) -> None:
+        self._provider = ProtectedVerdictProvider(PostgresEvidenceSource(connect))
+
+    def verdict(self, subject: DisputeSubject) -> ProtectedVerdict | Refused:
+        return self._provider.verdict(subject)
+
+    def __repr__(self) -> str:
+        return "ProtectedReferenceProvider()"
+
+    def __reduce__(self) -> tuple[type, tuple[()]]:
+        raise TypeError("ProtectedReferenceProvider holds a database capability and cannot be serialized")
