@@ -53,19 +53,44 @@ SNAPSHOT_SQL = text(
     """
 )
 
+# D2 option (b) of DEC-P3-BDIS-0031-DESIGN-01: the SAME statement plus the receipt version, so the pair of versions comes
+# from one snapshot. It is used only when the source is built with ``receipt_version=True``, which is allowed only once
+# the real ``signed_results.evidence_version`` column and its reader grant exist (G3 of 0031). It adds exactly one column.
+SNAPSHOT_PAIR_SQL = text(
+    """
+    SELECT d.id, d.job_id, d.signed_result_id, d.status,
+           s.result_id, s.job_id, s.outcome, s.failure_reason, s.result_digest,
+           r.job_id, r.algorithm_version, r.expected_outcome, r.expected_failure_reason, r.expected_digest,
+           r.evidence_version, s.evidence_version
+    FROM disputes d
+    LEFT JOIN signed_results s ON s.result_id = d.signed_result_id
+    LEFT JOIN simulation_references r ON r.job_id = d.job_id
+    WHERE d.id = :dispute_id
+    """
+)
+
 
 class PostgresEvidenceSource:
-    """``ProtectedEvidenceSource`` over the injected reader connection. Stateless; safe to share between threads."""
+    """``ProtectedEvidenceSource`` over the injected reader connection. Stateless; safe to share between threads.
 
-    def __init__(self, connect: ReaderConnectionFactory) -> None:
+    ``receipt_version`` (default False) selects the pair form (reference version, receipt version). It is a seam: leave it
+    off until the real ``signed_results.evidence_version`` column and its reader grant exist; with it off the statement
+    never names the column, so the source works against the schema that has only the reference version.
+    """
+
+    def __init__(self, connect: ReaderConnectionFactory, *, receipt_version: bool = False) -> None:
         if not callable(connect):
             raise TypeError("connect is a callable returning a context manager of the reader connection")
+        if type(receipt_version) is not bool:
+            raise TypeError("receipt_version is a bool")
         self._connect = connect
+        self._pair = receipt_version
 
     def _row(self, subject: DisputeSubject) -> tuple[object, ...] | None:
         with self._connect() as connection:
             try:
-                return connection.execute(SNAPSHOT_SQL, {"dispute_id": subject.dispute_id}).one_or_none()
+                statement = SNAPSHOT_PAIR_SQL if self._pair else SNAPSHOT_SQL
+                return connection.execute(statement, {"dispute_id": subject.dispute_id}).one_or_none()
             finally:
                 connection.rollback()  # a read: nothing to commit, and the snapshot ends here
 
@@ -74,7 +99,7 @@ class PostgresEvidenceSource:
             row = self._row(subject)
             if row is None:
                 return Refusal.SUBJECT_NOT_ELIGIBLE
-            return _snapshot(row)
+            return _snapshot(row, self._pair)
         except Exception:  # noqa: BLE001 - a database error can carry a column or a value: keep nothing of it
             return Refusal.CAPABILITY_UNAVAILABLE
 
@@ -83,7 +108,7 @@ class PostgresEvidenceSource:
             row = self._row(subject)
             if row is None:
                 return None
-            snapshot = _snapshot(row)
+            snapshot = _snapshot(row, self._pair)
             if type(snapshot) is not EvidenceSnapshot or snapshot.subject != subject:
                 return None
             return snapshot.evidence if type(snapshot.evidence) is EvidenceVersion else None
@@ -91,9 +116,21 @@ class PostgresEvidenceSource:
             return None
 
 
-def _snapshot(row: tuple[object, ...]) -> EvidenceSnapshot | Refusal:
+def _evidence(version: object, receipt_version: object, pair: bool) -> object:
+    """The attested version. An unusable value is passed on as it is, so the provider refuses it as unsupported."""
+    if type(version) is not UUID:
+        return version
+    if not pair:
+        return EvidenceVersion(version)
+    if type(receipt_version) is not UUID:
+        return receipt_version  # NULL or unusable receipt version: never made up, refused as unsupported
+    return EvidenceVersion(version, receipt_version)
+
+
+def _snapshot(row: tuple[object, ...], pair: bool = False) -> EvidenceSnapshot | Refusal:
     (dispute_id, job_id, signed_result_id, status, result_id, receipt_job_id, outcome, failure_reason, digest) = row[:9]
-    (reference_job_id, algorithm_version, expected_outcome, expected_reason, expected_digest, version) = row[9:]
+    (reference_job_id, algorithm_version, expected_outcome, expected_reason, expected_digest, version) = row[9:15]
+    receipt_version = row[15] if pair else None
     if status != "OPEN":
         return Refusal.SUBJECT_NOT_ELIGIBLE
     subject = DisputeSubject(dispute_id=dispute_id, job_id=job_id, result_id=signed_result_id)  # type: ignore[arg-type]
@@ -103,7 +140,7 @@ def _snapshot(row: tuple[object, ...]) -> EvidenceSnapshot | Refusal:
         return Refusal.REFERENCE_UNAVAILABLE
     return EvidenceSnapshot(
         subject=subject,
-        evidence=EvidenceVersion(version) if type(version) is UUID else version,  # type: ignore[arg-type]
+        evidence=_evidence(version, receipt_version, pair),  # type: ignore[arg-type]
         rule_revision=COMPARISON_RULE_REVISION,
         receipt=ReceiptFields(receipt_job_id, result_id, outcome, failure_reason, digest),  # type: ignore[arg-type]
         reference=ReferenceFields(
@@ -119,8 +156,8 @@ def _snapshot(row: tuple[object, ...]) -> EvidenceSnapshot | Refusal:
 class ProtectedReferenceProvider:
     """``ProtectedVerdictPort`` over the protected reader. Build it only with an injected reader connection factory."""
 
-    def __init__(self, connect: ReaderConnectionFactory) -> None:
-        self._provider = ProtectedVerdictProvider(PostgresEvidenceSource(connect))
+    def __init__(self, connect: ReaderConnectionFactory, *, receipt_version: bool = False) -> None:
+        self._provider = ProtectedVerdictProvider(PostgresEvidenceSource(connect, receipt_version=receipt_version))
 
     def verdict(self, subject: DisputeSubject) -> ProtectedVerdict | Refused:
         return self._provider.verdict(subject)
