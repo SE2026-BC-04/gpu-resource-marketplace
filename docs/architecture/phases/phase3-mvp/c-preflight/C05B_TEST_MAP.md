@@ -22,6 +22,32 @@ value. No validator, signer, ABI, contract or production parameter is added or c
 | ROLES_DEPLOYMENT section 3, proposed drain order, on-chain part of steps 2, 4 and 5 | `test_old_escrow_drains_in_order_after_its_quotes_expire` |
 | Exits under an early pause, before quotes expire (not the drain order) | `test_old_obligations_drain_while_the_new_version_takes_funds` |
 
+## Added: `contracts/test/PreflightSignedTxCalldata.t.sol` (PASS)
+
+Command, from `contracts/`: `forge test --match-contract PreflightSignedTxCalldataTest` (10 passed, 0 failed), and the
+full `forge test` on this tree (25 suites, 200 passed, 0 failed, 0 skipped; `forge fmt --check`, `forge build`,
+`node tools/check_abi.mjs` and `node tools/check_digests.mjs` all ok). Foundry v1.10.1.
+
+The test reads `test/fixtures/signed-tx/positive_cases.json`, a byte copy of
+`signed-tx-vectors/positive_cases.json` (`fs_permissions` allow only `./test/fixtures`; the vector file is not
+changed). The four contracts are built at the pinned addresses, deployment ID and chain ID, and the stored calldata of
+each case is sent by the pinned role holder of its lane. Per case: the calldata equals the selector and arguments
+re-encoded from the case; the call is accepted; `actionDigestOf` equals `stored.expectedDigest`; the state effect
+holds; the holder of every other lane and a stranger are refused with `AccessControlUnauthorizedAccount`; the same
+calldata sent again is refused (`ClaimAlreadyMinted` or `ActionIdUsed`). It does not run the transaction envelope
+(RLP, signature, gas), which is the relay validator's part.
+
+| Obligation | Test |
+|---|---|
+| Calldata of PV-001 `MINT_CLAIM` (AD-001) on `ComputeToken` | `test_PV001_mint_claim` |
+| Calldata of PV-002..PV-005, the four provider kinds (AD-002..AD-005) on `GPURegistry` | `test_PV002_register_provider`, `test_PV003_update_provider`, `test_PV004_deactivate_provider`, `test_PV005_reactivate_provider` |
+| Calldata of PV-006 `BIND` (AD-006) on `JobEscrow` | `test_PV006_bind` |
+| Calldata of PV-007 `SETTLE` decision 1, PAY (AD-007): payee paid, `PAID`, nothing held | `test_PV007_settle_pay` |
+| Calldata of PV-008 `SETTLE` decision 2, REFUND (no AD case): payer refunded, `REFUNDED`, nothing held; a second settle of the terminal escrow is refused | `test_PV008_settle_refund` |
+| Calldata of PV-009 `PUBLISH` (AD-008) on `ResultAnchor` | `test_PV009_publish` |
+| The fixture holds exactly PV-001..PV-009 in order | `test_fixture_holds_the_nine_positive_cases` |
+| Negative role and replay at the contract, for each of the nine calldata | the same tests |
+
 ## Reused, not repeated
 
 | Obligation | Existing tests |
@@ -40,12 +66,11 @@ value. No validator, signer, ABI, contract or production parameter is added or c
 | Case | Missing prerequisite |
 |---|---|
 | Signed-transaction negatives N-01..N-23 of PR #294 against a validator | a run of the #294 cases (now on main) against the manifest-bound relay validator (Agent B); none is included here |
-| The calldata of the #294 positive cases executed on the contracts | a test input the Foundry `fs_permissions` allow (#294 is on main) |
 | Wallet binding identity against the registry payee | integrated C-WALLET and provider registration |
 | Quote composed from price, snapshot and the API quote signer | D-QUOTE and custody integration |
-| Settlement builder against `settle` | the builder is not on this base |
-| Anchor commitment from canonical custody to `publish` | the custody and publisher path |
-| Finality, reorg, unknown outcome and readback | relay, indexer and database integration |
+| Output of the Python settle builder fed to `settle` | the calldata layout of PV-007 and PV-008 is run above; no run feeds the builder's own output across languages |
+| Anchor commitment from canonical custody to `publish` | the custody and publisher path (the `publish` calldata of PV-009 is run above) |
+| Finality, reorg, unknown outcome and readback; Anvil, relay and indexer integration | relay, indexer and database integration; no Anvil run in this change |
 | Drain order steps 1, 3, 6 and 7: stopping quote issuance, finality of bindings, keeping lanes until reconciled, proof before retiring | off-chain quote issuer, relay, indexer and operations |
-| Static analysis | no tool and version is approved |
+| Static analysis | no approved tool and version; none is installed |
 | Fuzz calibration | open question whether it belongs to C05B or A07B |
