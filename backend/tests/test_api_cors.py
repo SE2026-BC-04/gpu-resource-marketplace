@@ -52,7 +52,13 @@ def _client(*, raise_server_exceptions: bool = True) -> TestClient:
     return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
-def _preflight(path: str, method: str, request_headers: str) -> tuple[int, dict[bytes, bytes]]:
+def _preflight(
+    path: str,
+    method: str,
+    request_headers: str,
+    *,
+    origin: str = ALLOWED_ORIGIN,
+) -> tuple[int, dict[bytes, bytes]]:
     app = create_app(
         Settings(
             _env_file=None,
@@ -84,7 +90,7 @@ def _preflight(path: str, method: str, request_headers: str) -> tuple[int, dict[
                 "query_string": b"",
                 "root_path": "",
                 "headers": [
-                    (b"origin", ALLOWED_ORIGIN.encode()),
+                    (b"origin", origin.encode()),
                     (b"access-control-request-method", method.encode()),
                     (b"access-control-request-headers", request_headers.encode()),
                 ],
@@ -149,6 +155,18 @@ def test_attachment_delete_preflight_allows_delete_and_authorization() -> None:
     assert headers[b"access-control-allow-origin"] == ALLOWED_ORIGIN.encode()
     assert b"DELETE" in headers[b"access-control-allow-methods"]
     assert b"authorization" in headers[b"access-control-allow-headers"].lower()
+
+
+def test_attachment_delete_preflight_rejects_unconfigured_origin() -> None:
+    status, headers = _preflight(
+        "/api/v1/artifacts/00000000-0000-4000-8000-000000000001",
+        "DELETE",
+        "authorization",
+        origin="https://untrusted.example",
+    )
+
+    assert status == 400
+    assert b"access-control-allow-origin" not in headers
 
 
 def test_authenticated_get_preflight_and_request_allow_authorization() -> None:
