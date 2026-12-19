@@ -28,6 +28,8 @@ from gpu_marketplace.storage.ports import (
     ArtifactState as State,
     AttachmentPin as Pin,
     AttachmentRef as Ref,
+    FinalizeDisposition,
+    FinalizeResult,
     ObjectManifest as Manifest,
     ReserveUpload as Request,
     UploadReservation as Reservation,
@@ -168,6 +170,21 @@ class FakeArtifactStore:
             self.fail_after_finalize_once = False
             raise StoreError("STORAGE_UNAVAILABLE")
         return manifest
+
+    def finalize_upload_result(
+        self, *, principal: AuthenticatedPrincipal, reservation_id: UUID
+    ) -> FinalizeResult:
+        _, reservation = next(
+            (request, reservation)
+            for request, reservation in self.reservations.values()
+            if reservation.reservation_id == reservation_id
+        )
+        replayed = reservation.object_id in self.manifests
+        manifest = self.finalize_upload(principal=principal, reservation_id=reservation_id)
+        return FinalizeResult(
+            manifest,
+            FinalizeDisposition.REPLAYED if replayed else FinalizeDisposition.CREATED,
+        )
 
     def get_manifest(self, *, principal: AuthenticatedPrincipal, object_id: UUID) -> Manifest:
         self.seen_principals.append(principal)
@@ -319,7 +336,7 @@ def test_upload_uses_authenticated_owner_and_replays_same_reservation_key() -> N
     assert first == second
     assert store.created_reservations == 1
     assert store.reserve_calls == 2
-    assert store.finalize_calls == 1
+    assert store.finalize_calls == 2
     assert len(store.upload_calls) == 1
     assert all(seen is principal for seen in store.seen_principals)
 
@@ -493,7 +510,42 @@ def test_finalize_unknown_commit_returns_same_manifest_without_reupload() -> Non
     assert replay == manifest.ref
     assert store.created_reservations == 1
     assert len(store.upload_calls) == 1
+    assert store.finalize_calls == 2
+
+
+def test_prepare_upload_result_preserves_authoritative_created_disposition() -> None:
+    principal = _principal()
+    store = FakeArtifactStore()
+    result = AttachmentConsumer(store=store).prepare_upload_result(
+        principal=principal, request=_request(), chunks=[b"data"]
+    )
+
+    assert isinstance(result, FinalizeResult)
+    assert result.disposition is FinalizeDisposition.CREATED
+    assert result.manifest.ref.object_id == next(iter(store.manifests))
     assert store.finalize_calls == 1
+
+
+def test_prepare_upload_result_reconciles_unknown_commit_as_replayed() -> None:
+    principal = _principal()
+    store = FakeArtifactStore()
+    store.fail_after_finalize_once = True
+    consumer = AttachmentConsumer(store=store)
+
+    with pytest.raises(AttachmentStoreFailure) as raised:
+        consumer.prepare_upload_result(
+            principal=principal, request=_request(), chunks=[b"data"]
+        )
+    assert raised.value.operation is AttachmentStoreOperation.FINALIZE_UPLOAD
+    assert raised.value.code is ArtifactErrorCode.STORAGE_UNAVAILABLE
+
+    result = consumer.prepare_upload_result(
+        principal=principal, request=_request(), chunks=[b"data"]
+    )
+    assert result.disposition is FinalizeDisposition.REPLAYED
+    assert result.manifest.ref == next(iter(store.manifests.values())).ref
+    assert len(store.upload_calls) == 1
+    assert store.finalize_calls == 2
 
 
 def test_finalize_replay_resumes_verifying_state_without_reupload() -> None:

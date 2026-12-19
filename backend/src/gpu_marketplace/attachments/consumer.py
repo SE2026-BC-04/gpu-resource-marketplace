@@ -31,6 +31,8 @@ from gpu_marketplace.storage.ports import (
     ArtifactStore,
     AttachmentPin,
     AttachmentRef,
+    FinalizeDisposition,
+    FinalizeResult,
     ObjectManifest,
     ReserveUpload,
     UploadReservation,
@@ -95,7 +97,23 @@ class AttachmentConsumer:
         request: ReserveUpload,
         chunks: Iterable[bytes],
     ) -> AttachmentRef:
-        """Reserve, stream, and finalize using the caller's stable request key.
+        """Legacy ref-only wrapper for callers that do not expose HTTP status.
+
+        Status-sensitive API code should call :meth:`prepare_upload_result` and
+        preserve the store's authoritative CREATED/REPLAYED disposition.
+        """
+        return self.prepare_upload_result(
+            principal=principal, request=request, chunks=chunks
+        ).manifest.ref
+
+    def prepare_upload_result(
+        self,
+        *,
+        principal: ArtifactPrincipal,
+        request: ReserveUpload,
+        chunks: Iterable[bytes],
+    ) -> FinalizeResult:
+        """Reserve, stream, and finalize without discarding authoritative disposition.
 
         ``chunks`` must be the complete content. A retry resends it from the
         beginning; the store replaces staging bytes rather than appending.
@@ -149,7 +167,20 @@ class AttachmentConsumer:
                 raise AttachmentConsumerError(
                     AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
                 )
-            return existing_ref
+            result = self._finalize_upload_result(
+                principal=principal,
+                reservation_id=reservation_id,
+                request=request,
+                object_id=object_id,
+            )
+            if (
+                result.disposition is not FinalizeDisposition.REPLAYED
+                or result.manifest.ref != existing_ref
+            ):
+                raise AttachmentConsumerError(
+                    AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+                )
+            return result
 
         try:
             _store_call(
@@ -167,30 +198,49 @@ class AttachmentConsumer:
             # outcome became unknown. Upload cannot alter that recorded staged
             # version; asking finalize again lets the store reconcile it or
             # return the state-specific failure without copying another version.
-            manifest = _store_call(
-                AttachmentStoreOperation.FINALIZE_UPLOAD,
-                lambda: self._store.finalize_upload(
-                    principal=principal, reservation_id=reservation_id
-                ),
-            )
-        else:
-            manifest = _store_call(
-                AttachmentStoreOperation.FINALIZE_UPLOAD,
-                lambda: self._store.finalize_upload(
-                    principal=principal, reservation_id=reservation_id
-                ),
-            )
-        ref = self._validate_manifest(
+        result = self._finalize_upload_result(
             principal=principal,
-            manifest=manifest,
-            expected_purpose=request.purpose,
-            expected_object_id=object_id,
+            reservation_id=reservation_id,
+            request=request,
+            object_id=object_id,
         )
-        if ref.sha256 != request.sha256 or ref.size_bytes != request.size_bytes:
+        return result
+
+    def _finalize_upload_result(
+        self,
+        *,
+        principal: ArtifactPrincipal,
+        reservation_id: UUID,
+        request: ReserveUpload,
+        object_id: UUID,
+    ) -> FinalizeResult:
+        result = _store_call(
+            AttachmentStoreOperation.FINALIZE_UPLOAD,
+            lambda: self._store.finalize_upload_result(
+                principal=principal, reservation_id=reservation_id
+            ),
+        )
+        if (
+            not isinstance(result, FinalizeResult)
+            or not isinstance(result.disposition, FinalizeDisposition)
+        ):
             raise AttachmentConsumerError(
                 AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
             )
-        return ref
+        self._validate_manifest(
+            principal=principal,
+            manifest=result.manifest,
+            expected_purpose=request.purpose,
+            expected_object_id=object_id,
+        )
+        if (
+            result.manifest.ref.sha256 != request.sha256
+            or result.manifest.ref.size_bytes != request.size_bytes
+        ):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        return result
 
     def pin_attachment(
         self,
