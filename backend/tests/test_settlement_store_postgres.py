@@ -155,10 +155,10 @@ def insert_dispute(connection: Connection, one: World, *, state: str = "OPEN", d
     return connection.execute(
         text(
             "INSERT INTO disputes (job_id, signed_result_id, client_id, reason, status, decision, resolved_at)"
-            " VALUES (:j, :r, :c, 'wrong', :s, :d, CASE WHEN CAST(:s AS text) = 'RESOLVED' THEN clock_timestamp() END)"
+            " VALUES (:j, :r, :c, 'wrong', :s, :d, CASE WHEN CAST(:resolved AS boolean) THEN clock_timestamp() END)"
             " RETURNING id"
         ),
-        {"j": seed.job_id, "r": one.result_id, "c": seed.client_id, "s": state, "d": decision},
+        {"j": seed.job_id, "r": one.result_id, "c": seed.client_id, "s": state, "d": decision, "resolved": state == "RESOLVED"},
     ).scalar_one()
 
 
