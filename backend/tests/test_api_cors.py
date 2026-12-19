@@ -169,6 +169,35 @@ def test_attachment_delete_preflight_rejects_unconfigured_origin() -> None:
     assert b"access-control-allow-origin" not in headers
 
 
+def test_attachment_upload_preflight_allows_the_approved_request_headers() -> None:
+    status, headers = _preflight(
+        "/api/v1/artifacts/uploads",
+        "POST",
+        "authorization,content-type,idempotency-key,x-artifact-purpose,x-artifact-sha256",
+    )
+
+    assert status == 200
+    assert headers[b"access-control-allow-origin"] == ALLOWED_ORIGIN.encode()
+    allowed_headers = headers[b"access-control-allow-headers"].lower()
+    assert b"authorization" in allowed_headers
+    assert b"content-type" in allowed_headers
+    assert b"idempotency-key" in allowed_headers
+    assert b"x-artifact-purpose" in allowed_headers
+    assert b"x-artifact-sha256" in allowed_headers
+
+
+def test_attachment_upload_preflight_rejects_unconfigured_origin() -> None:
+    status, headers = _preflight(
+        "/api/v1/artifacts/uploads",
+        "POST",
+        "authorization,content-type,idempotency-key,x-artifact-purpose,x-artifact-sha256",
+        origin="https://untrusted.example",
+    )
+
+    assert status == 400
+    assert b"access-control-allow-origin" not in headers
+
+
 def test_authenticated_get_preflight_and_request_allow_authorization() -> None:
     with _client() as client:
         preflight = client.options(

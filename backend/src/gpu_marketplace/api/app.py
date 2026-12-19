@@ -275,7 +275,14 @@ def create_app(
         allow_origins=resolved_settings.cors_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE"],
-        allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Idempotency-Key",
+            "X-Artifact-Purpose",
+            "X-Artifact-SHA256",
+            "X-Request-ID",
+        ],
         expose_headers=["X-Request-ID"],
     )
 
