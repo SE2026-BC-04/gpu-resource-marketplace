@@ -73,6 +73,7 @@ class FakeArtifactStore:
         self.fail_after_upload_once = False
         self.fail_after_finalize_once = False
         self.interrupt_finalize_once = False
+        self.finalize_before_upload_conflict_once = False
         self.fail_after_pin_once = False
         self.upload_in_progress_once = False
         self.pin_error_code_once: str | None = None
@@ -110,6 +111,12 @@ class FakeArtifactStore:
         chunks: Iterable[bytes],
     ) -> None:
         self.seen_principals.append(principal)
+        if self.finalize_before_upload_conflict_once:
+            self.finalize_before_upload_conflict_once = False
+            self.finalize_upload_result(
+                principal=principal, reservation_id=reservation_id
+            )
+            raise StoreError("OBJECT_VERSION_CONFLICT")
         if reservation_id in self.verifying_reservations:
             raise StoreError("OBJECT_VERSION_CONFLICT")
         content = b"".join(chunks)
@@ -591,6 +598,102 @@ def test_finalize_replay_resumes_verifying_state_without_reupload() -> None:
     assert reservation_id not in store.verifying_reservations
     assert len(store.upload_calls) == 1
     assert store.finalize_calls == 2
+
+
+@pytest.mark.parametrize("replay_body", [b"evil", b"dat", b"data!"])
+def test_verifying_upload_replay_rejects_body_before_finalizing(
+    replay_body: bytes,
+) -> None:
+    principal = _principal()
+    store = FakeArtifactStore()
+    store.interrupt_finalize_once = True
+    consumer = AttachmentConsumer(store=store)
+
+    with pytest.raises(AttachmentStoreFailure) as interrupted:
+        consumer.prepare_upload_result(
+            principal=principal, request=_request(), chunks=[b"data"]
+        )
+    assert interrupted.value.code is ArtifactErrorCode.STORAGE_UNAVAILABLE
+    assert store.verifying_reservations
+
+    with pytest.raises(AttachmentConsumerError) as rejected:
+        consumer.prepare_upload_result(
+            principal=principal, request=_request(), chunks=[replay_body]
+        )
+
+    assert rejected.value.code == "INVALID_ATTACHMENT"
+    assert store.finalize_calls == 1
+    assert len(store.upload_calls) == 1
+
+
+def test_concurrent_available_replay_validates_unconsumed_body_before_finalize() -> None:
+    principal = _principal()
+    store = FakeArtifactStore()
+    request = _request()
+    reservation = store.reserve_upload(principal=principal, request=request)
+    store.staged_content[reservation.reservation_id] = b"data"
+    store.finalize_before_upload_conflict_once = True
+
+    with pytest.raises(AttachmentConsumerError) as rejected:
+        AttachmentConsumer(store=store).prepare_upload_result(
+            principal=principal, request=request, chunks=[b"evil"]
+        )
+
+    assert rejected.value.code == "INVALID_ATTACHMENT"
+    assert reservation.object_id in store.manifests
+    assert store.finalize_calls == 1
+    assert store.upload_calls == []
+
+
+def test_conflict_after_store_swallows_digest_error_cannot_finalize() -> None:
+    principal = _principal()
+
+    class ConflictAfterConsumingStore(FakeArtifactStore):
+        def upload(self, *, principal, reservation_id: UUID, chunks) -> None:  # noqa: ANN001
+            try:
+                b"".join(chunks)
+            except AttachmentConsumerError:
+                # Model a provider that reports the concurrent object conflict
+                # after its upload loop has consumed the malformed replay body.
+                raise StoreError("OBJECT_VERSION_CONFLICT") from None
+            raise StoreError("OBJECT_VERSION_CONFLICT")
+
+    store = ConflictAfterConsumingStore()
+    request = _request()
+    reservation = store.reserve_upload(principal=principal, request=request)
+    store.staged_content[reservation.reservation_id] = b"data"
+    store.verifying_reservations.add(reservation.reservation_id)
+
+    with pytest.raises(AttachmentConsumerError) as rejected:
+        AttachmentConsumer(store=store).prepare_upload_result(
+            principal=principal, request=request, chunks=[b"evil"]
+        )
+
+    assert rejected.value.code == "INVALID_ATTACHMENT"
+    assert store.finalize_calls == 0
+    assert reservation.object_id not in store.manifests
+
+
+def test_changed_body_after_unknown_finalize_commit_is_rejected() -> None:
+    principal = _principal()
+    store = FakeArtifactStore()
+    store.fail_after_finalize_once = True
+    consumer = AttachmentConsumer(store=store)
+
+    with pytest.raises(AttachmentStoreFailure) as unknown:
+        consumer.prepare_upload_result(
+            principal=principal, request=_request(), chunks=[b"data"]
+        )
+    assert unknown.value.code is ArtifactErrorCode.STORAGE_UNAVAILABLE
+
+    with pytest.raises(AttachmentConsumerError) as rejected:
+        consumer.prepare_upload_result(
+            principal=principal, request=_request(), chunks=[b"evil"]
+        )
+
+    assert rejected.value.code == "INVALID_ATTACHMENT"
+    assert store.finalize_calls == 1
+    assert len(store.upload_calls) == 1
 
 
 def test_pin_unknown_commit_replays_same_server_intent_and_ref() -> None:

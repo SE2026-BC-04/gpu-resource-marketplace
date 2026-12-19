@@ -4,6 +4,7 @@ import asyncio
 import json
 import tempfile
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -104,6 +105,7 @@ class UploadMemoryArtifactStore(MemoryArtifactStore):
         self.upload_calls = 0
         self.finalize_calls = 0
         self.unknown_finalize_once = False
+        self.upload_chunk_sizes: list[int] = []
 
     def reserve_upload(self, *, principal, request: ReserveUpload) -> UploadReservation:
         self.reserve_calls = getattr(self, "reserve_calls", 0) + 1
@@ -133,7 +135,9 @@ class UploadMemoryArtifactStore(MemoryArtifactStore):
 
     def upload(self, *, principal, reservation_id: UUID, chunks) -> None:
         self.upload_calls += 1
-        content = b"".join(chunks)
+        parts = tuple(chunks)
+        self.upload_chunk_sizes.extend(len(chunk) for chunk in parts)
+        content = b"".join(parts)
         request = self.requests[reservation_id]
         if (
             len(content) != request.size_bytes
@@ -333,6 +337,124 @@ def test_upload_route_enforces_cap_while_streaming_even_if_declared_size_is_smal
     assert response.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
     assert store.reserve_calls == 1
     assert store.finalize_calls == 0
+
+
+@pytest.mark.parametrize("exhausted_resource", ["memory", "disk"])
+def test_upload_route_rejects_when_shared_budget_is_full_before_store_access(
+    exhausted_resource: str,
+) -> None:
+    store = UploadMemoryArtifactStore()
+    size = len(_BODY)
+    required_memory = 3 * size + 2 * _budget().policy.chunk_bytes
+    if exhausted_resource == "memory":
+        budget = _budget(total_memory_bytes=required_memory - 1)
+    else:
+        budget = _budget(total_disk_bytes=size - 1)
+
+    response = _client(store, budget=budget).post(
+        "/api/v1/artifacts/uploads", content=_BODY, headers=_upload_headers()
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+    assert store.reserve_calls == store.upload_calls == store.finalize_calls == 0
+    assert budget._active == budget._memory == budget._disk == 0
+
+
+def test_upload_admission_remains_reserved_until_synchronous_provider_returns() -> None:
+    entered = Event()
+    release = Event()
+
+    class BlockingUploadStore(UploadMemoryArtifactStore):
+        def upload(self, *, principal, reservation_id: UUID, chunks) -> None:
+            entered.set()
+            if not release.wait(timeout=5):
+                raise RuntimeError("bounded test barrier expired")
+            super().upload(principal=principal, reservation_id=reservation_id, chunks=chunks)
+
+    store = BlockingUploadStore()
+    budget = _budget(max_concurrent=1)
+    first = _client(store, budget=budget)
+    second = _client(store, budget=budget)
+    headers = _upload_headers()
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first_result = executor.submit(
+                first.post, "/api/v1/artifacts/uploads", content=_BODY, headers=headers
+            )
+            assert entered.wait(timeout=5)
+            refused = second.post(
+                "/api/v1/artifacts/uploads", content=_BODY, headers=headers
+            )
+            assert refused.status_code == 503
+            assert refused.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+            assert store.reserve_calls == 1
+            release.set()
+            accepted = first_result.result(timeout=5)
+
+        assert accepted.status_code == 201
+        assert budget._active == budget._memory == budget._disk == 0
+    finally:
+        release.set()
+        first.close()
+        second.close()
+
+
+def test_upload_timeout_cancels_stalled_body_and_releases_admission() -> None:
+    store = UploadMemoryArtifactStore()
+    budget = _budget(timeout_seconds=0.1)
+    app = _client(store, budget=budget).app
+    messages = []
+    stalled = asyncio.Event()
+    request_started = False
+
+    async def receive():
+        nonlocal request_started
+        if not request_started:
+            request_started = True
+            return {
+                "type": "http.request",
+                "body": _BODY[:5],
+                "more_body": True,
+            }
+        stalled.set()
+        await asyncio.Future()
+
+    async def send(message):
+        messages.append(message)
+
+    async def scenario():
+        await app(_upload_scope(), receive, send)
+
+    asyncio.run(scenario())
+
+    assert stalled.is_set()
+    starts = [message for message in messages if message["type"] == "http.response.start"]
+    assert [message["status"] for message in starts] == [503]
+    assert store.reserve_calls == 1
+    assert store.upload_calls == 1
+    assert store.finalize_calls == 0
+    assert budget._active == budget._memory == budget._disk == 0
+
+
+def test_upload_route_splits_provider_chunks_to_shared_budget_bound() -> None:
+    body = b"x" * 200
+    store = UploadMemoryArtifactStore()
+    budget = _budget(chunk_bytes=64, max_file_bytes=200, total_disk_bytes=2048)
+    response = _client(
+        store, budget=budget, max_file_bytes=len(body)
+    ).post(
+        "/api/v1/artifacts/uploads",
+        content=body,
+        headers=_upload_headers(content=body, digest=sha256(body).hexdigest()),
+    )
+
+    assert response.status_code == 201
+    assert store.upload_chunk_sizes
+    assert max(store.upload_chunk_sizes) <= budget.policy.chunk_bytes
+    assert sum(store.upload_chunk_sizes) == len(body)
+    assert budget._active == budget._memory == budget._disk == 0
 
 
 def test_upload_route_rejects_unauthenticated_client_before_storage_access() -> None:
@@ -647,6 +769,18 @@ def _scope():
         "client": ("127.0.0.1", 1),
         "server": ("test", 80),
     }
+
+
+def _upload_scope():
+    scope = _scope()
+    path = "/api/v1/artifacts/uploads"
+    scope.update(
+        method="POST",
+        path=path,
+        raw_path=path.encode(),
+        headers=[(name.lower().encode(), value.encode()) for name, value in _upload_headers().items()],
+    )
+    return scope
 
 
 async def _capture(app, messages, *, disconnect=None, send_hook=None):

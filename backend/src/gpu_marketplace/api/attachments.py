@@ -32,6 +32,7 @@ from gpu_marketplace.attachments.consumer import (
     AttachmentConsumer,
     AttachmentConsumerError,
     AttachmentConsumerErrorCode,
+    AttachmentStoreOperation,
     AttachmentStoreFailure,
 )
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
@@ -377,6 +378,38 @@ class DownloadSpoolBudget:
                 self._memory -= buffers
 
     @contextmanager
+    def admit_upload(self, size: int) -> Iterator[None]:
+        """Share download concurrency and byte budgets before reading an upload body.
+
+        Charge a conservative three body-sized memory copies (incoming ASGI body,
+        spooled content, and a rollover copy) plus the two bounded channel chunks.
+        The exact runtime budget is supplied by composition; this reservation is
+        held until the synchronous provider call and its cleanup actually return.
+        """
+        policy = self.policy
+        if type(size) is not int or not 0 < size <= policy.max_file_bytes:
+            raise _SpoolUnavailable
+        memory = 3 * size + 2 * policy.chunk_bytes
+        disk = size
+        with self._lock:
+            if (
+                self._active >= policy.max_concurrent
+                or self._memory + memory > policy.total_memory_bytes
+                or self._disk + disk > policy.total_disk_bytes
+            ):
+                raise _SpoolUnavailable
+            self._active += 1
+            self._memory += memory
+            self._disk += disk
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active -= 1
+                self._memory -= memory
+                self._disk -= disk
+
+    @contextmanager
     def reserve(self, size: int) -> Iterator[bool]:
         policy = self.policy
         if not 0 < size <= policy.max_file_bytes:
@@ -673,7 +706,9 @@ def create_attachment_router(
                     if received > size_bytes:
                         body_error[0] = "LENGTH_MISMATCH"
                         break
-                    await send.send(chunk)
+                    chunk_size = download_budget.policy.chunk_bytes
+                    for offset in range(0, len(chunk), chunk_size):
+                        await send.send(chunk[offset : offset + chunk_size])
                 if body_error[0] is None and received != size_bytes:
                     body_error[0] = "LENGTH_MISMATCH"
             except anyio.get_cancelled_exc_class():
@@ -709,11 +744,31 @@ def create_attachment_router(
                 # generic ExceptionGroup/500 response.
                 upload_failure.append(failure)
 
-        async with send, receive:
-            async with anyio.create_task_group() as group:
-                group.start_soon(feed_request_body)
-                await anyio.to_thread.run_sync(prepare_upload)
-                group.cancel_scope.cancel()
+        timed_out = False
+        try:
+            with anyio.move_on_after(download_budget.policy.timeout_seconds) as deadline:
+                with download_budget.admit_upload(size_bytes):
+                    async with send, receive:
+                        async with anyio.create_task_group() as group:
+                            group.start_soon(feed_request_body)
+                            # Keep the worker owned and the reservation charged until
+                            # synchronous provider cleanup actually returns.
+                            await anyio.to_thread.run_sync(prepare_upload)
+                            group.cancel_scope.cancel()
+            timed_out = deadline.cancel_called
+        except _SpoolUnavailable:
+            await send.aclose()
+            await receive.aclose()
+            raise AttachmentStoreFailure(
+                operation=AttachmentStoreOperation.UPLOAD,
+                code=ArtifactErrorCode.STORAGE_UNAVAILABLE,
+            ) from None
+
+        if timed_out:
+            raise AttachmentStoreFailure(
+                operation=AttachmentStoreOperation.UPLOAD,
+                code=ArtifactErrorCode.STORAGE_UNAVAILABLE,
+            ) from None
 
         if upload_failure:
             if body_error[0] == "TOO_LARGE":
