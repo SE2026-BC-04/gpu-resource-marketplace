@@ -44,7 +44,7 @@ different `action_id` gives different calldata and fingerprint with the same dig
 ## For the consumers
 
 - TV2 anchor obligation store: keep `anchor_id`, the 32-byte `commitment` (from
-  `anchoring/commitment_v1.result_commitment_v1`), the scheme version 1, the generated `action_id` and the
+  `anchoring/commitment_v1.result_commitment_v1`), the scheme version 1, the `action_id` it assigned and the
   `obligation_id`; call `publish_action` with the pinned `DeploymentKey` of `ResultAnchor`. A retry must pass the same
   values: `ALREADY_RECORDED` needs an equal `call_fingerprint()`. The salt, payload and signature stay in the store and
   never reach this module.
