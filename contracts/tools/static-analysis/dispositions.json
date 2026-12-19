@@ -1,0 +1,5 @@
+{
+  "ruleset": "CACC-SLITHER-V1",
+  "note": "A High or Medium finding is accepted only by an entry here that names the finding id, detector and location, a rationale, the approver and the approval reference (TV1 decision after independent reviewer input). The list ships empty: no finding is waived.",
+  "dispositions": []
+}
