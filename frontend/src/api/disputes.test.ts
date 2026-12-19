@@ -51,6 +51,52 @@ describe("Disputes API client", () => {
     expect(init?.cache).toBe("no-store");
   });
 
+  it("files a Client dispute through the mounted API and validates the authoritative readback", async () => {
+    const payload = dispute({ reason: "Client supplied reason" });
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(response(payload, 201));
+    const api = createDisputesApi(session(), fetcher);
+
+    await expect(api.fileForJob(JOB_ID, "  Client supplied reason  ")).resolves.toEqual(payload);
+    const [url, init] = fetcher.mock.calls[0];
+    expect(String(url)).toContain(`/api/v1/jobs/${JOB_ID}/dispute`);
+    expect(init?.method).toBe("POST");
+    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer test-only-token");
+    expect(new Headers(init?.headers).get("Content-Type")).toBe("application/json");
+    expect(init?.body).toBe(JSON.stringify({ reason: "Client supplied reason" }));
+    expect(init?.credentials).toBe("omit");
+    expect(init?.cache).toBe("no-store");
+  });
+
+  it("does not accept a non-201 filing response as a successful authoritative readback", async () => {
+    const api = createDisputesApiFromAuthorizedFetch(vi.fn().mockResolvedValue(response(dispute(), 200)));
+    await expect(api.fileForJob(JOB_ID, "A valid reason")).rejects.toMatchObject({ code: "INVALID_RESPONSE", status: 502 });
+  });
+
+  it("rejects a readback whose persisted reason differs from the filing request", async () => {
+    const api = createDisputesApiFromAuthorizedFetch(vi.fn().mockResolvedValue(response(dispute({ reason: "different" }), 201)));
+    await expect(api.fileForJob(JOB_ID, "A valid reason")).rejects.toMatchObject({ code: "INVALID_RESPONSE", status: 502 });
+  });
+
+  it("rejects empty or oversized filing reasons before sending", async () => {
+    const send = vi.fn();
+    const api = createDisputesApiFromAuthorizedFetch(send);
+    await expect(api.fileForJob(JOB_ID, "  ")).rejects.toThrow("1..1000");
+    await expect(api.fileForJob(JOB_ID, "x".repeat(1001))).rejects.toThrow("1..1000");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("maps ambiguous dependency failure to a redacted error without retrying", async () => {
+    const send = vi.fn().mockResolvedValue(response({
+      error: { code: "DEPENDENCY_UNAVAILABLE", message: "private commit/readback detail", request_id: REQUEST_ID },
+    }, 503));
+    const api = createDisputesApiFromAuthorizedFetch(send);
+    await expect(api.fileForJob(JOB_ID, "A valid reason")).rejects.toMatchObject({
+      name: "DisputesApiError", code: "DEPENDENCY_UNAVAILABLE", status: 503, requestId: REQUEST_ID,
+      message: "The dispute service is temporarily unavailable.",
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects invalid job IDs before sending a request", async () => {
     const send = vi.fn();
     const api = createDisputesApiFromAuthorizedFetch(send);

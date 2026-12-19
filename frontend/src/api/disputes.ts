@@ -19,16 +19,26 @@ export interface DisputeReadResponse {
 
 export interface DisputesApi {
   getForJob(jobId: string, signal?: AbortSignal): Promise<DisputeReadResponse>;
+  fileForJob(jobId: string, reason: string, signal?: AbortSignal): Promise<DisputeReadResponse>;
 }
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const responseKeys = ["id", "job_id", "status", "decision", "reason", "filed_at", "resolved_at", "decision_reason"] as const;
 const safeMessages: Record<string, string> = {
   DISPUTE_NOT_FOUND: "No visible dispute record exists for this Job.",
-  DEPENDENCY_UNAVAILABLE: "Dispute status is temporarily unavailable.",
+  JOB_NOT_FOUND: "This Job is not available for dispute filing.",
+  DISPUTE_NOT_ELIGIBLE: "This Job is not eligible for a Dispute.",
+  DISPUTE_ALREADY_EXISTS: "A Dispute has already been filed for this Job.",
+  DISPUTE_WINDOW_CLOSED: "The Dispute filing window is closed.",
+  VALIDATION_ERROR: "Enter a valid dispute reason.",
+  PAYLOAD_TOO_LARGE: "The dispute reason is too long.",
+  INVALID_JSON: "The dispute request could not be read.",
+  UNKNOWN_FIELD: "The dispute request contains an unsupported field.",
+  DEPENDENCY_UNAVAILABLE: "The dispute service is temporarily unavailable.",
   UNAUTHENTICATED: "Your session is no longer valid. Sign in again.",
+  UNAUTHORIZED: "Your session is no longer valid. Sign in again.",
   FORBIDDEN: "You are not allowed to view this dispute.",
-  NETWORK_ERROR: "Could not connect to load dispute status.",
+  NETWORK_ERROR: "Could not connect to the dispute service.",
   INVALID_RESPONSE: "The server returned invalid dispute data.",
   INTERNAL_ERROR: "Dispute status could not be loaded. Please try again.",
 };
@@ -110,6 +120,36 @@ export function createDisputesApiFromAuthorizedFetch(send: AuthorizedFetch): Dis
       let payload: unknown;
       try { payload = await response.json(); } catch { throw new DisputesApiError("INVALID_RESPONSE", 502); }
       return parseDispute(payload, jobId);
+    },
+    async fileForJob(jobId, reason, signal) {
+      if (!UUID_V4.test(jobId)) throw new TypeError("job_id must be a canonical lowercase UUIDv4");
+      if (typeof reason !== "string") throw new TypeError("reason must contain 1..1000 characters");
+      const normalizedReason = reason.trim();
+      if (normalizedReason.length < 1 || [...normalizedReason].length > 1000) {
+        throw new TypeError("reason must contain 1..1000 characters");
+      }
+      let response: Response;
+      try {
+        response = await send(`/api/v1/jobs/${jobId}/dispute`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reason: normalizedReason }),
+          signal,
+        });
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        if (error instanceof AuthApiError) throw new DisputesApiError(error.code, error.status, error.requestId);
+        throw new DisputesApiError("NETWORK_ERROR", 0);
+      }
+      if (response.status !== 201) {
+        if (!response.ok) throw await parseFailure(response);
+        throw new DisputesApiError("INVALID_RESPONSE", 502);
+      }
+      let payload: unknown;
+      try { payload = await response.json(); } catch { throw new DisputesApiError("INVALID_RESPONSE", 502); }
+      const readback = parseDispute(payload, jobId);
+      if (readback.reason !== normalizedReason) throw new DisputesApiError("INVALID_RESPONSE", 502);
+      return readback;
     },
   };
 }

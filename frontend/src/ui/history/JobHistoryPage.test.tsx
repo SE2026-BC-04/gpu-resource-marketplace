@@ -29,8 +29,11 @@ function apiWith(listJobs: JobsApi["listJobs"]): JobsApi {
   return { listJobs, getJob: vi.fn(), getSignedResult: vi.fn(), submitJob: vi.fn(), cancelJob: vi.fn() };
 }
 
-function disputesApiWith(getForJob: DisputesApi["getForJob"] = vi.fn()): DisputesApi {
-  return { getForJob };
+function disputesApiWith(
+  getForJob: DisputesApi["getForJob"] = vi.fn(),
+  fileForJob: DisputesApi["fileForJob"] = vi.fn(),
+): DisputesApi {
+  return { getForJob, fileForJob };
 }
 
 function dispute(jobId: string, overrides: Partial<DisputeReadResponse> = {}): DisputeReadResponse {
@@ -180,7 +183,7 @@ describe("JobHistoryPage", () => {
     fireEvent.click(action);
     expect(await screen.findByText("No visible dispute record exists for this Job.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Refresh dispute status" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Dispute status is temporarily unavailable.");
+    expect(await screen.findByRole("alert")).toHaveTextContent("The dispute service is temporarily unavailable.");
     fireEvent.click(screen.getByRole("button", { name: "Retry dispute lookup" }));
     expect(await screen.findByText("Resolved", { selector: "dd" })).toBeInTheDocument();
     expect(screen.getByText("Upheld")).toBeInTheDocument();
@@ -300,5 +303,108 @@ describe("JobHistoryPage", () => {
     />);
     await screen.findByText("33333333-3333-4333-8333-333333333353");
     expect(screen.queryByRole("button", { name: "Check dispute status" })).not.toBeInTheDocument();
+  });
+
+  it("files an eligible Client dispute and shows only the returned persisted readback", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333381", "COMPLETED");
+    const getForJob = vi.fn();
+    const fileForJob = vi.fn().mockResolvedValue(dispute(completed.id, { reason: "Persisted reason" }));
+    const rowData = vi.fn().mockResolvedValue({ items: [completed], next_cursor: null });
+    const disputesApi = disputesApiWith(getForJob, fileForJob);
+    render(<JobHistoryPage api={apiWith(rowData)} disputesApi={disputesApi} user={CLIENT} />);
+    const row = await screen.findByRole("listitem");
+
+    fireEvent.click(within(row).getByRole("button", { name: "File dispute" }));
+    fireEvent.change(within(row).getByRole("textbox", { name: "Dispute reason" }), { target: { value: "  My reason  " } });
+    fireEvent.click(within(row).getByRole("button", { name: "Submit dispute" }));
+
+    expect(await within(row).findByText(/Persisted dispute record/)).toBeInTheDocument();
+    expect(within(row).getByText("Persisted reason")).toBeInTheDocument();
+    expect(fileForJob).toHaveBeenCalledWith(completed.id, "My reason", expect.any(AbortSignal));
+    expect(getForJob).not.toHaveBeenCalled();
+  });
+
+  it("does not offer filing for SYSTEM_FAULT, cancelled Jobs, or non-Client roles", async () => {
+    const systemFault = { ...job("33333333-3333-4333-8333-333333333382", "FAILED"), failure_reason: "SYSTEM_FAULT" as const };
+    const cancelled = job("33333333-3333-4333-8333-333333333383", "CANCELLED");
+    const listJobs = vi.fn<JobsApi["listJobs"]>().mockResolvedValue({ items: [systemFault, cancelled], next_cursor: null });
+    const disputesApi = disputesApiWith();
+    const clientView = render(<JobHistoryPage api={apiWith(listJobs)} disputesApi={disputesApi} user={CLIENT} />);
+    await screen.findByText(systemFault.id);
+    expect(screen.queryByRole("button", { name: "File dispute" })).not.toBeInTheDocument();
+
+    clientView.rerender(<JobHistoryPage api={apiWith(listJobs)} disputesApi={disputesApi} user={{ ...CLIENT, role: "WORKER" }} />);
+    await screen.findByText(systemFault.id);
+    expect(screen.queryByRole("button", { name: "File dispute" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check dispute status" })).not.toBeInTheDocument();
+  });
+
+  it("does not blindly retry a filing after an ambiguous dependency outcome", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333384", "COMPLETED");
+    const getForJob = vi.fn().mockRejectedValue(new DisputesApiError("DISPUTE_NOT_FOUND", 404));
+    const fileForJob = vi.fn().mockRejectedValue(new DisputesApiError("DEPENDENCY_UNAVAILABLE", 503));
+    const rowData = vi.fn().mockResolvedValue({ items: [completed], next_cursor: null });
+    const disputesApi = disputesApiWith(getForJob, fileForJob);
+    render(<JobHistoryPage api={apiWith(rowData)} disputesApi={disputesApi} user={CLIENT} />);
+    const row = await screen.findByRole("listitem");
+
+    fireEvent.click(within(row).getByRole("button", { name: "File dispute" }));
+    fireEvent.change(within(row).getByRole("textbox", { name: "Dispute reason" }), { target: { value: "My reason" } });
+    fireEvent.click(within(row).getByRole("button", { name: "Submit dispute" }));
+    expect(await within(row).findByText(/Check dispute status before trying again/)).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "Hide dispute status" })).toBeInTheDocument();
+    expect(within(row).queryByRole("button", { name: "Submit dispute" })).not.toBeInTheDocument();
+    await within(row).findByText("No visible dispute record exists for this Job.");
+    expect(getForJob).toHaveBeenCalledWith(completed.id, expect.any(AbortSignal));
+    expect(fileForJob).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads an existing dispute after a definitive duplicate refusal and blocks another POST", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333386", "COMPLETED");
+    const getForJob = vi.fn().mockResolvedValue(dispute(completed.id, { reason: "Earlier filing" }));
+    const fileForJob = vi.fn().mockRejectedValue(new DisputesApiError("DISPUTE_ALREADY_EXISTS", 409));
+    const rowData = vi.fn().mockResolvedValue({ items: [completed], next_cursor: null });
+    render(<JobHistoryPage api={apiWith(rowData)} disputesApi={disputesApiWith(getForJob, fileForJob)} user={CLIENT} />);
+    const row = await screen.findByRole("listitem");
+    fireEvent.click(within(row).getByRole("button", { name: "File dispute" }));
+    fireEvent.change(within(row).getByRole("textbox", { name: "Dispute reason" }), { target: { value: "Retry reason" } });
+    fireEvent.click(within(row).getByRole("button", { name: "Submit dispute" }));
+
+    expect(await within(row).findByText("Earlier filing")).toBeInTheDocument();
+    expect(getForJob).toHaveBeenCalledWith(completed.id, expect.any(AbortSignal));
+    expect(within(row).queryByRole("button", { name: "Submit dispute" })).not.toBeInTheDocument();
+    expect(within(row).getByRole("textbox", { name: "Dispute reason" })).toBeDisabled();
+    expect(fileForJob).toHaveBeenCalledTimes(1);
+  });
+
+  it("suppresses a completed filing response after the Client session changes", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333385", "COMPLETED");
+    let finishFiling!: (value: DisputeReadResponse) => void;
+    let sentSignal: AbortSignal | undefined;
+    const fileForJob = vi.fn((_jobId: string, _reason: string, signal?: AbortSignal) => {
+      sentSignal = signal;
+      return new Promise<DisputeReadResponse>((resolve) => { finishFiling = resolve; });
+    });
+    const listJobs = vi.fn<JobsApi["listJobs"]>()
+      .mockResolvedValueOnce({ items: [completed], next_cursor: null })
+      .mockResolvedValueOnce({ items: [], next_cursor: null });
+    const disputesApi = disputesApiWith(vi.fn(), fileForJob);
+    const view = render(<JobHistoryPage api={apiWith(listJobs)} disputesApi={disputesApi} user={CLIENT} />);
+    const row = await screen.findByRole("listitem");
+    fireEvent.click(within(row).getByRole("button", { name: "File dispute" }));
+    fireEvent.change(within(row).getByRole("textbox", { name: "Dispute reason" }), { target: { value: "Private reason" } });
+    fireEvent.click(within(row).getByRole("button", { name: "Submit dispute" }));
+    await waitFor(() => expect(fileForJob).toHaveBeenCalledTimes(1));
+
+    view.rerender(<JobHistoryPage
+      api={apiWith(listJobs)}
+      disputesApi={disputesApi}
+      user={{ ...CLIENT, id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", loginName: "client-two" }}
+    />);
+    expect(sentSignal?.aborted).toBe(true);
+    await screen.findByText("No completed, failed or cancelled Jobs are in the loaded results.");
+    await act(async () => finishFiling(dispute(completed.id, { reason: "Private reason" })));
+    expect(screen.queryByText("Private reason")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Persisted dispute record/)).not.toBeInTheDocument();
   });
 });

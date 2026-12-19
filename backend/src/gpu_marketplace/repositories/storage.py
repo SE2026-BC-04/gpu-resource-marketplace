@@ -47,6 +47,8 @@ from gpu_marketplace.storage.ports import (
     ArtifactState,
     AttachmentPin,
     AttachmentRef,
+    FinalizeDisposition,
+    FinalizeResult,
     IntentFacts,
     IntentState,
     ObjectManifest,
@@ -266,12 +268,14 @@ class PostgresStorageRepository:
         expected: ArtifactState,
         replayed: Callable[[Any], bool],
         apply: Callable[[Transaction, Any], None],
-    ) -> ObjectManifest | None:
-        """``apply`` runs only for the current writer. Returns the manifest once the object has one."""
+    ) -> tuple[ObjectManifest | None, bool]:
+        """``apply`` runs only for the current writer. Returns the manifest once the object has one and whether this call
+        ran ``apply`` and committed it (the only case that may be reported as a creation)."""
         if not isinstance(version_id, str) or not version_id:
             raise _fail(ArtifactErrorCode.VALIDATION_ERROR)
 
-        def body(tx: Transaction) -> tuple[bool, ObjectManifest | None]:
+        def body(tx: Transaction) -> tuple[bool, ObjectManifest | None, bool]:
+            created = False
             row = _lock_object(tx, ticket.object_id)
             operation = tx.execute(
                 text(
@@ -302,13 +306,14 @@ class PostgresStorageRepository:
                 )
                 if applied:
                     apply(tx, row)
+                    created = True
             current = tx.execute(text(_OBJECT), {"id": ticket.object_id}).one()
-            return applied, _manifest(current) if current.content_version else None
+            return applied, _manifest(current) if current.content_version else None, created
 
-        applied, manifest = self._write(body)
+        applied, manifest, created = self._write(body)  # a non-Committed answer raised STORAGE_UNAVAILABLE inside
         if not applied:  # raised after COMMIT, so the operation stays closed
             raise _fail(ArtifactErrorCode.OBJECT_VERSION_CONFLICT)
-        return manifest
+        return manifest, created
 
     # --- operations -----------------------------------------------------------------
 
@@ -540,12 +545,18 @@ class PostgresStorageRepository:
             raise _fail(ArtifactErrorCode.STORAGE_UNAVAILABLE) from None
 
     def complete_snapshot(self, ticket: OperationTicket, content_version: str) -> ObjectManifest:
-        return self._publish(ticket, content_version, kind="SNAPSHOT_COPY")
+        return self._publish(ticket, content_version, kind="SNAPSHOT_COPY")[0]
 
     def complete_finalize(self, ticket: OperationTicket, content_version: str) -> ObjectManifest:
-        return self._publish(ticket, content_version, kind="PROMOTE")
+        return self._publish(ticket, content_version, kind="PROMOTE")[0]
 
-    def _publish(self, ticket: OperationTicket, content_version: str, *, kind: str) -> ObjectManifest:
+    def complete_finalize_result(self, ticket: OperationTicket, content_version: str) -> FinalizeResult:
+        """``CREATED`` only when this call ran the publication and its commit is known; a closed operation read back
+        (the same report again after a commit whose answer was lost) is ``REPLAYED``, never a creation."""
+        manifest, created = self._publish(ticket, content_version, kind="PROMOTE")
+        return FinalizeResult(manifest, FinalizeDisposition.CREATED if created else FinalizeDisposition.REPLAYED)
+
+    def _publish(self, ticket: OperationTicket, content_version: str, *, kind: str) -> tuple[ObjectManifest, bool]:
         def publish(tx: Transaction, row: Any) -> None:
             tx.execute(
                 text(
@@ -557,7 +568,7 @@ class PostgresStorageRepository:
             owner = _owner_quota(tx, row.owner_id, row.purpose)
             _add_logical(tx, owner.id, used=row.size_bytes, reserved=-row.size_bytes)
 
-        manifest = self._complete(
+        manifest, created = self._complete(
             ticket,
             content_version,
             kind=kind,
@@ -566,7 +577,7 @@ class PostgresStorageRepository:
             apply=publish,
         )
         assert manifest is not None
-        return manifest
+        return manifest, created
 
     def close_failed(self, ticket: OperationTicket) -> None:
         """Only for a definite result: the store answered the write, and this writer will create nothing more."""

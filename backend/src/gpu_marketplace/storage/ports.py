@@ -97,6 +97,27 @@ class ObjectManifest:
     created_at: datetime
 
 
+class FinalizeDisposition(StrEnum):
+    """What one ``finalize_upload_result`` call did, decided from the database and never inferred from timestamps.
+
+    * ``CREATED``: this call published the object (it ran the promotion's commit and the commit is known).
+    * ``REPLAYED``: the object was already ``AVAILABLE`` when this call took its lock, or another writer's completion of the
+      same promotion was found closed. The stored manifest is returned and nothing was created by this call.
+
+    An unknown ``COMMIT`` is never reported as ``CREATED``: the call raises ``STORAGE_UNAVAILABLE`` and a later call with the
+    same reservation reads the outcome back as ``REPLAYED`` (API 200).
+    """
+
+    CREATED = "CREATED"
+    REPLAYED = "REPLAYED"
+
+
+@dataclass(frozen=True)
+class FinalizeResult:
+    manifest: ObjectManifest
+    disposition: FinalizeDisposition
+
+
 @dataclass(frozen=True)
 class ReserveUpload:
     purpose: ArtifactPurpose
@@ -162,6 +183,15 @@ class ArtifactStore(Protocol):
     def finalize_upload(
         self, *, principal: ArtifactPrincipal, reservation_id: UUID
     ) -> ObjectManifest: ...
+
+    def finalize_upload_result(
+        self, *, principal: ArtifactPrincipal, reservation_id: UUID
+    ) -> FinalizeResult:
+        """Same as ``finalize_upload`` plus the authoritative ``FinalizeDisposition`` (API 201 CREATED, 200 REPLAYED).
+
+        ``finalize_upload`` stays and returns this result's manifest, so existing callers keep working.
+        """
+        ...
 
     def get_manifest(
         self, *, principal: ArtifactPrincipal, object_id: UUID
