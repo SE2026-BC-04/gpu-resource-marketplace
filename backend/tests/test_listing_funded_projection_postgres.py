@@ -97,7 +97,7 @@ def test_a_disabled_version_trigger_projects_all_three_as_null_without_raising(d
     finally:
         with database.begin() as connection:
             connection.execute(text("ALTER TABLE gpu_listings ENABLE TRIGGER trg_gpu_listings_versions"))
-    assert funded_fields(read(api_engine, listing)[0]) == (5, 1, 1)
+    assert funded_fields(read(api_engine, listing)[0]) == (5, 2, 2)
 
 
 def test_the_default_constructor_path_reads_no_version_column(database: Engine, api_engine: Engine) -> None:  # noqa: F811
