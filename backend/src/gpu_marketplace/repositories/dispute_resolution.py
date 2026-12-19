@@ -46,6 +46,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
+from gpu_marketplace.disputes.comparison import COMPARISON_RULE_REVISION
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refused
 from gpu_marketplace.disputes.policy import ADJUDICATION_RETRY, correction_delta
 from gpu_marketplace.disputes.resolution_ports import (
@@ -190,7 +191,8 @@ def _resolve(
     locked = _lock_prefix(tx, dispute_id, subject)
     if isinstance(locked, Abandon):
         return locked
-    if isinstance(verdict, Refused):
+    # A verdict of another comparison-rule revision cannot decide: it is handled exactly like a refusal.
+    if isinstance(verdict, Refused) or verdict.rule_revision != COMPARISON_RULE_REVISION:
         if tx.execute(_SCHEDULE_RETRY, {"dispute": dispute_id}).one_or_none() is None:
             raise DependencyUnavailable()
         return Resolution(ResolutionState.RETRY_SCHEDULED, dispute_id)
