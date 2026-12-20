@@ -13,13 +13,13 @@ No waiver was taken: the decision requires TV1 approval after independent review
 | Tested HEAD | `ee768ecb6b89eada8dff484603b46cf064d477f7` (branch `wip/tv3-w28-slither`; the tool commit on top of `6db2a86d7d218e3f0d43c0046599e0fdc562d802`) |
 | Tested tree | `0d842290b90cb84e0db46c2a24f4d980996bddbb`; `contracts/src` tree `c0132ac0adb6fe89d2bc34ec686fe1733f3d2f1d` (unchanged from `6db2a86d`) |
 | Scanner | slither-analyzer 0.11.6 on Python 3.13.17, crytic-compile 0.4.2, solc-select 1.2.0 (installed, not used for compiling) |
-| Tool lock | `contracts/tools/static-analysis/requirements.lock` (uv 0.13.4, `--universal --generate-hashes`, 50 pinned packages, every one hashed; file sha256 `7db33555a219931d4d1818a9f9c10afb2fb259258ecd60491c787b014c62ea99`); installed with `uv pip install --require-hashes --no-deps` into a throwaway venv outside the repo |
+| Tool lock | `contracts/tools/static-analysis/requirements.lock` (uv 0.13.4, `--universal --generate-hashes`, 48 pinned packages (corrected in section 6; earlier text said 50), every one hashed; file sha256 `7db33555a219931d4d1818a9f9c10afb2fb259258ecd60491c787b014c62ea99`); installed with `uv pip install --require-hashes --no-deps` into a throwaway venv outside the repo |
 | Compiler | forge 1.10.1 (`7c15a1dd`) runs `forge build --build-info`; solc 0.8.34, Cancun, optimizer 200 runs, remappings of `foundry.toml`; OpenZeppelin 5.6.1 from `npm ci --ignore-scripts`. `forge` auto-detect is off, so solc came from Foundry's own pinned download; build-info reports `solcVersion` 0.8.34 and the wrapper fails on any other value |
 | Config | `contracts/tools/static-analysis/slither.config.json` (sha256 `5dae761ad63512ee3ec8d2b422ea2ab5ec3cb225df85cd4ef2c953c0cc8242fa`): all detectors, no exclude/include list, no severity exclusions, no path filter, no inline suppression; `--fail-none` is passed so the wrapper, not Slither's exit code, decides |
 | Command | `node tools/static-analysis/run_slither.mjs --slither <venv>/Scripts/slither.exe --report tools/static-analysis/reports/cacc-slither-v1.json` (run in `contracts/`, forge on PATH) |
 | Exit status | 1 (gate FAIL, unresolved High/Medium); 0 would be PASS, 2 is ERROR |
 | Scope | 5 first-party files compiled and checked against `src/**/*.sol`: ActionDigest, ComputeToken, GPURegistry, JobEscrow, ResultAnchor; 35 sources in total, 34 contracts analyzed, inherited/imported OpenZeppelin resolved |
-| Detectors | 101 shipped by `--list-detectors-json`; Slither's own run line reports 102 detectors. The extra one is not named by the listing (unexplained upstream difference); the wrapper requires ran >= shipped. Inventory below |
+| Detectors | 101 listed by `--list-detectors-json`; Slither's run line reports 102 detectors. The extra one is the `backdoor` example detector, which Slither registers and runs but deliberately omits from the listing; proven in section 6.1. Inventory below is the 101 listed |
 | Report | `contracts/tools/static-analysis/reports/cacc-slither-v1.json` (sanitized: relative paths, no absolute paths, no timestamps) |
 
 Detector inventory (101): abiencoderv2-array, arbitrary-send-erc20, array-by-reference, encode-packed-collision,
@@ -90,7 +90,7 @@ transfer or low-level call in first-party code.
 
 ## 4. Gate checks of the wrapper
 
-`node --test tools/static-analysis/run_slither.test.mjs`: 13 tests, 13 pass. Positive control (a synthetic High finding
+`node --test tools/static-analysis/run_slither.test.mjs`: 13 tests, 13 pass at the time of the first scan; 35 tests, 35 pass after the C05C additions of section 6.3. Positive control (a synthetic High finding
 fails), Medium of any confidence fails, vendor Medium fails, Low/Informational/Optimization alone pass, a disposition
 without approver and approval reference does not resolve a finding, a malformed or failed report is an error, and with a
 fake scanner: clean scan exit 0, High exit 1, compile error exit 2, exit 0 with no report exit 2, malformed JSON exit 2,
@@ -98,12 +98,141 @@ skipped detector exit 2, source missing from the build exit 2, wrong solc exit 2
 
 ## 5. Limits and next gate
 
-- Run on Windows only, one scan; the lock is `--universal` but a Linux run was not made. TV5 owns CI integration into the
+- Run on Windows only; the lock is `--universal` but a Linux run was not made (BLOCKED here, see section 6.4 for the exact CI step and the expected evidence). TV5 owns CI integration into the
   existing contracts job (not done here, shared workflow untouched). The CI job needs Python 3.13 and `uv pip install
   --require-hashes --no-deps -r contracts/tools/static-analysis/requirements.lock`.
 - The scan must be re-run on the final integrated candidate and the exact RC; independent review is still required.
 - Needed from TV1: a decision on the 11 unresolved findings, or a `contracts/src` change that removes the first-party one
   (which would be a new deployment under the C-ABI freeze, not made here). The vendor findings need either an approved
   disposition or an approved scope rule, not a baseline.
-- The 102 versus 101 detector count difference is recorded, not explained.
+- The 102 versus 101 detector count difference is explained and proven in section 6.1 (`backdoor` example detector).
 - Fuzz 512 and invariant 256 x 64 minimums are unchanged.
+
+## 6. C05C reconciliation (TV1 DEC-P3-TV3-CACC-MANIFEST-02 section 3; base `2bb596f8`, Windows)
+
+Verdict is unchanged: **BLOCKED**, 11 unresolved High/Medium, `dispositions.json` empty, no waiver, no baseline, no path
+filter, no severity change, no tool version change, `contracts/src` untouched. The 10 vendor findings are packaged for
+independent review in `TV3_C05B_OZ_FINDINGS_PACKET.md`; that packet and the new differential test are evidence, not a
+disposition. Rerun of the real gate on this base reproduces `reports/cacc-slither-v1.json` byte for byte (same 83 findings,
+same ids, exit 1).
+
+### 6.1 Detector count 101 listed versus 102 reported: explained, none skipped
+
+Pinned Slither 0.11.6 was reinstalled into a throwaway venv outside the repository with
+`uv pip install --require-hashes --no-deps -r requirements.lock` (48 packages, `slither --version` = 0.11.6).
+
+| Source | Count | Note |
+|---|---|---|
+| `slither --list-detectors-json` | 101 | `output_detectors_json` in `slither/utils/command_line.py` has an explicit `if argument == "backdoor": continue` ("dont show the backdoor example") |
+| Detector classes in `slither.detectors.all_detectors` | 102 | |
+| `slither.__main__.get_detectors_and_printers()` (what the CLI registers for `detectors_to_run: all`) | 102 | no duplicate `ARGUMENT` |
+| Detectors instantiated and run by a real `Slither(...).run_detectors()` over this project, after registering all 102 | 102 | result groups = 102 |
+| Wrapper "analyzed (34 contracts with 102 detectors)" | 102 | |
+
+Diffs: registered minus listed = `{backdoor}`; listed minus registered = `{}`; ran minus listed = `{backdoor}`; listed
+minus ran = `{}`. So every one of the 101 listed detectors ran, and the 102nd is
+`slither.detectors.examples.backdoor.Backdoor` (impact High, confidence High, "Function named backdoor (detector
+example)"), which reports a function whose name contains `backdoor`. It produced no finding here (no such function, and
+the report's finding checks never include it). Conclusion: no detector was skipped; the difference is a hidden example
+detector, not an upstream inconsistency in the run.
+
+Wrapper observation (not changed here, the task allows tests only): `run_slither.mjs` accepts `ran >= shipped`, so it
+cannot tell a hidden extra from a different extra. A stricter gate would be `ran == shipped + hidden` with the hidden set
+pinned to `{backdoor}`. This is a proposal for the owner of the wrapper; until then the equality proof above is the
+record, and the added test "one more detector ran than the listing shipped" documents the accepted behaviour.
+
+### 6.2 Hashed lock and platform markers
+
+`requirements.lock` (sha256 `7db33555a219931d4d1818a9f9c10afb2fb259258ecd60491c787b014c62ea99`, unchanged since
+`d5e1cece`) was parsed:
+
+- 48 packages, 1850 `--hash=sha256:` entries, every package has at least one hash; no editable, VCS or URL requirement.
+- `uv pip compile requirements.in --universal --generate-hashes --python-version 3.13` (uv 0.13.4) recompiled into a
+  scratch file is identical to the committed lock apart from the header comment lines.
+- Marker-conditioned packages: 3 of 48.
+
+| Package | Marker |
+|---|---|
+| `cytoolz 1.2.0` | `implementation_name == 'cpython'` |
+| `toolz 1.2.0` | `implementation_name == 'cpython' or implementation_name == 'pypy'` |
+| `pywin32 312` | `sys_platform == 'win32'` |
+
+Evaluated with `packaging.markers`: Windows/CPython installs 48, Linux/CPython installs 47 (no `pywin32`), macOS/CPython
+47. The Windows venv has exactly 48 packages (`uv pip list`).
+
+The earlier "50 packages" in section 1 and the "50 versus 48 installed on Windows" difference is a documentation
+miscount, not a lock defect: the lock has had 48 packages in both commits that touched it (`ee768ecb`, `d5e1cece`), and 48
+were installed. The correct figures are 48 locked, 48 installed on Windows, 47 expected on Linux.
+
+### 6.3 Wrapper tests
+
+`run_slither.test.mjs` only gained tests (existing 13 unchanged): 22 new, total 35. `node --test
+tools/static-analysis/run_slither.test.mjs` result: 35 tests, 35 pass, 0 fail, 0 skipped. New negative/control cases:
+wrong scanner version, failing `--version`, unrunnable scanner binary, failing detector listing, empty and non-JSON
+inventory, missing "analyzed" summary line, one extra detector run (accepted, documents section 6.1), `success: false`
+report, report with a scanner error, missing `out/build-info`, no first-party Solidity, no solc pin, malformed and
+non-array dispositions, absolute local path scrubbed from findings, unclassified High finding fails, mixed src/vendor
+finding is first-party, wrong detector or blank/non-string disposition fields never resolve a finding, one disposition
+resolves only its own id, a resolved finding stays in the report, shipped config has no exclusion/filter/baseline,
+shipped dispositions are empty, and the lock has 48 hashed exact pins with exactly the 3 markers above.
+
+### 6.4 Linux run: BLOCKED here, exact CI step and expected evidence for TV5
+
+No Linux host is available in this environment, so the Linux scan is **NOT_RUN**. Workflows were not edited. Suggested
+step for the existing contracts job (TV5 integrates; coordinate shared workflow policy with TV1; no `continue-on-error`,
+no `if: always()` skip, no allowed failure):
+
+```
+- uses: actions/setup-python@<pinned sha>        # python-version: "3.13"
+- name: Install pinned Slither (hash-checked)
+  run: |
+    python -m pip install uv==0.13.4
+    uv venv "$RUNNER_TEMP/slither-venv" --python 3.13
+    uv pip install --python "$RUNNER_TEMP/slither-venv/bin/python" --require-hashes --no-deps \
+      -r contracts/tools/static-analysis/requirements.lock
+- name: Static analysis (CACC-SLITHER-V1)
+  working-directory: contracts
+  run: |
+    npm ci --ignore-scripts
+    node --test tools/static-analysis/run_slither.test.mjs
+    node tools/static-analysis/run_slither.mjs \
+      --slither "$RUNNER_TEMP/slither-venv/bin/slither" \
+      --report "$RUNNER_TEMP/cacc-slither-v1.linux.json"
+- name: Upload sanitized report
+  if: always()          # upload only; the gate step above is what fails the job
+  uses: actions/upload-artifact@<pinned sha>
+  with: { name: cacc-slither-v1-linux, path: ${{ runner.temp }}/cacc-slither-v1.linux.json }
+```
+
+forge 1.10.1 must be the one already installed by the job (`contracts/foundry-toolchain.txt`). The wrapper's exit status
+is the job result; 0 is the only pass.
+
+Expected evidence from the Linux run for the reviewer:
+
+| Check | Expected |
+|---|---|
+| installed Python packages | 47 (the 48 minus `pywin32`); `uv pip list` count and `slither --version` = 0.11.6 |
+| wrapper line | `detectors: 102 ran, 101 shipped`; `solc 0.8.34`; 5 first-party files |
+| counts | first-party High 0 / Medium 1 / Low 4 / Informational 1; vendor High 1 / Medium 9 / Low 9 / Informational 58; total 83 |
+| findings | same 83 ids as `reports/cacc-slither-v1.json`; the report diff against the committed Windows report should be empty (ids are content hashes, paths are repo-relative); any difference is a finding to explain, not to ignore |
+| result | `RESULT: FAIL (unresolved High/Medium)`, exit 1, until TV1-approved dispositions exist; the job stays red; no acceptance |
+| node tests | 35 pass |
+| after approved dispositions only | exit 0, every disposition names id, detector, rationale, approver and approval reference |
+
+The scan must also be re-run on the final integrated candidate and the exact RC.
+
+### 6.5 Commands run for this reconciliation
+
+| Command | Result |
+|---|---|
+| `npm ci --ignore-scripts` (contracts) | PASS, 0 vulnerabilities |
+| `npm pack @openzeppelin/contracts@5.6.1` (scratch) integrity vs lock | PASS (match); `Math.sol` identical to installed |
+| `forge fmt --check` | PASS |
+| `forge build` | PASS (warnings only) |
+| `forge test --match-path test/OzMathMulDivDifferential.t.sol` | PASS, 18 passed, 0 failed (fuzz runs 512 each) |
+| `node --test tools/static-analysis/run_slither.test.mjs` | PASS, 35 of 35 |
+| `node tools/static-analysis/run_slither.mjs` with the reinstalled Slither | exit 1 as expected (FAIL, 11 unresolved), report identical to the committed one |
+| Detector listing/registration/run diff (Python, scratch) | PASS, 102 run, extra = `backdoor` |
+| Lock parse and `uv pip compile` regeneration (scratch) | PASS, identical but for the header |
+| Linux run | NOT_RUN (BLOCKED, no Linux host) |
+| Upstream `v5.6.1` tag comparison of `Math.sol` | NOT_RUN |

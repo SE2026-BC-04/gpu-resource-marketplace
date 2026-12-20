@@ -157,3 +157,300 @@ test("end to end: a different solc version is an error", () => {
   assert.equal(result.status, 2, result.out);
   assert.match(result.out, /pinned 0\.8\.34/);
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// C05C additions (reconciliation of DEC-P3-TV3-CACC-MANIFEST-02 section 3): more negative and control cases.
+// Only added; the tests above are unchanged.
+// ---------------------------------------------------------------------------------------------------------------
+import { readFileSync } from "node:fs";
+
+const LISTING = JSON.stringify([
+  { check: "a", impact: "High", confidence: "High" },
+  { check: "b", impact: "Low", confidence: "High" },
+]);
+
+/** Fake scanner with a configurable version, detector listing and exit codes. */
+const fakeScannerV2 = ({
+  version = "0.11.6",
+  versionExit = 0,
+  listing = LISTING,
+  listExit = 0,
+  detectors = [],
+  summary = "analyzed (1 contracts with 2 detectors), 0 result(s) found",
+  body,
+}) => `
+import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log(${JSON.stringify(version)}); process.exit(${versionExit}); }
+if (args[0] === "--list-detectors-json") { console.log(${JSON.stringify(listing)}); process.exit(${listExit}); }
+const out = args[args.indexOf("--json") + 1];
+writeFileSync(out, ${body ?? `JSON.stringify({success:true,error:null,results:{detectors:${JSON.stringify(detectors)}}})`});
+console.error(${JSON.stringify(summary)});
+process.exit(0);
+`;
+
+/** Run the wrapper over a throwaway project; `mutate(root)` may damage the project before the run. */
+function wrapperWith({ scanner, mutate, dispositions = '{"dispositions":[]}', slitherOverride }) {
+  const { root, bin } = fixture({ scanner });
+  try {
+    writeFileSync(join(root, "dispositions.json"), dispositions);
+    if (mutate) mutate(root);
+    const result = spawnSync(
+      process.execPath,
+      [
+        WRAPPER,
+        "--root",
+        root,
+        "--slither",
+        slitherOverride ?? bin,
+        "--config",
+        CONFIG,
+        "--dispositions",
+        join(root, "dispositions.json"),
+      ],
+      { encoding: "utf8" },
+    );
+    return { status: result.status, out: result.stdout + result.stderr };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("end to end: a scanner version other than the pin is an error", () => {
+  const result = wrapperWith({ scanner: fakeScannerV2({ version: "0.11.5" }) });
+  assert.equal(result.status, 2, result.out);
+  assert.match(result.out, /slither version "0\.11\.5", pinned 0\.11\.6/);
+});
+
+test("end to end: a failing --version call is an error", () => {
+  const result = wrapperWith({ scanner: fakeScannerV2({ versionExit: 3 }) });
+  assert.equal(result.status, 2, result.out);
+});
+
+test("end to end: an unrunnable scanner binary is an error, not a pass", () => {
+  const result = wrapperWith({ scanner: fakeScannerV2({}), slitherOverride: join(HERE, "no-such-slither.exe") });
+  assert.equal(result.status, 2, result.out);
+  assert.match(result.out, /cannot run|slither version/);
+});
+
+test("end to end: a failing detector listing is an error", () => {
+  const result = wrapperWith({ scanner: fakeScannerV2({ listExit: 1 }) });
+  assert.equal(result.status, 2, result.out);
+  assert.match(result.out, /cannot list detectors/);
+});
+
+test("end to end: an empty or non-JSON detector inventory is an error", () => {
+  const empty = wrapperWith({ scanner: fakeScannerV2({ listing: "[]" }) });
+  assert.equal(empty.status, 2, empty.out);
+  assert.match(empty.out, /empty detector inventory/);
+  const garbage = wrapperWith({ scanner: fakeScannerV2({ listing: "not json" }) });
+  assert.equal(garbage.status, 2, garbage.out);
+  assert.match(garbage.out, /detector inventory is not valid JSON/);
+});
+
+test("end to end: a scan with no 'analyzed (...)' summary line is an error", () => {
+  const result = wrapperWith({ scanner: fakeScannerV2({ summary: "done" }) });
+  assert.equal(result.status, 2, result.out);
+  assert.match(result.out, /no 'analyzed/);
+});
+
+test("control: one more detector ran than the listing shipped (Slither's unlisted example detector) is accepted", () => {
+  // Slither 0.11.6 registers 102 detectors but hides the example `backdoor` from --list-detectors-json (101).
+  // The wrapper requires ran >= shipped, so the extra detector is not a skip. The inverse is tested above.
+  const result = wrapperWith({
+    scanner: fakeScannerV2({ summary: "analyzed (1 contracts with 3 detectors), 0 result(s) found" }),
+  });
+  assert.equal(result.status, 0, result.out);
+  assert.match(result.out, /detectors: 3 ran, 2 shipped/);
+});
+
+test("end to end: a scanner that reports success:false is an error", () => {
+  const result = wrapperWith({
+    scanner: fakeScannerV2({ body: JSON.stringify(JSON.stringify({ success: false, error: "boom", results: {} })) }),
+  });
+  assert.equal(result.status, 2, result.out);
+  assert.match(result.out, /scanner reported failure/);
+});
+
+test("end to end: a report carrying a scanner error is an error even when success is true", () => {
+  const result = wrapperWith({
+    scanner: fakeScannerV2({
+      body: JSON.stringify(JSON.stringify({ success: true, error: "partial", results: { detectors: [] } })),
+    }),
+  });
+  assert.equal(result.status, 2, result.out);
+  assert.match(result.out, /scanner reported an error/);
+});
+
+test("end to end: a project that was not compiled (no out/build-info) is an error", () => {
+  const result = wrapperWith({
+    scanner: fakeScannerV2({}),
+    mutate: (root) => rmSync(join(root, "out"), { recursive: true, force: true }),
+  });
+  assert.equal(result.status, 2, result.out);
+  assert.match(result.out, /no out\/build-info/);
+});
+
+test("end to end: no first-party Solidity under src is an error", () => {
+  const result = wrapperWith({
+    scanner: fakeScannerV2({}),
+    mutate: (root) => rmSync(join(root, "src", "A.sol"), { force: true }),
+  });
+  assert.equal(result.status, 2, result.out);
+  assert.match(result.out, /no first-party Solidity/);
+});
+
+test("end to end: a foundry.toml without a solc pin is an error", () => {
+  const result = wrapperWith({
+    scanner: fakeScannerV2({}),
+    mutate: (root) => writeFileSync(join(root, "foundry.toml"), "[profile.default]\n"),
+  });
+  assert.equal(result.status, 2, result.out);
+  assert.match(result.out, /no solc pin/);
+});
+
+test("end to end: unreadable or malformed dispositions are an error", () => {
+  const badJson = wrapperWith({ scanner: fakeScannerV2({}), dispositions: "{" });
+  assert.equal(badJson.status, 2, badJson.out);
+  assert.match(badJson.out, /dispositions is not valid JSON/);
+  const notArray = wrapperWith({ scanner: fakeScannerV2({}), dispositions: '{"dispositions":{}}' });
+  assert.equal(notArray.status, 2, notArray.out);
+  assert.match(notArray.out, /not an array/);
+});
+
+test("end to end: an absolute local path in a finding is scrubbed, never written to the report", () => {
+  // The fake root is under the OS temp dir; a description that names it must come out as <root>.
+  const { root, bin } = fixture({ scanner: "" });
+  try {
+    const leaky = finding("l1", "timestamp", "Low", "src/A.sol", {
+      description: `uses ${root} and ${root.replaceAll("\\", "/")}`,
+    });
+    writeFileSync(bin, fakeScannerV2({ detectors: [leaky] }));
+    const reportPath = join(root, "out.json");
+    const result = spawnSync(
+      process.execPath,
+      [
+        WRAPPER,
+        "--root",
+        root,
+        "--slither",
+        bin,
+        "--config",
+        CONFIG,
+        "--dispositions",
+        join(root, "dispositions.json"),
+        "--report",
+        reportPath,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const written = readFileSync(reportPath, "utf8");
+    assert.ok(!written.includes(root), "report still names the local root");
+    assert.match(written, /<root>/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a finding outside src/ and node_modules/ is unclassified and a High one still fails", () => {
+  const verdict = evaluate(report(finding("u1", "reentrancy-eth", "High", "lib/other/Thing.sol")));
+  assert.equal(verdict.passed, false);
+  assert.equal(verdict.counts.unclassified.High, 1);
+  assert.equal(verdict.counts.first_party.High + verdict.counts.vendor.High, 0);
+});
+
+test("a finding touching both src/ and node_modules/ is first-party", () => {
+  const mixed = finding("m1", "unused-return", "Medium", "src/JobEscrow.sol");
+  mixed.elements.push({
+    type: "node",
+    name: "n",
+    source_mapping: { filename_relative: "node_modules/@openzeppelin/contracts/x.sol", lines: [3] },
+  });
+  const verdict = evaluate(report(mixed));
+  assert.equal(verdict.counts.first_party.Medium, 1);
+  assert.equal(verdict.counts.vendor.Medium, 0);
+});
+
+test("dispositions: wrong detector, blank fields or a Low finding id never resolve a High/Medium finding", () => {
+  const med = finding("n1", "divide-before-multiply", "Medium", "node_modules/@openzeppelin/contracts/Math.sol");
+  const ok = { id: "n1", check: "divide-before-multiply", rationale: "r", approved_by: "a", approval_ref: "b" };
+  assert.equal(evaluate(report(med), { dispositions: [{ ...ok, check: "incorrect-exp" }] }).passed, false);
+  for (const key of ["rationale", "approved_by", "approval_ref"]) {
+    assert.equal(evaluate(report(med), { dispositions: [{ ...ok, [key]: "   " }] }).passed, false, key);
+    assert.equal(evaluate(report(med), { dispositions: [{ ...ok, [key]: undefined }] }).passed, false, key);
+    assert.equal(evaluate(report(med), { dispositions: [{ ...ok, [key]: 7 }] }).passed, false, key);
+  }
+  assert.equal(evaluate(report(med), { dispositions: [ok] }).passed, true);
+});
+
+test("a disposition is per finding id: resolving one of two identical-rationale findings leaves the other blocking", () => {
+  const a = finding("p1", "divide-before-multiply", "Medium", "node_modules/@openzeppelin/contracts/Math.sol");
+  const b = finding("p2", "divide-before-multiply", "Medium", "node_modules/@openzeppelin/contracts/Math.sol");
+  const only = [{ id: "p1", check: "divide-before-multiply", rationale: "r", approved_by: "a", approval_ref: "b" }];
+  const verdict = evaluate(report(a, b), { dispositions: only });
+  assert.equal(verdict.passed, false);
+  assert.deepEqual(
+    verdict.unresolved.map((f) => f.id),
+    ["p2"],
+  );
+});
+
+test("a resolved High/Medium finding stays in the sanitized report with its disposition", () => {
+  const high = finding("q1", "incorrect-exp", "High", "node_modules/@openzeppelin/contracts/Math.sol");
+  const verdict = evaluate(report(high), {
+    dispositions: [{ id: "q1", check: "incorrect-exp", rationale: "r", approved_by: "a", approval_ref: "b" }],
+  });
+  assert.equal(verdict.findings.length, 1);
+  assert.equal(verdict.findings[0].disposition.approval_ref, "b");
+  assert.equal(verdict.counts.vendor.High, 1);
+});
+
+test("shipped config: all detectors, no exclusion, no path filter, no severity exclusion, no baseline", () => {
+  const config = JSON.parse(readFileSync(CONFIG, "utf8"));
+  assert.equal(config.detectors_to_run, "all");
+  for (const key of ["detectors_to_exclude", "detectors_to_include", "filter_paths", "include_paths"]) {
+    assert.equal(config[key], "", key);
+  }
+  for (const key of [
+    "exclude_informational",
+    "exclude_optimization",
+    "exclude_low",
+    "exclude_medium",
+    "exclude_high",
+    "exclude_dependencies",
+    "fail_pedantic",
+    "ignore_compile",
+  ]) {
+    assert.equal(config[key], false, key);
+  }
+  assert.equal(config.compile_force_framework, "foundry");
+  assert.ok(!("triage_mode" in config) && !("baseline" in config), "no triage/baseline key");
+});
+
+test("shipped dispositions: empty, so no finding is waived", () => {
+  const shipped = JSON.parse(readFileSync(join(HERE, "dispositions.json"), "utf8"));
+  assert.equal(shipped.ruleset, "CACC-SLITHER-V1");
+  assert.deepEqual(shipped.dispositions, []);
+});
+
+test("tool lock: every package is pinned with sha256 hashes and only three carry a platform marker", () => {
+  const lock = readFileSync(join(HERE, "requirements.lock"), "utf8").replaceAll("\r\n", "\n");
+  const blocks = lock.split(/\n(?=\S)/).filter((b) => /^[A-Za-z0-9_.-]+==/.test(b));
+  assert.equal(blocks.length, 48);
+  const markers = {};
+  for (const block of blocks) {
+    const name = /^([A-Za-z0-9_.-]+)==/.exec(block)[1];
+    assert.match(block, /^[A-Za-z0-9_.-]+==[^\s;]+(\s*;[^\\]*)? \\/, `${name} is not an exact == pin`);
+    assert.ok((block.match(/--hash=sha256:[0-9a-f]{64}/g) ?? []).length > 0, `${name} has no sha256 hash`);
+    const marker = /;\s*([^\\]+?)\s*\\/.exec(block.split("\n")[0]);
+    if (marker) markers[name] = marker[1];
+  }
+  assert.deepEqual(markers, {
+    cytoolz: "implementation_name == 'cpython'",
+    pywin32: "sys_platform == 'win32'",
+    toolz: "implementation_name == 'cpython' or implementation_name == 'pypy'",
+  });
+  assert.ok(!/^\s*(-e|git\+|https?:\/\/)/m.test(lock), "no editable, VCS or URL requirement");
+  assert.ok(/^slither-analyzer==0\.11\.6 /m.test(lock), "slither-analyzer 0.11.6 is pinned");
+});
