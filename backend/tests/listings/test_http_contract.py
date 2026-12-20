@@ -588,6 +588,7 @@ def test_reputation_and_snapshot_are_exact_public_projections(env):
         "listing_version": None,
         "price_version": None,
         "provider_readiness": "UNKNOWN",
+        "readiness_evaluated_at": None,
     }
     page = env.client.get(BASE, params={"scope": "marketplace"}).json()
     item = next(item for item in page["items"] if item["id"] == str(env.store.l1.id))
@@ -624,6 +625,7 @@ def test_funded_catalog_converts_exact_record_integers_and_preserves_unpriced_ve
         "listing_version": str(2**63 - 1),
         "price_version": "2",
         "provider_readiness": "UNKNOWN",
+        "readiness_evaluated_at": None,
     }
 
     projected = replace(projected, price_per_gpu_second_base_units=None)
@@ -653,6 +655,7 @@ def test_funded_catalog_fails_closed_for_partial_or_malformed_record(env):
             "listing_version": None,
             "price_version": None,
             "provider_readiness": "UNKNOWN",
+            "readiness_evaluated_at": None,
         }
 
 

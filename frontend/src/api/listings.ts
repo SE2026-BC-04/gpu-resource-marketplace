@@ -10,6 +10,7 @@ export interface FundedCatalog {
   listing_version: string | null;
   price_version: string | null;
   provider_readiness: "READY" | "NOT_READY" | "UNKNOWN";
+  readiness_evaluated_at?: string | null;
 }
 
 export interface Listing {

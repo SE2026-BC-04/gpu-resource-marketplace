@@ -33,10 +33,12 @@ function fundedPriceLabel(item: Listing): string {
 }
 
 function providerReadinessLabel(item: Listing): string {
+  const evaluated = item.funded_catalog?.readiness_evaluated_at;
+  const suffix = evaluated ? ` (observed ${evaluated}; may change)` : "";
   switch (item.funded_catalog?.provider_readiness) {
-    case "READY": return "Ready";
-    case "NOT_READY": return "Not ready";
-    default: return "Not confirmed";
+    case "READY": return `Ready${suffix}`;
+    case "NOT_READY": return `Not ready${suffix}`;
+    default: return `Not confirmed${suffix}`;
   }
 }
 

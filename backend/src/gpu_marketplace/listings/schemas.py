@@ -86,6 +86,7 @@ class FundedCatalogDTO(BaseModel):
     listing_version: str | None = None
     price_version: str | None = None
     provider_readiness: Literal["READY", "NOT_READY", "UNKNOWN"] = "UNKNOWN"
+    readiness_evaluated_at: str | None = None
 
     @classmethod
     def from_record(cls, record: ListingRecord) -> "FundedCatalogDTO":
