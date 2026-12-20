@@ -129,7 +129,14 @@ def _traced_failure(self, group, error):
 
 def _unattributed(reason, error, failed_id, peers):
     # Diagnostic only: say why the failed scheduler operation was NOT attributed, with the facts the decision used. It
-    # changes no decision and carries only ids, lane names and counts.
+    # changes no decision and carries only ids, lane names and counts. A failure is formatted once per log handler, so
+    # the event is written once per error object.
+    if getattr(error, "_r11_unattributed_reported", False):
+        return None
+    try:
+        error._r11_unattributed_reported = True
+    except AttributeError:
+        pass
     sys.stdout.write(json.dumps({
         "timestamp": datetime.now(UTC).isoformat(),
         "event": "r11_scheduler_failure_unattributed",
