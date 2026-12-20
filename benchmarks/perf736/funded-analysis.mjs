@@ -28,8 +28,8 @@ export function analyzeFundedAdmissions({ responses, serverSamples, outcomes, st
     let classification = "UNCONFIRMED";
     const identity = [outcome.job_id, outcome.intent_id, outcome.quote_id, outcome.listing_version,
       outcome.price_version, outcome.payer_binding, outcome.provider_binding, outcome.payee_binding];
-    if (outcome.disposition === "REPLAYED") classification = "REPLAYED";
-    else if ((response.status === 200 || response.status === 201) && outcome.disposition === "ADMITTED" &&
+    if (["REPLAYED", "ALREADY_ADMITTED"].includes(outcome.disposition)) classification = "REPLAYED";
+    else if (response.status === 201 && outcome.disposition === "ADMITTED" &&
       outcome.committed === true && outcome.authoritative_readback === true && outcome.funding_finalized === true &&
       outcome.currentness_verified === true && identity.every((v) => typeof v === "string" && v.length > 0)) {
       if (jobIds.has(outcome.job_id) || intentIds.has(outcome.intent_id)) throw new TypeError("duplicate admitted Job or Intent");
@@ -38,6 +38,9 @@ export function analyzeFundedAdmissions({ responses, serverSamples, outcomes, st
       if (timing.timestamp_ms >= startMs && timing.timestamp_ms < endMs) accepted.push(timing.duration_ms);
     }
     classifications.push({ request_id: id, classification });
+  }
+  for (const [id] of responseById) {
+    if (!outcomeById.has(id)) classifications.push({ request_id: id, classification: "MISSING_OUTCOME" });
   }
   accepted.sort((a, b) => a - b);
   return { classifications, accepted_samples: accepted.length,

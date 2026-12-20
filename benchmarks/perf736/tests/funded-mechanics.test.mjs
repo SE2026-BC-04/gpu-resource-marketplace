@@ -62,3 +62,14 @@ test("missing timing, duplicate request or duplicate accepted identity fails clo
   const reused = evidence(2); reused.outcomes[1].job_id = reused.outcomes[0].job_id;
   assert.throws(() => analyzeFundedAdmissions(reused), /duplicate admitted/);
 });
+
+test("HTTP 200 is a replay and missing outcome is reported, never an accepted sample", () => {
+  const input = evidence(3);
+  input.responses[0].status = input.serverSamples[0].status = 200;
+  input.outcomes[0].disposition = "ALREADY_ADMITTED";
+  input.responses[1].status = input.serverSamples[1].status = 200;
+  input.outcomes.pop();
+  const result = analyzeFundedAdmissions(input);
+  assert.equal(result.accepted_samples, 0);
+  assert.deepEqual(result.classifications.map(x => x.classification), ["REPLAYED", "UNCONFIRMED", "MISSING_OUTCOME"]);
+});
