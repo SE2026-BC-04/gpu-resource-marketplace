@@ -15,6 +15,10 @@ Result contract, the whole of what the caller may rely on:
   ``NOT_READY`` by an error.
 * ``evaluated_at`` is the database clock of the one statement, and it is ``None`` whenever the statement did not
   evaluate (fault, no deployment, bad bound, over-large page, no Worker). It is never the application clock.
+* ``evaluated`` is the set of Workers the statement returned a row for. It is what tells a Worker that was really
+  evaluated to ``UNKNOWN`` (stale or pending evidence, a quarantined stream) from a Worker with no row (unknown id,
+  fault, over-large page), which is ``UNKNOWN`` by default. ``evaluated_at`` belongs to the page, so a caller shows it
+  for a Worker only when that Worker is in ``evaluated``; ``evaluated`` is empty exactly when ``evaluated_at`` is ``None``.
 * The statement's internal ``basis`` is dropped here: a hold must not be exposed through a state, a reason or a timing.
 * A caller-programming error (a non-UUID id, a non-``DeploymentKey``) raises ``ChainValueError``; it is not a fault of
   the database.
@@ -113,6 +117,7 @@ class Readiness(StrEnum):
 class ReadinessPage:
     states: Mapping[UUID, Readiness]
     evaluated_at: datetime | None
+    evaluated: frozenset[UUID] = frozenset()
 
 
 def bound_micros(seconds: object) -> int | None:
@@ -134,7 +139,7 @@ def bound_micros(seconds: object) -> int | None:
 
 
 def _unknown(worker_ids: Sequence[UUID]) -> ReadinessPage:
-    return ReadinessPage({worker: Readiness.UNKNOWN for worker in worker_ids}, None)
+    return ReadinessPage({worker: Readiness.UNKNOWN for worker in worker_ids}, None, frozenset())
 
 
 class PostgresCatalogReadiness:
@@ -173,6 +178,7 @@ class PostgresCatalogReadiness:
             return _unknown(distinct)
         states = {worker: Readiness.UNKNOWN for worker in distinct}
         instants: set[datetime] = set()
+        evaluated: set[UUID] = set()
         for row in rows:
             worker, state = row.worker_id, row.state
             if worker not in states or state not in (Readiness.READY, Readiness.NOT_READY, Readiness.UNKNOWN):
@@ -180,7 +186,8 @@ class PostgresCatalogReadiness:
             if not isinstance(row.evaluated_at, datetime) or row.evaluated_at.tzinfo is None:
                 continue
             states[worker] = Readiness(state)
+            evaluated.add(worker)
             instants.add(row.evaluated_at)
         if len(instants) != 1:
             return _unknown(distinct)  # the one statement has one clock: anything else is not trusted
-        return ReadinessPage(states, next(iter(instants)))
+        return ReadinessPage(states, next(iter(instants)), frozenset(evaluated))

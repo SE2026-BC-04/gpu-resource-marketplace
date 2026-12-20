@@ -111,6 +111,7 @@ def test_rd01_a_fresh_finalized_active_registration_is_ready_with_a_database_clo
     after = database_clock(registered)
     assert page.states == {worker_of(registered): Readiness.READY}
     assert page.evaluated_at is not None and before <= page.evaluated_at <= after
+    assert page.evaluated == {worker_of(registered)}
 
 
 # --- RD-02: the state mapping on real rows ----------------------------------------------------------------------------
@@ -128,7 +129,18 @@ def test_rd02_an_unregistered_worker_is_not_ready_only_on_fresh_authoritative_ev
 def test_rd02_an_unknown_worker_id_is_unknown_and_has_no_instant(registered: Scene, reader: PostgresCatalogReadiness) -> None:
     ghost = uuid4()
     page = reader.read(STREAM_KEY, BOUND, [ghost])
-    assert page.states == {ghost: Readiness.UNKNOWN} and page.evaluated_at is None
+    assert page.states == {ghost: Readiness.UNKNOWN} and page.evaluated_at is None and page.evaluated == frozenset()
+
+
+def test_rd02_a_missing_row_and_an_evaluated_unknown_are_told_apart_on_one_page(
+    registered: Scene, reader: PostgresCatalogReadiness
+) -> None:
+    ghost = uuid4()
+    registered.prepare("UPDATE")  # an open action: evaluated, and UNKNOWN
+    page = reader.read(STREAM_KEY, BOUND, [worker_of(registered), ghost])
+    assert page.states == {worker_of(registered): Readiness.UNKNOWN, ghost: Readiness.UNKNOWN}
+    assert page.evaluated == {worker_of(registered)}  # the ghost has no row, so it carries no instant
+    assert page.evaluated_at is not None
 
 
 def test_rd02_a_pending_change_is_unknown_and_a_finalized_deactivation_is_not_ready(
@@ -159,7 +171,7 @@ def test_rd02_a_hold_is_not_ready_whatever_the_chain_says_and_is_not_distinguish
     assert held.states == {worker: Readiness.NOT_READY}
     time.sleep(0.05)
     assert state_of(reader, worker, Decimal("0.01")) is Readiness.NOT_READY  # a hold needs no chain evidence
-    assert set(vars(held)) == {"states", "evaluated_at"}  # no basis, no reason
+    assert set(vars(held)) == {"states", "evaluated_at", "evaluated"}  # no basis, no reason
 
 
 def test_rd02_a_quarantined_stream_is_unknown_for_a_registration_and_a_hold_still_wins(
@@ -194,9 +206,11 @@ def test_rd02_a_checkpoint_ahead_of_the_evidence_is_unknown_until_verified(
 def test_rd02_another_stream_or_no_deployment_finds_nothing(registered: Scene, reader: PostgresCatalogReadiness) -> None:
     worker = worker_of(registered)
     elsewhere = DeploymentKey(CHAIN, REGISTRY, h(0x51DE))
-    assert reader.read(elsewhere, BOUND, [worker]).states == {worker: Readiness.UNKNOWN}  # no checkpoint
+    unseen = reader.read(elsewhere, BOUND, [worker])
+    assert unseen.states == {worker: Readiness.UNKNOWN}  # no checkpoint: evaluated, and doubtful
+    assert unseen.evaluated == {worker} and unseen.evaluated_at is not None
     page = reader.read(None, BOUND, [worker])
-    assert page.states == {worker: Readiness.UNKNOWN} and page.evaluated_at is None
+    assert page.states == {worker: Readiness.UNKNOWN} and page.evaluated_at is None and not page.evaluated
 
 
 # --- RD-03: the bound -------------------------------------------------------------------------------------------------
@@ -212,7 +226,7 @@ def test_rd03_an_unusable_bound_makes_every_worker_unknown_without_an_instant(
 ) -> None:
     other = add_plain_worker(registered)
     page = reader.read(STREAM_KEY, bound, [worker_of(registered), other])  # type: ignore[arg-type]
-    assert set(page.states.values()) == {Readiness.UNKNOWN} and page.evaluated_at is None
+    assert set(page.states.values()) == {Readiness.UNKNOWN} and page.evaluated_at is None and not page.evaluated
 
 
 def test_rd03_bound_micros_is_exact_and_fails_closed() -> None:
@@ -238,7 +252,7 @@ def test_rd04_a_full_page_is_one_answer_per_distinct_worker_in_request_order(
     assert list(page.states) == ids
     assert page.states[ids[0]] is Readiness.READY
     assert all(page.states[worker] is Readiness.UNKNOWN for worker in ids[1:])
-    assert page.evaluated_at is not None
+    assert page.evaluated_at is not None and page.evaluated == {ids[0]}
 
 
 def test_rd04_an_over_large_page_is_all_unknown_and_the_statement_does_not_run(
@@ -247,7 +261,7 @@ def test_rd04_an_over_large_page_is_all_unknown_and_the_statement_does_not_run(
     ids = [worker_of(registered)] + [uuid4() for _ in range(MAX_WORKERS)]
     page = reader.read(STREAM_KEY, BOUND, ids)
     assert len(page.states) == MAX_WORKERS + 1
-    assert set(page.states.values()) == {Readiness.UNKNOWN} and page.evaluated_at is None
+    assert set(page.states.values()) == {Readiness.UNKNOWN} and page.evaluated_at is None and not page.evaluated
 
 
 def test_rd04_an_empty_page_is_empty_and_a_bad_argument_is_a_programming_error(
@@ -272,7 +286,7 @@ def test_rd05_a_revoked_evidence_column_is_unknown_without_an_instant_and_recove
         connection.execute(text("REVOKE SELECT (quarantine_reason) ON indexer_checkpoints FROM gpm_api_rw"))
     try:
         page = reader.read(STREAM_KEY, BOUND, [worker])
-        assert page.states == {worker: Readiness.UNKNOWN} and page.evaluated_at is None
+        assert page.states == {worker: Readiness.UNKNOWN} and page.evaluated_at is None and not page.evaluated
     finally:
         with registered.owner.begin() as connection:
             connection.execute(text("GRANT SELECT (quarantine_reason) ON indexer_checkpoints TO gpm_api_rw"))
@@ -290,7 +304,7 @@ def test_rd05_a_blocked_statement_is_cut_by_the_statement_timeout_and_the_next_p
             started = time.monotonic()
             page = quick.read(STREAM_KEY, BOUND, [worker])
             assert time.monotonic() - started < 3
-    assert page.states == {worker: Readiness.UNKNOWN} and page.evaluated_at is None
+    assert page.states == {worker: Readiness.UNKNOWN} and page.evaluated_at is None and not page.evaluated
     assert state_of(make_reader(api_engine), worker) is Readiness.READY
 
 
