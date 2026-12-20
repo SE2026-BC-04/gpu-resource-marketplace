@@ -299,3 +299,94 @@ def test_generation_boundary_rejects_noncontiguous_or_mutable_hash_input():
             TOKEN, DomainContract.COMPUTE_TOKEN, TOKEN.chain_id, 0,
             {0: BLOCKS[0], 2: BLOCKS[1]},
         )
+
+
+def _faucet_log(inventory, **over):
+    raw = event_log(
+        TOKEN, event_topic(inventory, DomainContract.COMPUTE_TOKEN, "FaucetClaimMinted"),
+        [word(12), address_word(bytes.fromhex("66" * 20))], word(500) + word(13),
+    )
+    raw.update(over)
+    return raw
+
+
+def test_faucet_finalized_event_carries_the_claim_id_and_digest_as_action_identity(topics):
+    claim_id, digest = word(0x1234), word(0x5678)
+    raw = event_log(
+        TOKEN, event_topic(topics, DomainContract.COMPUTE_TOKEN, "FaucetClaimMinted"),
+        [claim_id, address_word(bytes.fromhex("66" * 20))], word(500) + digest,
+    )
+    decoded = decode_finalized_domain_log(raw, boundary(TOKEN, DomainContract.COMPUTE_TOKEN), topics)
+
+    assert isinstance(decoded, FaucetMintObservation)
+    assert decoded.identity.event.action_id == claim_id == decoded.claim_id
+    assert decoded.identity.event.action_digest == digest == decoded.action_digest
+    assert decoded.identity.event_key == (TOKEN.chain_id, word(101), 2)
+    assert decoded.identity.generation == GENERATION
+    assert decoded.identity.event.topics[1] == claim_id
+    assert decoded.identity.event.data == word(500) + digest
+
+
+def test_faucet_action_identity_follows_each_distinct_claim_and_digest(topics):
+    a = decode_finalized_domain_log(_faucet_log(topics), boundary(TOKEN, DomainContract.COMPUTE_TOKEN), topics)
+    raw = _faucet_log(topics)
+    raw["topics"][1] = hx(word(77))
+    raw["data"] = hx(word(500) + word(78))
+    b = decode_finalized_domain_log(raw, boundary(TOKEN, DomainContract.COMPUTE_TOKEN), topics)
+    assert (a.identity.event.action_id, a.identity.event.action_digest) == (word(12), word(13))
+    assert (b.identity.event.action_id, b.identity.event.action_digest) == (word(77), word(78))
+
+
+def test_faucet_zero_digest_and_wrong_event_name_and_topic_count_are_rejected_with_the_same_codes(topics):
+    stream = boundary(TOKEN, DomainContract.COMPUTE_TOKEN)
+    zero_digest = _faucet_log(topics, data=hx(word(500) + bytes(32)))
+    with pytest.raises(DomainEventFault, match="MALFORMED_ACTION_DIGEST"):
+        decode_finalized_domain_log(zero_digest, stream, topics)
+    registry_topic = event_topic(topics, DomainContract.GPU_REGISTRY, "ProviderRegistered")
+    with pytest.raises(DomainEventFault, match="UNKNOWN_DOMAIN_EVENT"):
+        decode_finalized_domain_log(_faucet_log(topics, topics=[hx(registry_topic)]), stream, topics)
+    short = _faucet_log(topics)
+    short["topics"] = short["topics"][:2]
+    with pytest.raises(DomainEventFault, match="MALFORMED_FAUCET_MINT"):
+        decode_finalized_domain_log(short, stream, topics)
+    extra = _faucet_log(topics)
+    extra["topics"] = [*extra["topics"], hx(word(1))]
+    with pytest.raises(DomainEventFault, match="MALFORMED_FAUCET_MINT"):
+        decode_finalized_domain_log(extra, stream, topics)
+
+
+def test_faucet_zero_claim_zero_amount_wrong_contract_unfinalized_and_reorg_keep_their_codes(topics):
+    stream = boundary(TOKEN, DomainContract.COMPUTE_TOKEN)
+    zero_claim = _faucet_log(topics)
+    zero_claim["topics"][1] = hx(bytes(32))
+    with pytest.raises(DomainEventFault, match="MALFORMED_CLAIM_ID"):
+        decode_finalized_domain_log(zero_claim, stream, topics)
+    with pytest.raises(DomainEventFault, match="MALFORMED_MINT_AMOUNT"):
+        decode_finalized_domain_log(_faucet_log(topics, data=hx(bytes(32) + word(13))), stream, topics)
+    with pytest.raises(DomainEventFault, match="WRONG_DEPLOYMENT"):
+        decode_finalized_domain_log(_faucet_log(topics, address=hx(ANCHOR.contract)), stream, topics)
+    with pytest.raises(DomainEventFault, match="NOT_FINALIZED"):
+        decode_finalized_domain_log(
+            _faucet_log(topics, blockNumber="0x2", blockHash=hx(word(2))), stream, topics
+        )
+    with pytest.raises(DomainEventFault, match="FINALIZED_REORG"):
+        decode_finalized_domain_log(_faucet_log(topics, blockHash=hx(word(99))), stream, topics)
+
+
+def test_provider_and_anchor_action_identity_is_unchanged(topics):
+    provider = decode_finalized_domain_log(
+        event_log(
+            REGISTRY, event_topic(topics, DomainContract.GPU_REGISTRY, "ProviderRegistered"),
+            [word(5), address_word(bytes.fromhex("44" * 20)), word(6)], word(9) + word(7),
+        ),
+        boundary(REGISTRY, DomainContract.GPU_REGISTRY), topics,
+    )
+    anchor = decode_finalized_domain_log(
+        event_log(
+            ANCHOR, event_topic(topics, DomainContract.RESULT_ANCHOR, "ResultAnchored"),
+            [word(21), word(22)], word(24) + word(2) + word(23),
+        ),
+        boundary(ANCHOR, DomainContract.RESULT_ANCHOR), topics,
+    )
+    assert (provider.identity.event.action_id, provider.identity.event.action_digest) == (word(6), word(7))
+    assert (anchor.identity.event.action_id, anchor.identity.event.action_digest) == (word(22), word(23))
