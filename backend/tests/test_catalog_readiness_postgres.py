@@ -30,6 +30,7 @@ from test_provider_registrations_postgres import (  # noqa: F401 - fixtures
     fence_sql,
     h,
     manager_engine,
+    quarantine,
     registered,
     scene,
 )
@@ -178,8 +179,7 @@ def test_rd02_a_quarantined_stream_is_unknown_for_a_registration_and_a_hold_stil
     registered: Scene, reader: PostgresCatalogReadiness
 ) -> None:
     other = add_plain_worker(registered)
-    with registered.owner.begin() as connection:
-        connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'TEST', generation = generation + 1"))
+    quarantine(registered)  # the Indexer's own path: stream fence first, then the guarded update
     assert state_of(reader, worker_of(registered)) is Readiness.UNKNOWN
     assert state_of(reader, other) is Readiness.UNKNOWN  # no fresh authority: no absence either
     hold(registered)
