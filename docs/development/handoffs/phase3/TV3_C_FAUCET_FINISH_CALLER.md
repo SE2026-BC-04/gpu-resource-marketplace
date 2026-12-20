@@ -1,10 +1,10 @@
 Agent-assisted TV3 note, not a human review.
 
-# C-FAUCET finish caller: which Manager process, call shape, retry bounds, gas path (PROPOSED)
+# C-FAUCET finish caller: which Manager process, call shape, retry bounds, gas path (APPROVED)
 
 Delivery C-FAUCET (legacy C02B). Answers D6 of the TV3 final audit and the open question of `handoff/TV3.md` section "C-FAUCET finish": which Manager process calls `ClaimFinisher.finish`, and when a `STILL_OPEN` claim is asked again. It also declares the separate gas path as a TV1 decision.
 
-**Status: PROPOSED, NOT ACCEPTED, NO CODE.** This note changes no source, composition, grant, migration or parameter. Every number is `PENDING_PARAMS`: a formula and a bound are given, a value is not. No latency or load figure has been measured for this path, so none is claimed.
+**Status: APPROVED by DEC-P3-CFAUCET-FINISH-CALLER-01 (#338 7870903100): option A, event+sweep, G1, role-check design; all numeric parameters PENDING_PARAMS.** The approval covers the design only, not acceptance of C-FAUCET: the code is on #338 (`faucet/finish_sweep.py`, `faucet/discovery.py`, `faucet/role_check.py`), still Draft and not landed, with no composition. This note changes no source, composition, grant, migration or parameter. Every number is `PENDING_PARAMS`: a formula and a bound are given, a value is not. No latency or load figure has been measured for this path, so none is claimed.
 
 ## 1. Evidence behind the proposal
 
