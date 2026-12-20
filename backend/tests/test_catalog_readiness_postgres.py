@@ -13,11 +13,12 @@ Written, not verified: CI is the test run.
 from __future__ import annotations
 
 import time
+from datetime import timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 from test_provider_registrations_postgres import (  # noqa: F401 - fixtures
@@ -30,6 +31,7 @@ from test_provider_registrations_postgres import (  # noqa: F401 - fixtures
     fence_sql,
     h,
     manager_engine,
+    quarantine,
     registered,
     scene,
 )
@@ -39,11 +41,18 @@ from test_schema_constraints import add_worker
 from gpu_marketplace.common.chain_values import ChainValueError, DeploymentKey
 from gpu_marketplace.repositories.catalog_readiness import (
     MAX_WORKERS,
+    READINESS_SQL,
     PostgresCatalogReadiness,
     Readiness,
     bound_micros,
 )
-from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, PostgresUnitOfWork
+from gpu_marketplace.repositories.unit_of_work import (
+    API_IDENTITY,
+    DependencyUnavailable,
+    PostgresUnitOfWork,
+    StatementRefused,
+    TransactionOwnershipLost,
+)
 
 STREAM_KEY = DeploymentKey(CHAIN, REGISTRY, DEPLOYMENT)
 BOUND = Decimal("60")
@@ -178,8 +187,7 @@ def test_rd02_a_quarantined_stream_is_unknown_for_a_registration_and_a_hold_stil
     registered: Scene, reader: PostgresCatalogReadiness
 ) -> None:
     other = add_plain_worker(registered)
-    with registered.owner.begin() as connection:
-        connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'TEST', generation = generation + 1"))
+    quarantine(registered)  # the Indexer's own path: stream fence first, then the guarded update
     assert state_of(reader, worker_of(registered)) is Readiness.UNKNOWN
     assert state_of(reader, other) is Readiness.UNKNOWN  # no fresh authority: no absence either
     hold(registered)
@@ -235,6 +243,15 @@ def test_rd03_bound_micros_is_exact_and_fails_closed() -> None:
     assert bound_micros(Decimal("1.5")) == 1_500_000
     for bad in (None, True, False, 0, -1, 1.5, "1", Decimal("NaN"), Decimal("Infinity"), Decimal("0.0000015"), 10**30):
         assert bound_micros(bad) is None
+
+
+def test_rd03_a_sub_microsecond_part_is_refused_at_any_number_of_digits() -> None:
+    # 29 significant digits: a 28-digit decimal context would round this to a whole number of seconds and accept it
+    assert bound_micros(Decimal("10000000000000.000000000000001")) is None
+    assert bound_micros(Decimal("1.0000001")) is None
+    assert bound_micros(Decimal("1.0000000")) == 1_000_000  # trailing zeros are not a sub-microsecond part
+    assert bound_micros(Decimal("1E+2")) == 100_000_000
+    assert bound_micros(Decimal("0.000001")) == 1 and bound_micros(Decimal("0.0000009")) is None
 
 
 def test_rd03_an_exact_decimal_boundary_survives_the_round_trip(registered: Scene, reader: PostgresCatalogReadiness) -> None:
@@ -355,3 +372,126 @@ def test_rd06_the_login_cannot_write_what_it_reads(registered: Scene, api_engine
             with pytest.raises(Exception, match="permission denied"):
                 connection.execute(text(statement))
             connection.rollback()
+
+
+# --- RD-07: the boundary of the predicate, pinned with a frozen clock ----------------------------------------------------
+
+FROZEN_SQL = READINESS_SQL.replace("clock_timestamp()", "CAST(:now AS timestamptz)")
+
+
+def frozen_state(scene: Scene, now, bound: Decimal = BOUND) -> Readiness:  # noqa: ANN001
+    """The production statement with its one clock read replaced by a parameter, run as the owner (a test device)."""
+    with scene.owner.connect() as connection:
+        row = connection.execute(
+            text(FROZEN_SQL),
+            {
+                "chain_id": CHAIN,
+                "contract": REGISTRY,
+                "deployment_id": DEPLOYMENT,
+                "bound_seconds": bound,
+                "worker_ids": [worker_of(scene)],
+                "now": now,
+            },
+        ).one()
+    return Readiness(row.state)
+
+
+def test_rd07_the_frozen_statement_is_the_production_statement_with_one_clock_read() -> None:
+    assert READINESS_SQL.count("clock_timestamp()") == 1 and FROZEN_SQL.count(":now") == 1
+    assert "clock_timestamp" not in FROZEN_SQL
+
+
+def test_rd07_age_below_the_bound_is_ready_at_the_bound_it_is_not_and_in_the_future_it_is_not(registered: Scene) -> None:
+    with registered.owner.connect() as connection:
+        verified_at = connection.execute(text("SELECT verified_at FROM indexer_stream_verifications")).scalar_one()
+    bound = timedelta(seconds=60)
+    one = timedelta(microseconds=1)
+    assert frozen_state(registered, verified_at + bound - one) is Readiness.READY  # age < bound
+    assert frozen_state(registered, verified_at + bound) is Readiness.UNKNOWN  # age == bound: the strict comparison
+    assert frozen_state(registered, verified_at + bound + one) is Readiness.UNKNOWN
+    assert frozen_state(registered, verified_at) is Readiness.READY  # age 0, verified_at <= now
+    assert frozen_state(registered, verified_at - one) is Readiness.UNKNOWN  # verified_at in the future
+
+
+def test_rd07_an_unfinalized_first_activation_is_unknown_even_with_fresh_evidence(
+    scene: Scene, reader: PostgresCatalogReadiness
+) -> None:
+    scene.register()  # chain_version 0 and a pending action: a first activation that is not finalized
+    scene.verify()
+    assert state_of(reader, worker_of(scene)) is Readiness.UNKNOWN
+
+
+# --- RD-08: what the statement takes and how many statements a page costs ------------------------------------------------
+
+
+def test_rd08_the_statement_takes_only_access_share_locks(registered: Scene, api_engine: Engine) -> None:
+    unit = PostgresUnitOfWork(
+        sessionmaker(api_engine), identity=API_IDENTITY, lock_timeout_ms=1000, statement_timeout_ms=5000
+    )
+    parameters = {
+        "chain_id": CHAIN,
+        "contract": REGISTRY,
+        "deployment_id": DEPLOYMENT,
+        "bound_seconds": BOUND,
+        "worker_ids": [worker_of(registered)],
+    }
+
+    def body(tx):  # noqa: ANN001, ANN202
+        assert tx.execute(text(READINESS_SQL), parameters).all()
+        return tx.execute(
+            text(
+                "SELECT locktype, mode FROM pg_locks WHERE pid = pg_backend_pid()"
+                " AND locktype IN ('relation', 'tuple', 'page', 'advisory', 'transactionid', 'object')"
+            )
+        ).all()
+
+    held = unit.read(body)
+    assert {row.mode for row in held} == {"AccessShareLock"}
+    assert {row.locktype for row in held} == {"relation"}  # no row, advisory or transaction-id lock
+
+
+def test_rd08_a_page_of_101_is_one_readiness_statement_in_a_read_only_transaction(
+    registered: Scene, api_engine: Engine
+) -> None:
+    statements: list[str] = []
+
+    def record(connection, cursor, statement, parameters, context, executemany):  # noqa: ANN001, ANN202
+        statements.append(statement)
+
+    event.listen(api_engine, "before_cursor_execute", record)
+    try:
+        page = make_reader(api_engine).read(
+            STREAM_KEY, BOUND, [worker_of(registered)] + [uuid4() for _ in range(MAX_WORKERS - 1)]
+        )
+    finally:
+        event.remove(api_engine, "before_cursor_execute", record)
+    assert page.states[worker_of(registered)] is Readiness.READY
+    assert sum("provider_registrations" in statement for statement in statements) == 1  # no per-Worker query
+    assert any("transaction_read_only" in statement for statement in statements)
+
+
+# --- RD-09: a fault after the read is ancillary too ----------------------------------------------------------------------
+
+
+class _Failing(PostgresUnitOfWork):
+    def __init__(self, error: BaseException) -> None:
+        super().__init__(lambda: None, identity=API_IDENTITY, lock_timeout_ms=1, statement_timeout_ms=1)  # type: ignore[arg-type]
+        self._error = error
+
+    def read(self, work, *, report=None):  # noqa: ANN001, ANN201
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [DependencyUnavailable(), StatementRefused(), RuntimeError("release failed"), TransactionOwnershipLost(object())],
+    ids=["unavailable", "refused", "release", "ownership"],
+)
+def test_rd09_any_fault_of_the_read_is_unknown_without_an_instant_and_programming_errors_still_raise(
+    error: BaseException,
+) -> None:
+    worker = uuid4()
+    page = PostgresCatalogReadiness(_Failing(error)).read(STREAM_KEY, BOUND, [worker])
+    assert page.states == {worker: Readiness.UNKNOWN} and page.evaluated_at is None and not page.evaluated
+    with pytest.raises(ChainValueError):
+        PostgresCatalogReadiness(_Failing(error)).read(STREAM_KEY, BOUND, ["not-a-uuid"])  # type: ignore[list-item]

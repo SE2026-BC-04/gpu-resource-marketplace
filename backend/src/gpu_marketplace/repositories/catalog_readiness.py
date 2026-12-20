@@ -19,6 +19,11 @@ Result contract, the whole of what the caller may rely on:
   evaluated to ``UNKNOWN`` (stale or pending evidence, a quarantined stream) from a Worker with no row (unknown id,
   fault, over-large page), which is ``UNKNOWN`` by default. ``evaluated_at`` belongs to the page, so a caller shows it
   for a Worker only when that Worker is in ``evaluated``; ``evaluated`` is empty exactly when ``evaluated_at`` is ``None``.
+* While the deployment or the bound is missing or unusable, every Worker is ``UNKNOWN``, a held one included: the
+  statement is not run and nothing is evaluated, so there is no instant to attach to a ``NOT_READY``. The consumer must
+  not rely on a hold to explain an ``UNKNOWN``. Whether a hold should read ``NOT_READY`` even then is a decision for TV1.
+* Any exception from the read after the baseline page was built (a release or ownership fault included) is ancillary
+  and gives ``UNKNOWN``; only a caller-programming error raises, and it raises before anything is read.
 * The statement's internal ``basis`` is dropped here: a hold must not be exposed through a state, a reason or a timing.
 * A caller-programming error (a non-UUID id, a non-``DeploymentKey``) raises ``ChainValueError``; it is not a fault of
   the database.
@@ -34,6 +39,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
+import logging
 from typing import Any, Mapping
 from uuid import UUID
 
@@ -41,6 +47,8 @@ from sqlalchemy import text
 
 from gpu_marketplace.common.chain_values import DeploymentKey, require
 from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable, PostgresUnitOfWork, Transaction
+
+logger = logging.getLogger(__name__)
 
 MAX_WORKERS = 101  # the Listing page cap
 
@@ -123,19 +131,30 @@ class ReadinessPage:
 def bound_micros(seconds: object) -> int | None:
     """The freshness bound as whole microseconds, or ``None`` when it is unusable (fail closed).
 
-    Only an exact ``Decimal`` or ``int`` is accepted, never a ``bool`` or a binary double. A sub-microsecond part,
-    zero, a negative, NaN, infinity and a value above the ``timedelta`` limit are refused, as the quote store and the
-    admission function resolve exactly at microseconds.
+    Only an exact ``Decimal`` or ``int`` is accepted, never a ``bool`` or a binary double. A sub-microsecond part (at any
+    number of digits), zero, a negative, NaN, infinity and a value above the ``timedelta`` limit are refused, as the quote
+    store and the admission function resolve exactly at microseconds. The arithmetic is on integers, so the decimal
+    context never rounds an input.
     """
     if isinstance(seconds, bool) or not isinstance(seconds, Decimal | int):
         return None
     value = Decimal(seconds)
     if not value.is_finite() or value <= 0:
         return None
-    micros = value * 1_000_000
-    if micros != micros.to_integral_value() or micros > _MAX_BOUND_MICROS:
+    _, digits, exponent = value.as_tuple()
+    assert isinstance(exponent, int)
+    number = int("".join(map(str, digits)))
+    shift = exponent + 6  # seconds to microseconds
+    if shift >= 0:
+        micros = number * 10**shift
+    else:
+        divisor = 10 ** (-shift)
+        if number % divisor:
+            return None  # a sub-microsecond part
+        micros = number // divisor
+    if micros <= 0 or micros > _MAX_BOUND_MICROS:
         return None
-    return int(micros)
+    return micros
 
 
 def _unknown(worker_ids: Sequence[UUID]) -> ReadinessPage:
@@ -175,6 +194,9 @@ class PostgresCatalogReadiness:
         try:
             rows = self._unit.read(body)
         except DependencyUnavailable:
+            return _unknown(distinct)
+        except Exception as error:  # noqa: BLE001 - a release or ownership fault after the read is ancillary too
+            logger.warning("catalog_readiness_unavailable", extra={"error_type": type(error).__name__})
             return _unknown(distinct)
         states = {worker: Readiness.UNKNOWN for worker in distinct}
         instants: set[datetime] = set()
