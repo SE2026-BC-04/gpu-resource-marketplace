@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import inspect
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -585,20 +586,408 @@ def test_signer_http_does_not_use_ambient_proxy_settings(monkeypatch):
     assert seen == [False]
 
 
+class _SignerHttpPhaseTrace:
+    """Test-only, sanitized timings persisted in the existing JUnit artifact."""
+
+    def __init__(self, scenario):
+        import time
+
+        self._time = time
+        self._origin_ns = time.monotonic_ns()
+        self.scenario = scenario
+        self.events = []
+
+    def mark(self, phase, **fields):
+        now = self._time.monotonic_ns()
+        event = {
+            'seq': len(self.events),
+            'phase': phase,
+            'monotonic_ns': now,
+            'elapsed_ms': round((now - self._origin_ns) / 1_000_000, 3),
+        }
+        event.update(fields)
+        self.events.append(event)
+
+    def begin(self, phase):
+        self.mark(f'{phase}_begin')
+        return self._time.monotonic_ns()
+
+    def end(self, phase, started_ns, **fields):
+        self.mark(
+            f'{phase}_end',
+            duration_ms=round((self._time.monotonic_ns() - started_ns) / 1_000_000, 3),
+            **fields,
+        )
+
+    def install(self, monkeypatch):
+        import asyncio
+        from contextlib import asynccontextmanager
+
+        import httpx
+        from gpu_marketplace.manager import signer_http
+
+        trace = self
+
+        original_init = httpx.AsyncClient.__init__
+
+        def observed_init(client, *args, **kwargs):
+            started = trace.begin('http_client_construct')
+            try:
+                return original_init(client, *args, **kwargs)
+            finally:
+                trace.end('http_client_construct', started)
+
+        monkeypatch.setattr(httpx.AsyncClient, '__init__', observed_init)
+
+        original_enter = httpx.AsyncClient.__aenter__
+
+        async def observed_enter(client, *args, **kwargs):
+            started = trace.begin('http_client_enter')
+            try:
+                return await original_enter(client, *args, **kwargs)
+            finally:
+                trace.end('http_client_enter', started)
+
+        monkeypatch.setattr(httpx.AsyncClient, '__aenter__', observed_enter)
+
+        original_build = httpx.AsyncClient.build_request
+
+        def observed_build(client, *args, **kwargs):
+            started = trace.begin('http_request_prepare')
+            try:
+                return original_build(client, *args, **kwargs)
+            finally:
+                trace.end('http_request_prepare', started)
+
+        monkeypatch.setattr(httpx.AsyncClient, 'build_request', observed_build)
+
+        original_stream = httpx.AsyncClient.stream
+
+        def observed_stream(client, *args, **kwargs):
+            stream_context = original_stream(client, *args, **kwargs)
+
+            @asynccontextmanager
+            async def opened_stream():
+                started = trace.begin('http_stream_open')
+                try:
+                    async with stream_context as response:
+                        trace.end('http_stream_open', started, status=int(response.status_code))
+                        consumed = trace.begin('http_stream_consume')
+                        try:
+                            yield response
+                        finally:
+                            trace.end('http_stream_consume', consumed)
+                except asyncio.CancelledError:
+                    trace.mark('http_stream_cancelled')
+                    raise
+                except BaseException:
+                    trace.mark('http_stream_error')
+                    raise
+
+            return opened_stream()
+
+        monkeypatch.setattr(httpx.AsyncClient, 'stream', observed_stream)
+
+        original_send = httpx.AsyncClient.send
+
+        async def observed_send(client, request, *args, **kwargs):
+            started = trace.begin('http_stream_send')
+            try:
+                response = await original_send(client, request, *args, **kwargs)
+                trace.mark('http_response_headers', status=int(response.status_code))
+                return response
+            except asyncio.CancelledError:
+                trace.mark('http_send_cancelled')
+                raise
+            except BaseException:
+                trace.mark('http_send_error')
+                raise
+            finally:
+                trace.end('http_stream_send', started)
+
+        monkeypatch.setattr(httpx.AsyncClient, 'send', observed_send)
+
+        original_timeout = asyncio.timeout
+
+        def observed_timeout(delay):
+            timeout_context = original_timeout(delay)
+
+            class ObservedTimeout:
+                async def __aenter__(self):
+                    if isinstance(delay, (int, float)) and not isinstance(delay, bool):
+                        trace.mark('deadline_scope_enter', configured_ms=round(delay * 1000, 3))
+                    else:
+                        trace.mark('deadline_scope_enter')
+                    return await timeout_context.__aenter__()
+
+                async def __aexit__(self, exc_type, exc_value, traceback):
+                    if exc_type is asyncio.CancelledError:
+                        trace.mark('deadline_cancellation_delivered')
+                    try:
+                        return await timeout_context.__aexit__(exc_type, exc_value, traceback)
+                    except TimeoutError:
+                        trace.mark('deadline_timeout_exit')
+                        raise
+                    finally:
+                        trace.mark('deadline_scope_exit')
+
+            return ObservedTimeout()
+
+        monkeypatch.setattr(asyncio, 'timeout', observed_timeout)
+
+        original_runner_run = asyncio.Runner.run
+
+        def observed_runner_run(runner, coroutine, *, context=None):
+            loop = runner.get_loop()
+            original_call_at = loop.call_at
+
+            def observed_call_at(when, callback, *args, context=None):
+                if getattr(callback, '__name__', None) == '_on_timeout':
+                    original_callback = callback
+                    trace.mark(
+                        'deadline_scheduled',
+                        scheduled_in_ms=round(max(0.0, (when - loop.time()) * 1000), 3),
+                    )
+
+                    def deadline_callback(*callback_args):
+                        callback_started = trace._time.monotonic_ns()
+                        trace.mark(
+                            'event_loop_deadline_lag',
+                            callback_lateness_ms=round(max(0, callback_started / 1e9 - when) * 1000, 3),
+                        )
+                        try:
+                            return original_callback(*callback_args)
+                        finally:
+                            trace.end('deadline_callback', callback_started)
+
+                    callback = deadline_callback
+                    trace.mark('deadline_timer_armed')
+                return original_call_at(when, callback, *args, context=context)
+
+            loop.call_at = observed_call_at
+            try:
+                return original_runner_run(runner, coroutine, context=context)
+            finally:
+                loop.call_at = original_call_at
+
+        monkeypatch.setattr(asyncio.Runner, 'run', observed_runner_run)
+
+        original_create = asyncio.create_subprocess_exec
+
+        class ObservedReader:
+            def __init__(self, reader):
+                self.reader = reader
+                self.bytes_read = 0
+
+            async def read(self, *args, **kwargs):
+                started = trace.begin('dns_pipe_read')
+                try:
+                    data = await self.reader.read(*args, **kwargs)
+                    self.bytes_read += len(data)
+                    trace.end('dns_pipe_read', started, byte_count=len(data))
+                    return data
+                except BaseException:
+                    trace.end('dns_pipe_read', started, failed=True)
+                    raise
+
+        class ObservedProcess:
+            def __init__(self, process):
+                self.process = process
+                self.stdout = ObservedReader(process.stdout)
+                self.reaping = False
+
+            @property
+            def returncode(self):
+                return self.process.returncode
+
+            def kill(self):
+                started = trace.begin('dns_process_kill')
+                try:
+                    return self.process.kill()
+                finally:
+                    trace.end('dns_process_kill', started)
+
+            async def wait(self):
+                stage = 'reap' if self.reaping else 'resolver'
+                started = trace.begin(f'dns_process_wait_{stage}')
+                try:
+                    returncode = await self.process.wait()
+                    trace.end(f'dns_process_wait_{stage}', started, returncode=returncode)
+                    return returncode
+                except BaseException:
+                    trace.end(f'dns_process_wait_{stage}', started, failed=True)
+                    raise
+
+            def __getattr__(self, name):
+                return getattr(self.process, name)
+
+        async def observed_create(*args, **kwargs):
+            started = trace.begin('dns_subprocess_create')
+            try:
+                process = await original_create(*args, **kwargs)
+                trace.end('dns_subprocess_create', started)
+                return ObservedProcess(process)
+            except asyncio.CancelledError:
+                trace.mark('dns_subprocess_create_cancelled')
+                trace.end('dns_subprocess_create', started)
+                raise
+            except BaseException:
+                trace.mark('dns_subprocess_create_error')
+                trace.end('dns_subprocess_create', started)
+                raise
+
+        monkeypatch.setattr(asyncio, 'create_subprocess_exec', observed_create)
+
+        original_resolve = signer_http._owned_getaddrinfo
+
+        async def observed_resolve(*args, **kwargs):
+            started = trace.begin('dns_resolver')
+            try:
+                return await original_resolve(*args, **kwargs)
+            except asyncio.CancelledError:
+                trace.mark('dns_resolver_cancelled')
+                raise
+            except BaseException:
+                trace.mark('dns_resolver_error')
+                raise
+            finally:
+                trace.end('dns_resolver', started)
+
+        monkeypatch.setattr(signer_http, '_owned_getaddrinfo', observed_resolve)
+
+        original_reap = signer_http._reap_dns_process
+
+        async def observed_reap(process):
+            started = trace.begin('dns_drain_and_reap')
+            process.reaping = True
+            before = process.stdout.bytes_read
+            try:
+                return await original_reap(process)
+            finally:
+                trace.end(
+                    'dns_drain_and_reap', started,
+                    drained_byte_count=process.stdout.bytes_read - before,
+                    reaped=process.returncode is not None,
+                )
+
+        monkeypatch.setattr(signer_http, '_reap_dns_process', observed_reap)
+
+        original_finish = signer_http._finish_owned_task
+
+        async def observed_finish(task):
+            started = trace.begin('owned_task_cleanup')
+            try:
+                result, cancellation = await original_finish(task)
+                trace.end('owned_task_cleanup', started, cancellation_seen=cancellation is not None)
+                return result, cancellation
+            except BaseException:
+                trace.end('owned_task_cleanup', started, failed=True)
+                raise
+
+        monkeypatch.setattr(signer_http, '_finish_owned_task', observed_finish)
+
+    def publish(self, outcome):
+        import os
+        import platform
+
+        self.mark('test_outcome', outcome=outcome)
+        metadata = {
+            'scenario': self.scenario,
+            'outcome': outcome,
+            'python': platform.python_version(),
+            'python_implementation': platform.python_implementation(),
+            'platform': platform.system(),
+            'events': self.events,
+        }
+        explicit_path = os.environ.get('GPM_SIGNER_HTTP_PHASE_TRACE_FILE')
+        workspace = os.environ.get('GITHUB_WORKSPACE')
+        if explicit_path is not None:
+            requested = Path(explicit_path)
+            suffix = requested.suffix or '.xml'
+            path = requested.with_name(f'{requested.stem}-{self.scenario}{suffix}')
+            if not requested.suffix:
+                path = requested.parent / f'{requested.name}-{self.scenario}{suffix}'
+        elif workspace is not None:
+            path = Path(workspace) / 'artifacts' / f'signer-http-phase-{self.scenario}.xml'
+        else:
+            return None
+        root = ET.Element('signerHttpPhaseTrace', version='1')
+        for name, value in metadata.items():
+            if name != 'events':
+                root.set(name, str(value))
+        for event in self.events:
+            ET.SubElement(root, 'event', {name: str(value) for name, value in event.items()})
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + '.tmp')
+        ET.ElementTree(root).write(temporary, encoding='utf-8', xml_declaration=True)
+        temporary.replace(path)
+        return str(path)
+
+
 def test_signer_http_timeout_includes_slow_dns(monkeypatch):
     import time
     from gpu_marketplace.manager.config import ManagerPhase2Config
     from gpu_marketplace.manager import signer_http
     from gpu_marketplace.manager.signer_http import SignerProofHttpTransport
+    trace = _SignerHttpPhaseTrace('slow_dns_timeout')
+    trace.install(monkeypatch)
     # Delay resolution inside the owned helper, rather than a thread in this
     # interpreter. The same whole-exchange deadline must cover DNS and reap it.
     monkeypatch.setattr(signer_http, '_DNS_LOOKUP', "import time; time.sleep(0.5)")
     config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')
+    prepare = trace.begin('transport_prepare')
     transport = SignerProofHttpTransport(base_url='http://signer.invalid:8080', config=config)
+    trace.end('transport_prepare', prepare)
     started = time.monotonic()
-    with pytest.raises(TimeoutError):
-        transport.post_signer_proof(body=b'{}', timeout_seconds=0.05, max_response_bytes=8)
-    assert time.monotonic() - started < 0.3
+    outcome = 'unexpected'
+    try:
+        with pytest.raises(TimeoutError):
+            transport.post_signer_proof(body=b'{}', timeout_seconds=0.05, max_response_bytes=8)
+        outcome = 'timeout'
+    finally:
+        elapsed = time.monotonic() - started
+        trace.mark('http_exchange_elapsed', duration_ms=round(elapsed * 1000, 3))
+        trace_path = trace.publish(outcome)
+    assert elapsed < 0.3
+    phases = {event['phase'] for event in trace.events}
+    assert {
+        'deadline_scheduled', 'event_loop_deadline_lag', 'deadline_cancellation_delivered',
+        'dns_subprocess_create_begin', 'dns_process_kill_begin', 'dns_drain_and_reap_end',
+        'owned_task_cleanup_end',
+    } <= phases
+    if trace_path is not None:
+        assert ET.parse(trace_path).getroot().attrib['scenario'] == 'slow_dns_timeout'
+
+
+def test_signer_http_phase_trace_calibrates_event_loop_deadline_lag(monkeypatch):
+    import asyncio
+    import time
+
+    trace = _SignerHttpPhaseTrace('injected_event_loop_stall_calibration')
+    trace.install(monkeypatch)
+
+    async def controlled_stall():
+        async with asyncio.timeout(0.01):
+            started = time.monotonic_ns()
+            trace.mark('calibration_stall_begin', planned_ms=35)
+            time.sleep(0.035)
+            trace.end('calibration_stall', started, planned_ms=35)
+            await asyncio.sleep(0.001)
+
+    outcome = 'unexpected'
+    try:
+        with pytest.raises(TimeoutError):
+            with asyncio.Runner() as runner:
+                runner.run(controlled_stall())
+        outcome = 'timeout_after_injected_event_loop_stall'
+    finally:
+        trace_path = trace.publish(outcome)
+
+    lags = [event for event in trace.events if event['phase'] == 'event_loop_deadline_lag']
+    assert len(lags) == 1
+    assert lags[0]['callback_lateness_ms'] >= 10
+    if trace_path is not None:
+        assert ET.parse(trace_path).getroot().attrib['scenario'] == 'injected_event_loop_stall_calibration'
 
 
 def test_signer_dns_helpers_are_reaped_on_repeated_timeout(monkeypatch):
@@ -673,11 +1062,13 @@ def test_signer_dns_creation_and_reap_survive_repeated_cancellation(monkeypatch)
     asyncio.run(scenario())
 
 
-def test_signer_http_uses_owned_dns_for_real_local_exchange():
+def test_signer_http_uses_owned_dns_for_real_local_exchange(monkeypatch):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from gpu_marketplace.manager import signer_http
     from gpu_marketplace.manager.config import ManagerPhase2Config
+    trace = _SignerHttpPhaseTrace('local_http_negative_control_no_timeout')
+    trace.install(monkeypatch)
     observed = []
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -691,17 +1082,25 @@ def test_signer_http_uses_owned_dns_for_real_local_exchange():
     server = HTTPServer(('127.0.0.1', 0), Handler)
     thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01})
     thread.start()
+    outcome = 'unexpected'
     try:
         config = ManagerPhase2Config(dispatch_token='A' * 43, database_url='postgresql+psycopg://gpm_manager_app:password@localhost/test')
         transport = signer_http.SignerProofHttpTransport(base_url=f'http://localhost:{server.server_port}', config=config)
         response = transport.post_signer_proof(body=b'{}', timeout_seconds=2, max_response_bytes=3)
         assert response.status == 200 and response.body == b'abc'
         assert observed == [('/internal/v1/signer-proof', 'Bearer ' + 'A' * 43, b'{}')]
+        outcome = 'http_200_no_timeout'
     finally:
         server.shutdown()
         server.server_close()
         thread.join(2)
         assert not thread.is_alive()
+        trace_path = trace.publish(outcome)
+    assert not any(event['phase'] == 'dns_process_kill_begin' for event in trace.events)
+    assert not any(event['phase'] == 'event_loop_deadline_lag' for event in trace.events)
+    assert any(event['phase'] == 'http_stream_open_end' for event in trace.events)
+    if trace_path is not None:
+        assert ET.parse(trace_path).getroot().attrib['scenario'] == 'local_http_negative_control_no_timeout'
 
 
 def test_signer_dns_oversized_output_is_bounded_and_reaped(monkeypatch):
