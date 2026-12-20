@@ -42,6 +42,7 @@ import dataclasses
 import json
 import os
 import subprocess
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -127,7 +128,9 @@ from gpu_marketplace.common.a_rpc_readonly import (
     RpcPolicy,
 )
 from gpu_marketplace.common.chain_values import ChainValueError, DeploymentKey
+from gpu_marketplace.faucet.discovery import ReservedClaimPage, ReservedClaimRef
 from gpu_marketplace.faucet.finish import ClaimFinisher
+from gpu_marketplace.faucet.finish_sweep import FinishSweeper, SweepConfig
 from gpu_marketplace.faucet.service import (
     ClaimOutcomeStatus,
     FaucetConfig,
@@ -591,8 +594,7 @@ def pending_of(store: PostgresRelayStore, kind: p.ActionKind, action_id: bytes) 
 def credit_payer(rig: Rig) -> None:
     """Setup, not under test: one raw ``mintClaim`` from the faucet minter key gives the payer its credit.
 
-    The credit cannot come from the relay path here: ``test_a2`` records why (the Indexer's faucet rows cannot close the
-    action).
+    Kept as plain setup so that (b) and (d) do not depend on the faucet close path that (a) covers.
     """
     chain, payer = rig.chain, rig.chain.keys["payer"]
     now = chain.head_time()
@@ -615,15 +617,6 @@ def bind_in_queue(rig: Rig, escrow_id: bytes) -> tuple[p.NewAction, UUID]:
 
 
 # --- (a) MINT_CLAIM: faucet -> relay -> Anvil -> the real Indexer -> ClaimFinisher -----------------------------------------
-
-_FAUCET_INDEXER_DEFECT = (
-    "DEFECT (A-IDX, chain_index/domain_events.py:267-269): the Indexer stores a FaucetClaimMinted event with action_id and "
-    "action_digest NULL, but the B04D close guard of chain_actions (migrations/versions/0022_chain_relay_schema.py:324) "
-    "needs the event row to carry action_id = the action's id (the claim id, topic 1) and action_digest = "
-    "expected_digest (data word 2). With the real Indexer a MINT_CLAIM action can never close: Relay.step answers "
-    "REFUSED, the action stays PENDING and ClaimFinisher answers STILL_OPEN for ever. The hand-written rows of the earlier "
-    "faucet harness filled both columns."
-)
 
 
 def mint_until_indexed(rig: Rig):
@@ -666,10 +659,90 @@ def test_a0_the_indexer_wrote_the_mint_event_and_the_checkpoints(rig: Rig) -> No
     assert rig.rows(
         "SELECT block_number FROM indexer_checkpoints WHERE contract = :c", c=chain.addresses["ComputeToken"]
     ) == [(finalized,)]
-    assert store.read_pending(ref) is not None  # still pending, see test_a1 and test_a2
+    assert store.read_pending(ref) is not None  # still pending until the action closes, see test_a2
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_FAUCET_INDEXER_DEFECT)
+class _ReservedClaims:
+    """Test-played read-only discovery over ``faucet_claims`` (the persistence adapter of the port is TV2's, not built yet)."""
+
+    def __init__(self, database: Engine) -> None:
+        self._database = database
+
+    def list_reserved(self, deployment: DeploymentKey, after: bytes | None, limit: int) -> ReservedClaimPage:
+        with self._database.connect() as c:
+            rows = c.execute(
+                text(
+                    "SELECT claim_id, version, expires_at FROM faucet_claims WHERE state = 'RESERVED' AND chain_id = :chain"
+                    " AND token_contract = :contract AND deployment_id = :deployment AND (CAST(:after AS bytea) IS NULL OR claim_id > CAST(:after AS bytea))"
+                    " ORDER BY claim_id LIMIT :limit"
+                ),
+                {
+                    "chain": deployment.chain_id,
+                    "contract": deployment.contract,
+                    "deployment": deployment.deployment_id,
+                    "after": after,
+                    "limit": limit,
+                },
+            ).all()
+        items = tuple(ReservedClaimRef(bytes(r.claim_id), r.version, r.expires_at) for r in rows)
+        return ReservedClaimPage(deployment, items, items[-1].claim_id if len(items) == limit else None)
+
+
+class _SweepClock:
+    def __init__(self, chain: Chain) -> None:
+        self._chain = chain
+
+    def monotonic_ms(self) -> int:
+        return time.monotonic_ns() // 1_000_000
+
+    def unix_seconds(self) -> int:
+        return self._chain.head_time()
+
+
+class _Alarm:
+    def __init__(self) -> None:
+        self.stuck: list[bytes] = []
+
+    def claim_stuck(self, claim_prefix: bytes, attempts: int) -> None:
+        self.stuck.append(claim_prefix)
+
+
+def sweeper(rig: Rig) -> FinishSweeper:
+    """The real ``FinishSweeper`` over the real ``ClaimFinisher``; the numbers are test values, not proposals."""
+    config = SweepConfig(
+        max_asks_per_cycle=10,
+        cycle_budget_ms=20_000,
+        page_size=5,
+        max_pages_per_cycle=10,
+        max_tracked=100,
+        max_consecutive_failures=5,
+        fast_attempts=1,
+        fast_base_delay_ms=1,
+        fast_max_delay_ms=1,
+        fast_factor=2,
+        slow_attempts=1,
+        slow_period_ms=1,
+        stuck_period_ms=1,
+        jitter_permille=0,
+        close_margin_s=60,
+    )
+    return FinishSweeper(
+        config=config,
+        deployment=rig.token,
+        discovery=_ReservedClaims(rig.database),
+        finisher=rig.finisher(),
+        clock=_SweepClock(rig.chain),
+        alarm=_Alarm(),
+    )
+
+
+def mint_events(rig: Rig) -> list:
+    return rig.rows(
+        "SELECT tx_hash, log_index, action_id, action_digest FROM chain_events WHERE contract = :c ORDER BY block_number",
+        c=rig.chain.addresses["ComputeToken"],
+    )
+
+
 def test_a1_the_indexed_mint_event_carries_the_claim_id_and_digest(rig: Rig) -> None:
     claim_id, ref, store, _ = mint_until_indexed(rig)
     (row,) = rig.rows(
@@ -678,17 +751,115 @@ def test_a1_the_indexed_mint_event_carries_the_claim_id_and_digest(rig: Rig) -> 
     )
     expected = store.read_pending(ref).action.expected_digest
     assert tuple(None if v is None else bytes(v) for v in row) == (claim_id, expected)
+    assert expected == rig.digest_at(rig.chain.addresses["ComputeToken"], claim_id)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_FAUCET_INDEXER_DEFECT)
 def test_a2_the_mint_action_closes_and_the_claim_finishes_from_the_real_indexed_state(rig: Rig) -> None:
     chain, database = rig.chain, rig.database
     claim_id, ref, _store, relay = mint_until_indexed(rig)
-    assert rig.step(relay, ref) is p.CloseResult.CLOSED  # fails with REFUSED: see the reason of the mark
+    assert rig.step(relay, ref) is p.CloseResult.CLOSED
     assert rig.action_state(claim_id) == ("SUCCEEDED", 2)
-    assert rig.finisher().finish(claim_id, 1) is FinishResult.MINTED
+    (evidence,) = rig.rows(
+        "SELECT close_digest, expected_digest, event_tx_hash, event_log_index FROM chain_actions WHERE action_id = :a",
+        a=claim_id,
+    )
+    (event,) = mint_events(rig)
+    assert bytes(evidence[0]) == bytes(evidence[1]) == bytes(event[3])
+    assert (bytes(evidence[2]), evidence[3]) == (bytes(event[0]), event[1])
+    recipient, amount = rig.rows("SELECT recipient, amount FROM faucet_claims WHERE claim_id = :c", c=claim_id)[0]
+    assert (bytes(recipient), int(amount)) == (chain.keys["payer"].address, LIMITS.amount)
+    assert state_of(database, claim_id) == (ClaimStatus.RESERVED.value, 1)
+
+    report = sweeper(rig).run_cycle()  # the real FinishSweeper over the real ClaimFinisher
+    assert (report.asked, report.minted, report.failed, report.refused) == (1, 1, 0, 0)
     assert state_of(database, claim_id) == (ClaimStatus.MINTED.value, 2)
     assert chain.balance_of(chain.keys["payer"].address) == LIMITS.amount == chain.total_supply()
+    finished = claim_row(database, claim_id)
+    # exactly once: a second sweep finds nothing RESERVED and the row is untouched
+    again = sweeper(rig).run_cycle()
+    assert (again.asked, again.minted) == (0, 0)
+    assert claim_row(database, claim_id) == finished
+    assert rig.finisher().finish(claim_id, 1) is FinishResult.MINTED  # an old ask is answered, not applied twice
+    assert claim_row(database, claim_id) == finished
+
+
+def test_a3_a_replayed_index_run_neither_duplicates_the_event_nor_finishes_twice(rig: Rig) -> None:
+    claim_id, ref, _store, relay = mint_until_indexed(rig)
+    (first,) = mint_events(rig)
+    rig.index()
+    rig.index()  # replay of the same finalized range
+    assert [tuple(bytes(v) if isinstance(v, memoryview) else v for v in e) for e in mint_events(rig)] == [
+        tuple(bytes(v) if isinstance(v, memoryview) else v for v in first)
+    ]
+    assert rig.step(relay, ref) is p.CloseResult.CLOSED
+    assert sweeper(rig).run_cycle().minted == 1
+    done = claim_row(rig.database, claim_id)
+    rig.index()
+    assert len(mint_events(rig)) == 1
+    assert sweeper(rig).run_cycle().minted == 0
+    assert claim_row(rig.database, claim_id) == done
+    assert rig.chain.balance_of(rig.chain.keys["payer"].address) == LIMITS.amount == rig.chain.total_supply()
+
+
+def test_a4_a_wrong_digest_or_a_wrong_claim_id_does_not_close_the_action(rig: Rig) -> None:
+    chain, database = rig.chain, rig.database
+    claim_id, ref, _store, relay = mint_until_indexed(rig)
+    other_id, other_ref = rig.reserve_claim(chain.keys["payee"].address)
+    before_a, before_b = claim_row(database, claim_id), claim_row(database, other_id)
+    good = rig.observe(relay.store, relay, relay.store.read_pending(ref))
+    # wrong digest: the finalized proof of the action names another digest
+    bad_digest = dataclasses.replace(good, proof=dataclasses.replace(good.proof, digest_at_block=bytes(31) + b"\x01"))
+    result = relay.step(relay.store.read_pending(ref), bad_digest)
+    assert result is not p.CloseResult.CLOSED and rig.action_state(claim_id)[0] == "PENDING"
+    # wrong id: the other claim's action offered with the first claim's real indexed event
+    other_item = relay.store.read_pending(other_ref)
+    stolen = dataclasses.replace(
+        rig.observe(relay.store, relay, other_item),
+        proof=dataclasses.replace(
+            good.proof,
+            action_id=other_id,
+            digest_at_block=other_item.action.expected_digest,
+            event=good.proof.event,
+        ),
+    )
+    result = relay.step(other_item, stolen)
+    assert result is not p.CloseResult.CLOSED and rig.action_state(other_id)[0] == "PENDING"
+    assert claim_row(database, claim_id) == before_a and claim_row(database, other_id) == before_b
+    # nothing closed, so the sweep mints nothing
+    report = sweeper(rig).run_cycle()
+    assert report.minted == 0 and report.still_open == 2
+    assert state_of(database, claim_id) == state_of(database, other_id) == (ClaimStatus.RESERVED.value, 1)
+
+
+def test_a5_an_event_below_the_finality_depth_is_not_indexed_and_does_not_close(rig: Rig) -> None:
+    chain, database = rig.chain, rig.database
+    claim_id, ref = rig.reserve_claim(chain.keys["payer"].address)
+    store = rig.relay_store()
+    relay = rig.relay(store, p.SignerRole.FAUCET_MINTER)
+    assert rig.step(relay, ref) == "SUBMITTED"  # mined by automine, but only head blocks deep
+    rig.index()
+    assert mint_events(rig) == []  # the Indexer wrote nothing for a block that is not final
+    before = claim_row(database, claim_id)
+    report = sweeper(rig).run_cycle()
+    assert (report.minted, report.still_open) == (0, 1)
+    assert claim_row(database, claim_id) == before and rig.action_state(claim_id) == ("PENDING", 1)
+    rig.mine()  # now final: the same path closes
+    assert rig.step(relay, ref) is p.RecordResult.RECORDED
+    rig.index()
+    assert len(mint_events(rig)) == 1
+    assert rig.step(relay, ref) is p.CloseResult.CLOSED
+    assert sweeper(rig).run_cycle().minted == 1
+
+
+def test_a6_an_unavailable_outcome_leaves_the_claim_open(rig: Rig) -> None:
+    claim_id, ref, _store, relay = mint_until_indexed(rig)
+    before = claim_row(rig.database, claim_id)
+    # the event is indexed but the action is not closed: the finisher has no proof and the sweep must not finish
+    report = sweeper(rig).run_cycle()
+    assert (report.minted, report.still_open, report.failed) == (0, 1, 0)
+    assert claim_row(rig.database, claim_id) == before
+    assert rig.step(relay, ref) is p.CloseResult.CLOSED
+    assert sweeper(rig).run_cycle().minted == 1
 
 
 # --- (b) BIND, then SETTLE with PAY and with REFUND ------------------------------------------------------------------------
