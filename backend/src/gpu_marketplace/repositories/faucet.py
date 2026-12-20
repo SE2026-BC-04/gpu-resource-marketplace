@@ -407,8 +407,9 @@ class PostgresFaucetStore:
         ``(claim_epoch, claim_id)``. One short read-only statement: no advisory lock, no row lock, nothing held after
         it returns, and the unit of work's own statement and lock timeouts bound it. Each claim that stays ``RESERVED``
         appears exactly once per traversal because the cursor is a keyset on that order, never an offset. A claim
-        that leaves ``RESERVED`` between pages is simply not listed again; a claim reserved behind the cursor is
-        found by the next traversal. The version is read in the same statement, so a finish with it either matches or
+        that leaves ``RESERVED`` between pages is simply not listed again. This is a keyset walk, not a snapshot: a
+        claim reserved during the walk is listed in it only when its key sorts after the cursor, and otherwise the next
+        traversal finds it. The version is read in the same statement, so a finish with it either matches or
         raises :class:`ClaimVersionStale`. Raises :class:`FaucetStoreUnavailable` when the database cannot answer and
         ``ChainValueError`` for a malformed cursor, limit or deployment."""
         require(isinstance(deployment, DeploymentKey), "deployment")
