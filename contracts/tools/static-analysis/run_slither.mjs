@@ -16,6 +16,10 @@ import { fileURLToPath } from "node:url";
 
 export const RULESET = "CACC-SLITHER-V1";
 export const PINNED_SLITHER = "0.11.6";
+// Detectors Slither 0.11.6 registers and runs for `detectors_to_run: all` but hides from --list-detectors-json
+// (output_detectors_json skips the example detector `backdoor`; 102 run, 101 listed). Pinned exactly: a run is accepted
+// only when ran == listed + this set. Evidence: docs/development/handoffs/phase3/TV3_C05B_STATIC_ANALYSIS_EVIDENCE.md 6.1.
+export const HIDDEN_DETECTORS = Object.freeze(["backdoor"]);
 const IMPACTS = ["High", "Medium", "Low", "Informational", "Optimization"];
 const BLOCKING = new Set(["High", "Medium"]);
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -166,7 +170,15 @@ function sha256(path) {
 }
 
 /** Run the scanner and gate it. Returns { status, report }. Throws GateError for every ERROR condition. */
-export function runGate({ root, slither, config, dispositionsPath }) {
+export function runGate({ root, slither, config, dispositionsPath, hiddenDetectors = HIDDEN_DETECTORS }) {
+  if (
+    !Array.isArray(hiddenDetectors) ||
+    hiddenDetectors.length === 0 ||
+    hiddenDetectors.some((name) => typeof name !== "string" || name === "") ||
+    new Set(hiddenDetectors).size !== hiddenDetectors.length
+  ) {
+    throw new GateError("hidden detector set is missing or malformed: the pinned set (backdoor) must be configured");
+  }
   const version = runTool(slither, ["--version"], root);
   const versionText = version.stdout.trim();
   if (version.status !== 0 || versionText !== PINNED_SLITHER) {
@@ -176,6 +188,12 @@ export function runGate({ root, slither, config, dispositionsPath }) {
   if (listed.status !== 0) throw new GateError("cannot list detectors");
   const inventory = parseJson(listed.stdout, "detector inventory");
   if (!Array.isArray(inventory) || inventory.length === 0) throw new GateError("empty detector inventory");
+  const listedNames = new Set(inventory.map((d) => d?.check));
+  if (listedNames.size !== inventory.length || [...listedNames].some((n) => typeof n !== "string" || n === "")) {
+    throw new GateError("detector inventory has a missing or duplicate check name");
+  }
+  const overlap = hiddenDetectors.filter((name) => listedNames.has(name));
+  if (overlap.length) throw new GateError(`hidden detector(s) already in the shipped listing: ${overlap.join(", ")}`);
 
   const work = mkdtempSync(join(tmpdir(), "cacc-slither-"));
   try {
@@ -190,9 +208,17 @@ export function runGate({ root, slither, config, dispositionsPath }) {
     const raw = parseJson(readFileSync(rawPath, "utf8"), "scanner report");
     if (!analyzed) throw new GateError("scanner output has no 'analyzed (...)' summary line");
     const ranDetectors = Number(analyzed[2]);
-    if (ranDetectors < inventory.length) {
-      throw new GateError(`detector skip: ${ranDetectors} ran, ${inventory.length} shipped`);
+    // Fail closed in both directions. The pinned tool exposes only the COUNT of detectors that ran (the raw JSON holds
+    // findings, not detector names), so equality is checked on counts; names are checked below on every finding.
+    const expectedRan = inventory.length + hiddenDetectors.length;
+    if (ranDetectors !== expectedRan) {
+      throw new GateError(
+        `detector count mismatch: ${ranDetectors} ran, expected ${expectedRan} (${inventory.length} shipped + ${hiddenDetectors.length} pinned hidden: ${hiddenDetectors.join(", ")}); ${ranDetectors < expectedRan ? "detector skip" : "unexplained extra detector"}`,
+      );
     }
+    const knownChecks = new Set([...listedNames, ...hiddenDetectors]);
+    const unknown = [...new Set(readResults(raw).map((f) => f.check).filter((c) => !knownChecks.has(c)))];
+    if (unknown.length) throw new GateError(`unknown detector in results (neither shipped nor pinned hidden): ${unknown.join(", ")}`);
     const scope = checkScope(root, pinnedSolcOf(root));
     const dispositions = parseJson(readFileSync(dispositionsPath, "utf8"), "dispositions").dispositions;
     if (!Array.isArray(dispositions)) throw new GateError("dispositions.dispositions is not an array");

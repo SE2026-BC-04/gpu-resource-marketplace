@@ -136,10 +136,19 @@ example)"), which reports a function whose name contains `backdoor`. It produced
 the report's finding checks never include it). Conclusion: no detector was skipped; the difference is a hidden example
 detector, not an upstream inconsistency in the run.
 
-Wrapper observation (not changed here, the task allows tests only): `run_slither.mjs` accepts `ran >= shipped`, so it
-cannot tell a hidden extra from a different extra. A stricter gate would be `ran == shipped + hidden` with the hidden set
-pinned to `{backdoor}`. This is a proposal for the owner of the wrapper; until then the equality proof above is the
-record, and the added test "one more detector ran than the listing shipped" documents the accepted behaviour.
+Wrapper change (W40, answering the TV5 P2 on `run_slither.mjs`): the old check `ran < shipped` accepted 102 ran / 101
+shipped without reconciliation and could not tell a hidden extra from an unexplained one. The wrapper now fails closed in
+both directions. The hidden set is pinned in the wrapper as `HIDDEN_DETECTORS = ["backdoor"]` and the run is accepted only
+when `ran == shipped + hidden.length` (102 == 101 + 1); any other count (a skip, or an unexplained extra) is a GateError
+`detector count mismatch`. The pinned tool exposes only the count of detectors that ran (the `analyzed (N contracts with M
+detectors)` line); the raw JSON carries findings, not detector names, and `--list-detectors-json` hides `backdoor`, so
+the run-time check cannot compare the full name sets and is the strictest count equality. Names are enforced where they
+are visible: every finding's `check` must be a shipped detector or the pinned hidden one (`unknown detector in results`),
+the listing must have unique non-empty names and must not already contain a hidden name, and an empty, missing or
+malformed hidden set is a GateError. The full name-set proof (ran minus listed = `{backdoor}`, listed minus ran = `{}`) stays
+the offline record in the table above. No change to the lock, tool version, `slither.config.json`, `dispositions.json`
+(empty), severity handling or `contracts/src`. The real gate was NOT_RUN for this change (Slither is not installed in this
+worktree); the committed report is untouched, and its figures (102 ran, 101 shipped) satisfy the new equality.
 
 ### 6.2 Hashed lock and platform markers
 
@@ -167,7 +176,7 @@ were installed. The correct figures are 48 locked, 48 installed on Windows, 47 e
 ### 6.3 Wrapper tests
 
 `run_slither.test.mjs` only gained tests (existing 13 unchanged): 22 new, total 35. `node --test
-tools/static-analysis/run_slither.test.mjs` result: 35 tests, 35 pass, 0 fail, 0 skipped. New negative/control cases:
+tools/static-analysis/run_slither.test.mjs` result at C05C: 35 tests, 35 pass, 0 fail, 0 skipped (W40 adds 7 count/name regressions: 42 tests, 42 pass). New negative/control cases:
 wrong scanner version, failing `--version`, unrunnable scanner binary, failing detector listing, empty and non-JSON
 inventory, missing "analyzed" summary line, one extra detector run (accepted, documents section 6.1), `success: false`
 report, report with a scanner error, missing `out/build-info`, no first-party Solidity, no solc pin, malformed and
