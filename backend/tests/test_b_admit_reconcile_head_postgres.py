@@ -92,7 +92,7 @@ def test_rc01_there_is_one_head_it_is_the_expected_one_and_the_landed_revision_i
 # --- RC-02: what is installed -----------------------------------------------------------------------------------------
 
 
-def test_rc02_the_functions_and_triggers_are_installed_exactly_once_under_the_dedicated_owner(at_head: Engine) -> None:
+def test_rc02_the_functions_and_triggers_are_installed_once_the_two_capabilities_under_the_dedicated_owner(at_head: Engine) -> None:
     with at_head.connect() as connection:
         rows = connection.execute(
             text(
@@ -112,7 +112,16 @@ def test_rc02_the_functions_and_triggers_are_installed_exactly_once_under_the_de
             )
         }
     assert sorted(row.proname for row in rows) == sorted(FUNCTIONS)  # present, and no overload twice
-    assert {row.owner for row in rows} == {OWNER}  # never the database owner
+    # Only the two capabilities belong to the dedicated owner (``OWNED_FUNCTIONS``). The pin, freshness, cutover and abort
+    # gate bodies and the three trigger functions stay with the migration role: the deployment and G4 replace them, and no
+    # runtime role or the admission owner may own them.
+    owners = {row.proname: row.owner for row in rows}
+    assert owners["fn_admit_intent"] == owners["fn_abort_intent"] == OWNER
+    with at_head.connect() as connection:
+        migration_role = connection.execute(text("SELECT current_user")).scalar_one()
+    others = {name: who for name, who in owners.items() if name not in ("fn_admit_intent", "fn_abort_intent")}
+    assert len(others) == 8 and set(others.values()) == {migration_role}
+    assert migration_role not in (OWNER, "gpm_api_rw", "gpm_manager_rw", "gpm_api_app", "gpm_manager_app")
     assert triggers == set(TRIGGERS)
 
 
@@ -218,7 +227,7 @@ def test_rc04_the_pin_freshness_cutover_and_abort_parameters_are_inert(at_head: 
 # --- RC-05: the adapters under the real logins, with no fixture SQL ---------------------------------------------------
 
 
-def test_rc05_the_adapters_run_under_the_real_logins_and_an_unknown_intent_is_not_found(
+def test_rc05_the_adapters_run_under_the_real_logins_admit_finds_nothing_and_abort_fails_closed(
     at_head: Engine, logins: Logins  # noqa: F811
 ) -> None:
     api, manager = units(logins)
@@ -226,7 +235,9 @@ def test_rc05_the_adapters_run_under_the_real_logins_and_an_unknown_intent_is_no
         PostgresIntentAdmission(api).admit(intent_id=uuid4(), client_id=uuid4(), correlation_id=uuid4()).result
         is AdmitResult.INTENT_NOT_FOUND
     )
-    assert PostgresIntentAbort(manager).abort(intent_id=uuid4()).result is AbortResult.INTENT_NOT_FOUND
+    # The shipped abort gate is false and is read before the intent: an abort fails closed (NOT_ELIGIBLE), even for an id
+    # that does not exist. INTENT_NOT_FOUND is what the active gate would say.
+    assert PostgresIntentAbort(manager).abort(intent_id=uuid4()).result is AbortResult.NOT_ELIGIBLE
 
 
 @pytest.mark.parametrize(
