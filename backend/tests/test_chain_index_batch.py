@@ -1177,8 +1177,8 @@ def test_gpu_registry_indexer_refuses_to_start_without_recovery_port():
             "FaucetClaimMinted",
             [word(801), bytes(12) + bytes.fromhex("44" * 20)],
             word(900) + word(901),
-            None,
-            None,
+            word(801),
+            word(901),
         ),
         (
             DomainContract.RESULT_ANCHOR,
