@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { evaluate, GateError, readResults } from "./run_slither.mjs";
+import { evaluate, GateError, readResults, runGate } from "./run_slither.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WRAPPER = join(HERE, "run_slither.mjs");
@@ -87,11 +87,11 @@ function fixture({ scanner, buildInfoSources = ["src/A.sol"], solc = "0.8.34" })
   return { root, bin };
 }
 
-const fakeScanner = ({ detectors = [], summary = "analyzed (1 contracts with 2 detectors), 0 result(s) found", exit = 0, write = true, body }) => `
+const fakeScanner = ({ detectors = [], summary = "analyzed (1 contracts with 3 detectors), 0 result(s) found", exit = 0, write = true, body }) => `
 import { writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args[0] === "--version") { console.log("0.11.6"); process.exit(0); }
-if (args[0] === "--list-detectors-json") { console.log(JSON.stringify([{check:"a",impact:"High",confidence:"High"},{check:"b",impact:"Low",confidence:"High"}])); process.exit(0); }
+if (args[0] === "--list-detectors-json") { console.log(JSON.stringify([{check:"reentrancy-eth",impact:"High",confidence:"High"},{check:"timestamp",impact:"Low",confidence:"High"}])); process.exit(0); }
 const out = args[args.indexOf("--json") + 1];
 ${write ? `writeFileSync(out, ${body ?? `JSON.stringify({success:true,error:null,results:{detectors:${JSON.stringify(detectors)}}})`});` : ""}
 console.error(${JSON.stringify(summary)});
@@ -165,8 +165,8 @@ test("end to end: a different solc version is an error", () => {
 import { readFileSync } from "node:fs";
 
 const LISTING = JSON.stringify([
-  { check: "a", impact: "High", confidence: "High" },
-  { check: "b", impact: "Low", confidence: "High" },
+  { check: "reentrancy-eth", impact: "High", confidence: "High" },
+  { check: "timestamp", impact: "Low", confidence: "High" },
 ]);
 
 /** Fake scanner with a configurable version, detector listing and exit codes. */
@@ -176,7 +176,7 @@ const fakeScannerV2 = ({
   listing = LISTING,
   listExit = 0,
   detectors = [],
-  summary = "analyzed (1 contracts with 2 detectors), 0 result(s) found",
+  summary = "analyzed (1 contracts with 3 detectors), 0 result(s) found",
   body,
 }) => `
 import { writeFileSync } from "node:fs";
@@ -453,4 +453,66 @@ test("tool lock: every package is pinned with sha256 hashes and only three carry
   });
   assert.ok(!/^\s*(-e|git\+|https?:\/\/)/m.test(lock), "no editable, VCS or URL requirement");
   assert.ok(/^slither-analyzer==0\.11\.6 /m.test(lock), "slither-analyzer 0.11.6 is pinned");
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// W40 additions (TV5 P2 on the wrapper): the ran detector count must reconcile with the shipped listing plus the
+// pinned hidden set {backdoor}, in both directions. The fake listing ships 2, so a faithful run reports 3 (2 + hidden).
+// The two fake scanners above now default to "3 detectors" for that reason; no assertion was weakened.
+// ---------------------------------------------------------------------------------------------------------------
+const ranSummary = (n) => `analyzed (1 contracts with ${n} detectors), 0 result(s) found`;
+
+test("W40: ran == shipped + hidden {backdoor} (3 = 2 + 1) passes", () => {
+  const result = wrapperWith({ scanner: fakeScannerV2({ summary: ranSummary(3) }) });
+  assert.equal(result.status, 0, result.out);
+  assert.match(result.out, /detectors: 3 ran, 2 shipped/);
+});
+
+test("W40: ran 101-style (one fewer than shipped + hidden, a skipped detector) fails", () => {
+  const result = wrapperWith({ scanner: fakeScannerV2({ summary: ranSummary(2) }) });
+  assert.equal(result.status, 2, result.out);
+  assert.match(result.out, /detector count mismatch/);
+});
+
+test("W40: ran 103-style (one unexplained extra detector) fails", () => {
+  const result = wrapperWith({ scanner: fakeScannerV2({ summary: ranSummary(4) }) });
+  assert.equal(result.status, 2, result.out);
+  assert.match(result.out, /detector count mismatch/);
+});
+
+test("W40: right count but an unknown detector name in the results fails", () => {
+  // Names of the detectors that ran are not exposed by the pinned tool; a finding from a check that is neither listed
+  // nor the pinned hidden detector proves a swapped/unknown detector even when the count matches.
+  const alien = finding("w1", "not-a-shipped-detector", "Low", "src/A.sol");
+  const result = wrapperWith({ scanner: fakeScannerV2({ summary: ranSummary(3), detectors: [alien] }) });
+  assert.equal(result.status, 2, result.out);
+  assert.match(result.out, /unknown detector/);
+});
+
+test("W40: a finding from the pinned hidden detector or a listed one is still accepted", () => {
+  const ok = [finding("w2", "timestamp", "Low", "src/A.sol"), finding("w3", "backdoor", "Low", "src/A.sol")];
+  const result = wrapperWith({ scanner: fakeScannerV2({ summary: ranSummary(3), detectors: ok }) });
+  assert.equal(result.status, 0, result.out);
+});
+
+test("W40: a hidden set that is missing or empty in the wrapper config is a GateError", () => {
+  const { root, bin } = fixture({ scanner: fakeScannerV2({ summary: ranSummary(3) }) });
+  try {
+    const base = { root, slither: bin, config: CONFIG, dispositionsPath: join(root, "dispositions.json") };
+    for (const hiddenDetectors of [[], null, "backdoor", [""], ["backdoor", 3]]) {
+      assert.throws(() => runGate({ ...base, hiddenDetectors }), GateError, JSON.stringify(hiddenDetectors));
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W40: a listing that itself contains a pinned hidden detector is a GateError (inventory and hidden must be disjoint)", () => {
+  const listing = JSON.stringify([
+    { check: "reentrancy-eth", impact: "High", confidence: "High" },
+    { check: "backdoor", impact: "High", confidence: "High" },
+  ]);
+  const result = wrapperWith({ scanner: fakeScannerV2({ listing, summary: ranSummary(3) }) });
+  assert.equal(result.status, 2, result.out);
+  assert.match(result.out, /hidden/);
 });
