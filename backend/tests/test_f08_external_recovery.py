@@ -378,6 +378,16 @@ def test_trace_links_real_checkout_translation_and_independent_counters(
     fatal, = [log for log in logs if log["event"] == "manager_group_fatal"]
     if peer in {"missing_report", "second_failure"}:
         assert "manager_operation_id" not in fatal
+        # The refusal is explained, not silent: the diagnostic names the failed operation and the peer's facts.
+        lines = [json.loads(line) for line in captured.out.splitlines()]
+        why, = [line for line in lines if line["event"] == "r11_scheduler_failure_unattributed"]
+        assert why["reason"] == "peer_not_attributable" and why["failed_manager_operation_id"] == 2
+        assert why["peers"] == [
+            {"manager_operation_id": 1, "lane": "outbox", "active": False,
+             "disposition": why["peers"][0]["disposition"], "has_evidence": why["peers"][0]["has_evidence"],
+             "conflict": why["peers"][0]["conflict"]}
+        ]
+        assert set(why) == {"timestamp", "event", "instrumentation", "reason", "failed_manager_operation_id", "peers"}
         return
     assert fatal["manager_operation_id"] == 2
     assert fatal["ownership_lane"] == "scheduler"

@@ -127,33 +127,59 @@ def _traced_failure(self, group, error):
             _fatal.set()
 
 
+def _unattributed(reason, error, failed_id, peers):
+    # Diagnostic only: say why the failed scheduler operation was NOT attributed, with the facts the decision used. It
+    # changes no decision and carries only ids, lane names and counts.
+    sys.stdout.write(json.dumps({
+        "timestamp": datetime.now(UTC).isoformat(),
+        "event": "r11_scheduler_failure_unattributed",
+        "instrumentation": "r11_manager_trace_v2",
+        "reason": reason,
+        "failed_manager_operation_id": failed_id,
+        "peers": peers,
+    }) + "\n")
+    sys.stdout.flush()
+    return None
+
+
 def _scheduler_failure_record(error):
     # SchedulerResourceAdapter.observe raises the admission-wide snapshot
     # while handling the failed handle. It also contains live DB reservations.
     cause = error.__context__
     if type(cause) is not uow.DependencyUnavailable:
-        return None
+        return _unattributed("cause_not_dependency_unavailable", error, None, [])
     failed_id = getattr(cause, "_r11_manager_id", None)
     owner = getattr(cause, "_r11_owner", None)
     if type(failed_id) is not int or owner is None:
-        return None
+        return _unattributed("cause_not_tagged", error, None, [])
     failed = None
+    duplicate = False
+    peers = []
+    unattributable = False
     with _active_lock:
         for item in error.unresolved_ownership:
             operation_id = item.operation.operation_id
             if operation_id == failed_id:
-                if failed is not None:
-                    return None
+                duplicate = duplicate or failed is not None
                 failed = item
-            elif (
-                (owner, operation_id) not in _active_db
-                or item.disposition is not None
-                or item.evidence
-                or item.conflicting_reports
-            ):
+                continue
+            active = (owner, operation_id) in _active_db
+            peers.append({
+                "manager_operation_id": operation_id,
+                "lane": item.operation.lane.value,
+                "active": active,
+                "disposition": getattr(item.disposition, "value", None),
+                "has_evidence": bool(item.evidence),
+                "conflict": bool(item.conflicting_reports),
+            })
+            if not active or item.disposition is not None or item.evidence or item.conflicting_reports:
                 # A missing report alone cannot distinguish a running peer
                 # from a completed operation with unknown cleanup.
-                return None
+                unattributable = True
+    if failed is None or duplicate:
+        return _unattributed("failed_operation_not_unique", error, failed_id, peers)
+    if unattributable:
+        return _unattributed("peer_not_attributable", error, failed_id, peers)
     return failed
 
 
