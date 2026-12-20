@@ -4,6 +4,18 @@ This directory contains a deterministic k6 workload, fixture-plan and authentica
 
 ## Approved campaign
 
+### Funded campaign preparation (incomplete)
+
+`funded-journey.mjs` provides synchronous, injectable multi-step action mechanics,
+unique child request IDs and a single post-action think interval.
+`funded-analysis.mjs` provides a preliminary correlation and admission-sample
+check. These modules are not wired to the k6 runner, the real funded API,
+chain finality, or an independent committed readback. The boolean fields in
+the preliminary analysis are inputs, not proof that a real SUT satisfies them.
+Its verdict remains BLOCKED. Do not use these helpers as campaign evidence.
+The exact request binding, trusted outcome/readback evidence and funded matrix
+must be agreed with TV2/TV3/TV5 and approved by TV1 before normative runs.
+
 `profile.mjs` fixes the accepted ADR-007 profile: 736 VUs (552 Client, 147 Worker, 37 Admin), a 120-second ramp, 600-second plateau, 5-second post-action think time, seed `20261017`, three repetitions for each of SCA-1X and SCA-5X. The campaign planner emits six runs and pins k6 2.4.0 by image digest. Read/submit p95 and unexpected 5xx thresholds are copied from the approved design. A local tool check is not performance acceptance.
 
 ## Deterministic fixture and account files
