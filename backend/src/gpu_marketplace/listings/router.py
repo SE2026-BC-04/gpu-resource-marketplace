@@ -180,15 +180,25 @@ def create_listing_router(
         worker_ids = list(dict.fromkeys(record.worker.id for record in records))
         if readiness_reader is None or not worker_ids or len(worker_ids) > 101:
             return result
-        page = readiness_reader(worker_ids)
-        if page.evaluated_at is None:
+        try:
+            page = readiness_reader(worker_ids)
+            if page.evaluated_at is None:
+                return result
+            timestamp = utc_timestamp(page.evaluated_at)
+            projections = []
+            for record in records:
+                worker_id = record.worker.id
+                state = page.states.get(worker_id)
+                projections.append(state if worker_id in page.evaluated and state in {"READY", "NOT_READY", "UNKNOWN"} else None)
+        except Exception:
+            # The baseline Listing transaction is already closed. Ancillary
+            # reader and cleanup failures must not expose details or hide it.
+            logger.warning("listing_readiness_unavailable")
             return result
-        for record, dto in zip(records, result, strict=True):
-            worker_id = record.worker.id
-            state = page.states.get(worker_id)
-            if worker_id in page.evaluated and state in {"READY", "NOT_READY", "UNKNOWN"}:
+        for dto, state in zip(result, projections, strict=True):
+            if state is not None:
                 dto.funded_catalog.provider_readiness = state
-                dto.funded_catalog.readiness_evaluated_at = utc_timestamp(page.evaluated_at)
+                dto.funded_catalog.readiness_evaluated_at = timestamp
         return result
 
     @router.get("", response_model=ListingPageDTO)

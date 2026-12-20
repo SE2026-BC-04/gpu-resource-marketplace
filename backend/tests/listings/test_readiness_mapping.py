@@ -51,3 +51,24 @@ def test_missing_evaluated_row_does_not_leak_ready_or_time():
     assert response.status_code == 200
     assert response.json()["funded_catalog"]["provider_readiness"] == "UNKNOWN"
     assert response.json()["funded_catalog"]["readiness_evaluated_at"] is None
+
+
+def test_ancillary_cleanup_exception_keeps_listing_list_and_detail_available():
+    store = Store()
+    app = FastAPI()
+
+    def failed_reader(ids):
+        raise RuntimeError("internal cleanup detail")
+
+    app.include_router(create_listing_router(
+        service=ListingService(store.open, ListingCursorCodec(b"test-only-cursor-key-not-a-secret")),
+        principal_dependency=lambda: store.actor, readiness_reader=failed_reader,
+    ))
+    with TestClient(app, raise_server_exceptions=False) as client:
+        detail = client.get(f"/api/v1/gpu-listings/{store.l1.id}")
+        page = client.get("/api/v1/gpu-listings")
+    assert detail.status_code == page.status_code == 200
+    assert "internal cleanup detail" not in detail.text + page.text
+    assert detail.json()["funded_catalog"]["provider_readiness"] == "UNKNOWN"
+    assert detail.json()["funded_catalog"]["readiness_evaluated_at"] is None
+    assert all(item["funded_catalog"]["provider_readiness"] == "UNKNOWN" for item in page.json()["items"])
