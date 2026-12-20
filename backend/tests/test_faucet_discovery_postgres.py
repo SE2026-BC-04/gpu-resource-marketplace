@@ -139,7 +139,7 @@ def test_fd03_a_finished_claim_is_not_listed_and_a_claim_reserved_behind_the_cur
     assert [item.claim_id for item in page.items] == [first] and page.next_cursor is not None
     close_action(database, second, "SUCCEEDED")
     assert make_finisher().finish_claim(second, 1) is FinishResult.MINTED  # leaves RESERVED between the pages
-    behind = reserve_in(store, database, epoch=EPOCH)  # reserved behind the cursor: not part of this traversal
+    behind = reserve_in(store, database, epoch=EPOCH - 1)  # sorts before the cursor: not part of this traversal
     rest = store.read_reserved_page(TOKEN, page.next_cursor, 10)
     assert [item.claim_id for item in rest.items] == [third] and rest.next_cursor is None
     again = [item.claim_id for page in traverse(store, TOKEN, 10) for item in page]
