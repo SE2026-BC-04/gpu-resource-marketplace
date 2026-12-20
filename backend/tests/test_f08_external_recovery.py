@@ -290,7 +290,10 @@ def test_trace_links_failed_operation_after_peer_finishes_post_snapshot(monkeypa
     # Its clean completion happens before the log formatter executes.
     active.remove((owner_id, peer.operation.operation_id))
 
-    assert r11_manager_trace._scheduler_failure_record(error) == failed
+    assert r11_manager_trace._scheduler_failure_record_detail(error) == (
+        failed,
+        "correlated",
+    )
 
 
 def test_trace_refuses_peer_missing_at_ownership_snapshot(monkeypatch):
@@ -308,7 +311,10 @@ def test_trace_refuses_peer_missing_at_ownership_snapshot(monkeypatch):
     monkeypatch.setattr(r11_manager_trace, "_snapshot", lambda _owner: snapshot)
     r11_manager_trace._traced_snapshot(owner)
 
-    assert r11_manager_trace._scheduler_failure_record(error) is None
+    assert r11_manager_trace._scheduler_failure_record_detail(error) == (
+        None,
+        "peer_not_active_without_cleanup_evidence",
+    )
 
 
 def test_trace_refuses_failure_without_matching_snapshot_operation(monkeypatch):
@@ -326,7 +332,10 @@ def test_trace_refuses_failure_without_matching_snapshot_operation(monkeypatch):
     monkeypatch.setattr(r11_manager_trace, "_snapshot", lambda _owner: snapshot)
     r11_manager_trace._traced_snapshot(owner)
 
-    assert r11_manager_trace._scheduler_failure_record(error) is None
+    assert r11_manager_trace._scheduler_failure_record_detail(error) == (
+        None,
+        "peer_not_active_without_cleanup_evidence",
+    )
 
 
 @pytest.mark.parametrize("index,change", [

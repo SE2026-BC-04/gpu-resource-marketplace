@@ -148,20 +148,22 @@ def _traced_failure(self, group, error):
             _fatal.set()
 
 
-def _scheduler_failure_record(error):
+def _scheduler_failure_record_detail(error):
     # The Supervisor is notified after the immutable admission snapshot was
     # taken. Use activity captured at that snapshot boundary, not the mutable
     # worker set observed later by the formatter.
     cause = error.__context__
     if type(cause) is not uow.DependencyUnavailable:
-        return None
+        return None, "cause_type_mismatch"
     failed_id = getattr(cause, "_r11_manager_id", None)
     owner = getattr(cause, "_r11_owner", None)
     if type(failed_id) is not int or owner is None:
-        return None
+        return None, "failure_identity_missing"
     snapshot_activity = _snapshot_active_db.pop(id(error.unresolved_ownership), None)
-    if snapshot_activity is None or snapshot_activity[0] != owner:
-        return None
+    if snapshot_activity is None:
+        return None, "snapshot_activity_missing"
+    if snapshot_activity[0] != owner:
+        return None, "snapshot_owner_mismatch"
     active_at_snapshot = snapshot_activity[1]
     failed = None
     with _active_lock:
@@ -174,11 +176,11 @@ def _scheduler_failure_record(error):
                     or item.evidence
                     or item.conflicting_reports
                 ):
-                    return None
+                    return None, "failed_operation_snapshot_ambiguous"
                 failed = item
                 continue
             if item.conflicting_reports:
-                return None
+                return None, "peer_conflicting_cleanup_reports"
             settled_evidence = {
                 CleanupDisposition.CLEAN: frozenset(
                     {CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}
@@ -196,18 +198,25 @@ def _scheduler_failure_record(error):
             }
             if item.disposition in settled_evidence:
                 if item.evidence != settled_evidence[item.disposition]:
-                    return None
+                    return None, "peer_cleanup_evidence_mismatch"
                 continue
             if (
                 item.disposition not in {None, CleanupDisposition.UNRESOLVED}
                 or item.evidence
             ):
-                return None
+                return None, "peer_cleanup_state_unrecognized"
             if operation_id not in active_at_snapshot:
                 # A completed peer without authoritative cleanup evidence is
                 # ambiguous and must remain uncorrelated.
-                return None
-    return failed
+                return None, "peer_not_active_without_cleanup_evidence"
+    if failed is None:
+        return None, "failed_operation_missing_from_snapshot"
+    return failed, "correlated"
+
+
+def _scheduler_failure_record(error):
+    """Return an attested failed operation; retain the reason for test traces."""
+    return _scheduler_failure_record_detail(error)[0]
 
 
 def _trace_format(self, record):
@@ -221,9 +230,12 @@ def _trace_format(self, record):
         error = getattr(_current, "failure", None)
         event = json.loads(message)
         if type(error) is ManagerResourceOwnershipError:
-            item = _scheduler_failure_record(error)
+            item, correlation_status = _scheduler_failure_record_detail(error)
+            # This test-only trace records a bounded reason code, never owner
+            # identity, SQL, request data, or other exception contents.
+            event["correlation_status"] = correlation_status
             if item is None:
-                return message
+                return json.dumps(event)
             event.update(manager_operation_id=item.operation.operation_id,
                          ownership_lane=item.operation.lane.value,
                          disposition=getattr(item.disposition, "value", None),
