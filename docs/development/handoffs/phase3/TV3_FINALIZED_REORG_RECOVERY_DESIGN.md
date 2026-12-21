@@ -1,9 +1,15 @@
 # TV3 design: finalized-reorg recovery, stale PAID projection, orphaned fund
 
-Agent-assisted TV3 note, not a human review.
+agent-assisted, not a human review.
 
-Status: DESIGN ONLY. Nothing in this file is implemented. No code, test, migration, grant, ACL, manifest, parameter or
-activation is added or changed by it. Delivery C-ACC (legacy C05C). Base `a49fad0b` (branch `wip/tv3-w57-reorgdesign`).
+Status: DESIGN ONLY; proposed recovery/dependency mutations are not implemented. This document changes no code,
+fixture, migration, grant, ACL, manifest, parameter or activation. Existing detection T1/T2 has author evidence below.
+Delivery C-ACC (legacy C05C). Original base a49fad0b; updated 2026-12-21 against local
+83af87ba56b7585cc9d5da356a3f1e2ce03c0307 / tree 66b24f899a286980d8c7ca1087e98fd0600db97d.
+Authority source paths below are unchanged versus live #338 bcfeb3b8ed646fa16a2e0a24db8008e328f4e809 /
+tree 1cf871f7728f0cb6234d05958385cf38d06b34ad. Corrections read:
+[TV3 7917270526](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7917270526),
+[TV5 7917596786](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7917596786).
 Owner decision: DEC-P3-TV3-CUSTODY-SBOM-READER-04, section "FINALIZED_REORG / orphaned fund"
 (PR 338, comment 7915193004). TV3 leads this design; TV2 owns DB transactional invariants; TV5 owns runtime drain/ops.
 
@@ -12,7 +18,7 @@ question that needs a named owner. `[G3]` marks a change that needs a migration 
 No finality threshold, schema, ACL, parameter or manifest value is invented here; every such value stays
 PENDING_PARAMS or an `[OPEN]` question.
 
-## 1. Observed current behaviour (read from the tree at `a49fad0b`)
+## 1. Observed current behaviour (rechecked on the revision above)
 
 Paths are under `backend/` unless stated.
 
@@ -40,14 +46,12 @@ Paths are under `backend/` unless stated.
   (`indexer.py:145-151`) and `_decode` projects it (`:601-604`, state 1 in `chain_escrows`). So the statement that the
   Indexer "projects Bound/Paid/Refunded, not Funded" (`tests/test_fund_reorg_conservation_native.py:173`, W47 report)
   does not match the source.
-- O6. W47 f3 (`tests/test_fund_reorg_conservation_native.py:150-181`) asserts that after an orphaned fund block only the
-  ComputeToken checkpoint is quarantined and the JobEscrow checkpoint is not. `[INFERENCE]` this is a harness artifact,
-  not an Indexer property: the test rig runs the streams sequentially in the order ComputeToken, JobEscrow,
-  ResultAnchor (`tests/test_relay_indexer_anvil_native.py:471-491`) and the first `ChainIndexFault` leaves the
-  `async def cycle()` loop (`:496-508`), so the JobEscrow indexer is never run after the ComputeToken stream faults, and
-  every later `index_fault` call raises `STREAM_QUARANTINED` from the first stream again. By O2 a JobEscrow indexer that
-  is run with its checkpoint at or above the orphaned height would quarantine too. This must be proven (section 5, T1)
-  before any design below is treated as settled.
+- O6. Correction: W47 f3's contrary observation was a sequential harness artifact. In
+  `tests/test_orphaned_fund_stream_native.py`, T1/T2 show that JobEscrow run ALONE detects an orphaned finalized fund
+  checkpoint and quarantines FINALIZED_REORG, as does ComputeToken independently. Either order works when the harness
+  catches each fault. Source 5604af4f; W60_t1.md and W60T1_run.log record 6 author-native PASS on PG16.15 + Anvil1.10.1;
+  not independently rerun here, not native CI. The later unconfigured run skipped all 6. Single-node snapshot/revert,
+  no transaction re-inclusion or production consensus proof. A stream not yet run retains its healthy checkpoint.
 - O7. W43 r2/r7 (`tests/test_relay_indexer_reorg_native.py:168`, `:388-415`): after an orphaned indexed settle block the
   stream is quarantined, the orphaned rows are kept, `authorize_send` refuses, the action stays PENDING, and the DB
   projection stays `PAID` while the chain says `BOUND` (assertion at `:408-410`). W43 characterised this as "not
@@ -60,7 +64,7 @@ Paths are under `backend/` unless stated.
   own `(chain_id, target_contract, deployment_id)`. A SETTLE or BIND action targets JobEscrow, so a quarantine of the
   ComputeToken stream alone does not stop it `[INFERENCE]` from the `WHERE` of `:663-667`.
 - O9. Close: `close_action` refuses on a quarantined checkpoint and answers `INDEXER_BEHIND` when the checkpoint is below
-  the proof block (`chain_relay.py:651-668`); the DB guard of `chain_actions` (`0022_chain_relay_schema.py:296-316`)
+  the proof block (`chain_relay.py:442-477`); the DB guard of `chain_actions` (`0022_chain_relay_schema.py:296-316`)
   refuses a close unless a non-quarantined checkpoint at or above the close block exists.
 - O10. Admission: `fn_admit_intent` (`src/gpu_marketplace/common/admission_capability.py:198`, installed by
   `0026_b_admit_admission.py`) reads the pinned JobEscrow stream (`fn_job_escrow_pin`, `:70-80`), returns
@@ -72,7 +76,7 @@ Paths are under `backend/` unless stated.
   `EVIDENCE_UNAVAILABLE` for a missing, quarantined or not fresh checkpoint, `NOT_FUNDED` for `state = 1`, and
   `CONFLICT` for any state other than `BOUND` with a binding event.
 - O12. Explorer readback: `src/gpu_marketplace/repositories/network_explorer.py:127-150` reports the stream as
-  `QUARANTINED / CHECKPOINT_CHECKPOINT_QUARANTINED` instead of the escrow rows (read to `:150` only).
+  `QUARANTINED / CHECKPOINT_QUARANTINED` instead of the escrow rows (read to `:150` only).
 - O13. Duplicate-action keys that matter for recovery: `uq_chain_actions_action (chain_id, target_contract,
   deployment_id, action_id)` (`0022_chain_relay_schema.py:148`) and `uq_chain_actions_obligation (kind, obligation_id)`
   without deployment (`:165`).
@@ -81,8 +85,33 @@ Paths are under `backend/` unless stated.
 
 - No code path writes to a quarantined stream, rebuilds a stream, or records an operator decision. `[INFERENCE]` from
   a search of `src/` for `quarantine` (only the files cited above write or read it) and the 0020 header.
-- No reader other than the ones above was read for stale-projection use; an inventory of every reader of
-  `chain_escrows` is part of requirement R-B1.
+- Production multi-stream startup has not been observed. TV5's exact #336
+  d6d5f6b7952f3b4a14ded4dff3b066af26bae4ac review confirms one configured stream per runner only.
+
+### 1.4 Reader and authority inventory
+
+Search executed on the source revision above: `rg -n -i chain_escrows backend/src backend/migrations/versions --glob '*.py'`,
+then repository-wide `chain_escrows|ChainEscrow|ChainEscrows` excluding tests, dependencies and docs. All direct row reads,
+ORM and generated SQL hits are accounted for below; no additional view/function reader was found. This is a textual
+source inventory, not native quarantine test evidence. Paths are relative to backend/.
+
+| Authority path / file:line | Checkpoint/quarantine gate | Failure mode / remaining gap |
+|---|---|---|
+| Projection writes `src/gpu_marketplace/repositories/chain_index.py:231-255` | Batch stream fence; 0020 projection trigger | UPDATE reads prior state; trigger refuses quarantine/illegal state. PAID cannot roll back to BOUND; rebuild is G3-blocked. |
+| Projection guard `migrations/versions/0020_chain_index_schema.py:342-365` | Checkpoint quarantine refuses INSERT/UPDATE; forward edges only | Same-stream gate only, no recovery exception. |
+| Admission `src/gpu_marketplace/common/admission_capability.py:359-375` (installed by 0026) | Pinned JobEscrow checkpoint absent/quarantined -> TRUSTED_STATE_FAILURE; stream fences :258-274; BOUND terms and BIND proof | Separately checks pinned GPURegistry :330-355. Does not check ComputeToken. G3-2 adds dependency pin/check while preserving registry checks. |
+| Deferred `fn_escrow_intents_admitted_consistency`, `common/admission_capability.py:121-153` | Trigger itself reads BOUND terms without checkpoint check | Normal fn_admit_intent supplies the fence/gate; not independently quarantine-safe. G3-2 must add a backstop or prove all privileged mutation paths share the gate. |
+| Funded Job consistency `common/admission_capability.py:156-177` | Indirect ADMITTED intent check | Transitive admission authority, no direct chain_escrows read or independent chain freshness proof. |
+| Settlement `repositories/settlement.py:95-104,333-345` | Shared stream fence; absent/quarantined/not fresh -> EVIDENCE_UNAVAILABLE; FUNDED -> NOT_FUNDED, other non-BOUND -> CONFLICT | Target JobEscrow only. R-C3 must check dependencies under the canonical lock order. |
+| SETTLE DB backstop `migrations/versions/0027_settlement_obligation.py:139-207` | Pre-held fences, positive finite age bound, joined checkpoint/block, quarantine NULL, BOUND terms, canonical BIND | Re-judges evidence independently but only target stream. Include in G3-2; Python-only changes leave this backstop incomplete. |
+| Relay close `repositories/chain_relay.py:442-477`; SQL close guard `0022_chain_relay_schema.py:296-316` | Target stream lock/checkpoint/proof; absent/behind -> INDEXER_BEHIND, quarantine -> REFUSED; SQL guard checks checkpoint | Indirect event/action authority; no direct escrow SELECT. Need dependency checks at close too. Successor checkpoint cannot close an old quarantined action. |
+| Relay send `repositories/chain_relay.py:642-688` | Lane/action quarantine plus existing target checkpoint quarantine -> STREAM_QUARANTINED | Query looks only for quarantined rows: missing checkpoint does not trigger this refusal. ComputeToken-only quarantine is not consulted for BIND/SETTLE. Proposed dependency gate must refuse missing/unknown and coordinate stream fence/drain; DB check cannot retract an external send already in flight. |
+| Explorer `repositories/network_explorer.py:90-96,113-176` | Read-only REPEATABLE READ snapshot; absent checkpoint -> PENDING; quarantined -> QUARANTINED with no escrow page | Same-stream snapshot gate only. Define dependency-loss status; historical diagnostics must not become business authority. Concurrent quarantine cannot revoke an already captured snapshot. |
+| ORM/export `domain/chain_index.py:158-177`, `domain/__init__.py:7,38`; port `chain_index/ports.py:107` | Definitions only | No additional ORM authority reader found. Future consumers need inventory coverage. |
+| Catalog/grants `0020_chain_index_schema.py:52-84`, `0022_chain_relay_schema.py:93,516`, `common/admission_capability.py:569` | Metadata only | SELECT permission is not a checkpoint gate; not business row reads. |
+
+No direct quote-side chain_escrows reader was found. TV1 must decide whether any pre-fund quote phase needs a gate;
+do not invent dependencies for an unrelated phase. Per-path native quarantine tests remain NOT_RUN in this design task.
 
 ## 2. Requirements
 
@@ -113,14 +142,11 @@ Paths are under `backend/` unless stated.
   at the verifying block; in the database no obligation has two live actions (`uq_chain_actions_obligation`), no action
   has two accepted attempts, and every PENDING action of the affected streams is either re-proven against canonical
   state or explicitly superseded by the approved request.
-- R-A6. In-place repair is blocked by O4. The smallest recovery that respects the immutability rules is a rebuild into a
-  successor stream identity replayed from the deployment block (idempotent: the event primary key
-  `(chain_id, tx_hash, log_index)` and the checkpoint guard make a second replay a no-op) while the quarantined stream
-  is kept as evidence. `[INFERENCE]` that this is smallest: the alternatives (rewind the checkpoint, delete rows,
-  relax the checkpoint guard) each break an invariant stated in the 0020 header.
-  `[OPEN]` for TV2/TV1: whether a stream identity can be re-issued for the same contract address (the key is
-  `chain_id, contract, deployment_id`, and `deployment_id` has no documented re-issue rule in the files read), or
-  whether a stream epoch is needed. A new epoch column or a new identity rule is schema/ACL, hence `[G3]`.
+- R-A6. In-place repair is blocked by O4. A successor projection/recovery epoch is PROPOSED, not executable on the
+  current schema. The earlier claim that the event PK makes successor replay a no-op was wrong: the global PK blocks
+  storing the same event under another stream. Section 3.2 gives the constraints. Preserve the original stream/proof;
+  TV2/TV1 must decide event provenance, successor identity and obligation disposition before implementation. Neither
+  arbitrary deployment_id replacement nor ON CONFLICT DO NOTHING is a recovery plan. `[G3]`.
 - R-A7. Existing PENDING or closed actions of the quarantined stream keep their obligation slot
   (`uq_chain_actions_obligation`), so a successor stream cannot silently create a second SETTLE for the same
   obligation (good, O13). The same property means such an action cannot be closed or superseded while the old
@@ -153,29 +179,31 @@ Paths are under `backend/` unless stated.
 
 ### R-C. Orphaned finalized fund fails closed for the JobEscrow authority, not only ComputeToken (decision item 3)
 
-- R-C1. Detection needs no `EscrowFunded` observation. By O2 the JobEscrow indexer detects an orphaned block through
-  its checkpoint hash even if the block holds no JobEscrow log, and by O5 `EscrowFunded` is already decoded and
-  projected when the block is indexed. The smallest canonical detection is therefore the existing one, run for the
-  JobEscrow stream. `[INFERENCE]` pending test T1. If T1 shows a JobEscrow stream that does NOT quarantine, the defect is
-  in the Indexer for that stream and R-C1 is replaced by that finding.
-- R-C2. Independent stream scheduling: a fault of one stream must not prevent the Indexer from running the other
-  streams of the same manifest. In production composition this is a TV5 runtime property (one loop per stream); in
-  the test rig it is the sequential loop of O6. `[OPEN]` for TV5: how the production Indexer process is composed
-  (not read in this task).
+- R-C1. Detection needs no new code. T1/T2 author-native evidence (O6) shows that JobEscrow and ComputeToken each
+  detect the orphaned finalized fund block independently through checkpoint hash continuity. EscrowFunded is decoded
+  and projected already (O5). Six native author PASS are single-node rewind evidence; production reorg remains NOT_RUN.
+- R-C2. Independent scheduling must prevent one stream fault from suppressing the others. TV5 7917596786 confirms
+  create_postgres_escrow_indexer_runner binds one indexer_config.stream/store/indexer to one INDEXER runner on exact
+  #336 d6d5f6b7. There is no verified multi-stream fanout/startup. One configured stream per runner is source-confirmed;
+  an independently running production runner for every manifest stream remains NOT_VERIFIED. T2 tests harness isolation,
+  not deployment topology. TV5 must provide startup inventory and fault/restart evidence before this requirement closes.
 - R-C3. Manifest-scoped dependency gate. Because a stream that is quarantined late (or not yet run) leaves its own
   checkpoint healthy, fund-derived authority must also check the streams it depends on. Proposed dependency map,
   `[OPEN]` for TV1/TV2 approval, not decided here:
-  - admission, BIND, SETTLE and escrow readback depend on {JobEscrow, ComputeToken} of the same manifest/deployment;
+  - admission, BIND, SETTLE and escrow readback depend on {JobEscrow, ComputeToken} pinned by the validated manifest;
   - MINT_CLAIM (faucet) depends on {ComputeToken};
   - anchor actions depend on {ResultAnchor}; provider registration on {GPURegistry}.
-  Stream sets come from the validated manifest pins (like `fn_job_escrow_pin`), never from a guess on `deployment_id`.
+  Stream sets come from validated per-contract manifest pins, never a guessed shared deployment_id. The token can refer
+  to a prior manifest; resolve each actual stream identity, deduplicate and deterministically order its fences. Preserve
+  admission's existing GPURegistry dependency as well. These are proposed maps, not approval or changed production code.
   Unrelated streams do not gate each other: a quarantined ResultAnchor stream must not stop BIND.
 - R-C4. Code-only part: (a) `authorize_send` and `close_action` consult the dependency set of the action kind instead
-  of the single target stream (`repositories/chain_relay.py:660-669`, `:651-668`); (b) the settlement decision consults
+  of the single target stream (`repositories/chain_relay.py:660-669`, `:442-477`); (b) the settlement decision consults
   the same set (`repositories/settlement.py:333`); (c) the Manager precheck of admission may read the set, but it is
   advisory, because the invariant owner is the DB function.
 - R-C5. `[G3]` part: `fn_admit_intent` and the pin function carry the authoritative admission gate (O10). Making the
-  DB function check the second stream needs a changed function body and a second pin, that is a migration and an ACL
+  DB function check the second stream needs changed functions and an additional pin; the deferred consistency trigger and 0027 SETTLE backstop also need
+  explicit disposition (section 1.4). This is a migration and an ACL
   review for the pin owner path. This cannot be done by code in `src/` alone.
 - R-C6. Required proofs (native, section 5): no new fund-derived admission or BIND, no unsafe settlement, no duplicate
   action, correct conservation, unrelated streams keep working, above-finality reorg behaviour of W43 r1/r4/r6 is
@@ -187,12 +215,12 @@ Paths are under `backend/` unless stated.
 |---|---|---|---|---|
 | R-A2 gates 2-4 | read-only inventory + canonical-proof + reconcile report module and CLI | new `src/gpu_marketplace/chain_index/recovery_report.py`; new tests | yes | no |
 | R-A2 gates 5-6, R-A6, R-A7 | authorization record, durable audit, successor stream or epoch, supersede-action path | schema and guard functions (TV2), repository method (TV2/TV3) | no | YES (G3-1) |
-| R-B1 | per-reader quarantine refusal tests; fix any reader found open | `tests/` only first; `src/` per defect | yes | only if a SQL reader is open (then G3-2) |
+| R-B1 | per-reader quarantine refusal tests; fix any reader found open | `tests/` only first; `src/` per defect | yes | SQL guard changes require G3-2; current gaps listed in 1.4 |
 | R-B2-B5 | read-only reconciler over `getEscrow` | same module as R-A2; no repository write | yes | no (audit storage of the result: G3-1) |
-| R-C1 | no change; prove with T1 | new test file only | yes | no |
-| R-C2 | production composition: one loop per stream | TV5 runtime files (not named here) | not TV3 | no |
+| R-C1 | no change; prove with T1 | existing T1/T2 author-native evidence; no additional run needed here | yes | no |
+| R-C2 | production startup inventory and isolation proof (one configured stream per runner exists) | TV5 composition/startup | not TV3 | separate runtime approval; no assumed migration |
 | R-C4 | dependency-set gate in relay and settlement | `repositories/chain_relay.py`, `repositories/settlement.py`, a small dependency-map value from the validated manifest | yes | no, provided the stream set is read with existing SELECT rights `[INFERENCE]`: Manager and relay read `indexer_checkpoints` today (`0020` RUNTIME_GRANTS `:81-85`, `0022` grants `:82`) |
-| R-C5 | second-stream check in `fn_admit_intent` and a second manifest pin | `common/admission_capability.py`, a new revision after `0030` | no | YES (G3-2) |
+| R-C5 | dependency checks in admission, deferred consistency/0027 backstops and manifest pins | `common/admission_capability.py`, a TV2-owned new revision after the then-current accepted head (coordinate candidate `0031`) | no | YES (G3-2) |
 
 ### 3.1 Exact G3 request text (drafts for the lead; nothing is submitted)
 
@@ -205,12 +233,12 @@ G3-1, recovery and audit path:
 > Requested delta, to be designed by TV2 and not fixed by TV3: (1) a durable, append-only, hash-addressed record of the
 > recovery request, the operator and a distinct reviewer, the inventory hash, the canonical-proof hash and the
 > outcome; (2) a rule for the successor stream identity or epoch, with the old stream kept immutable; (3) a guarded,
-> idempotent path to settle the fate of PENDING actions of the old stream without a duplicate obligation
+> idempotent path to settle the fate of PENDING and closed actions of the old stream without a duplicate obligation
 > (uq_chain_actions_obligation stays); (4) the privilege model: no new runtime role with generic UPDATE/DELETE, EXECUTE
 > only for a named operator-owned definer, no grant to API, Manager or Simulator. Stated non-goals: no automatic
 > unquarantine, no generic wipe, no change of finality parameters, no key or manifest change, no activation. Questions
 > for the table-count rule of AGENTS.md: whether the audit record is a new table or an existing audit surface; TV3 does
-> not decide it. Evidence to attach: this design, test plan T1-T9, the O4 guard citations.
+> not decide it. Include the event-identity/FK blockers in section 3.2. Evidence: this design, T1-T10 plan and O4 citations.
 
 G3-2, manifest-scoped fund gate in the admission function:
 
@@ -218,9 +246,66 @@ G3-2, manifest-scoped fund gate in the admission function:
 > JobEscrow stream returned by fn_job_escrow_pin. Request: extend the same function so that a funded admission also
 > refuses when any other stream of the same validated manifest named in the approved dependency map (ComputeToken is
 > the proposed minimum) is missing or quarantined, using a second manifest pin installed by the deployment in the same
-> way as fn_job_escrow_pin (inert when unpinned, no table, EXECUTE only for the definer owner). No new role, no new
-> grant, no change of the three-stream indexing, no threshold. A revision after 0030 is expected. Evidence to attach:
-> tests T6-T8 and the O10 citations. The dependency map itself needs TV1 approval first.
+> way as fn_job_escrow_pin (inert when unpinned); TV2 must specify owner EXECUTE privileges and confirm the minimum ACL
+> delta. Include the deferred consistency trigger, 0027 SETTLE backstop and SQL close authority identified in 1.4/3.2.
+> No new runtime role, no change of stream scheduling or threshold is proposed. Coordinate a new revision after the
+> then-current accepted head, including candidate 0031 compatibility. Evidence: tests T6-T8 and O10; TV1 approves the map.
+
+### 3.2 Feasibility check and refined G3 draft (not submitted)
+
+- **Successor identity:** 0020 keys checkpoints/blocks/projections by (chain_id, contract, deployment_id), but checkpoint
+  identity and old quarantine cannot change (:326-339). Manifest validation checks constructor deploymentId_ against
+  the pinned manifest (`common/a_rpc_manifest.py:573-598`); a DB-only invented deployment_id must not masquerade as a
+  redeployment or change quote/action domains. A separate recovery epoch or equivalent projection identity is a TV2/TV1
+  design decision, not code-only work.
+- **Event uniqueness:** `0020_chain_index_schema.py:143-147` has global PK (chain_id,tx_hash,log_index), a stream UNIQUE
+  key and stream/block FK. Initialization changes also use the global event key (:224). Replaying an unchanged event
+  into a successor collides with retained evidence; skipping that INSERT leaves successor-stream FK/projection proof
+  unsatisfied. A transaction re-included on a replacement chain may keep its tx/log identity while its block changes.
+  TV2 must model immutable observations/inclusions and canonical projection references explicitly. Existing schema does
+  not prove this is possible; do not relax uniqueness or discard old evidence here.
+- **Obligation uniqueness:** 0022 :148 action uniqueness is deployment-scoped, but :165-166 obligation uniqueness is
+  (kind,obligation_id) for BIND/SETTLE/PUBLISH with NO state predicate. Closed actions also retain the slot. New deployment
+  identity cannot free it. Existing close guards require a healthy old target checkpoint; action identity/terminal guards
+  preclude generic retarget/reopen. Decide audited disposition linked to the original obligation, keeping exactly one
+  effective effect. No second obligation ID, blanket waiver or deletion to work around the index.
+- **Replay/idempotency:** current healthy-stream batch replay reconciliation is not successor recovery evidence.
+  Require the recovery request ID + immutable manifest/proof/inventory hashes + expected generations to identify one
+  plan; repeated identical request returns the recorded outcome, conflicting plan or changed canonical proof refuses.
+  A crash at any step must reconcile committed effects before any retry. UNKNOWN never becomes implicit success.
+- **Transaction boundary:** collect RPC proof without business locks, then lock/revalidate the approved generation,
+  manifest and dependency set, apply only a reviewed G3 step and audit it atomically. TV2 owns order of stream fences,
+  Worker/intent/Listing/Job/action/lane locks; no new reverse edge. TV5 must prove quiesce/drain and handling of in-flight
+  unknown sends. Restart must remain quarantined until explicit reviewed activation after conservation/idempotency proof.
+- **Conservation evidence:** the existing payer+payee+held == totalSupply oracle is valid for the closed test fixture.
+  For a production inventory include all affected balances and outstanding obligations; do not extrapolate a three-party
+  equality to a token deployment with other holders or donations. Use one verified block and preserve every input hash.
+
+Candidate choices for TV1/TV2 (none approved):
+
+| Shape | Benefit | Cost / decision needed |
+|---|---|---|
+| Separate recovery epoch under the real deployment identity | Keeps on-chain manifest identity truthful and old stream immutable | Requires G3 schema/FK/uniqueness redesign and an explicit canonical-inclusion relation for colliding events |
+| New physical deployment and new manifest | Existing deployment-key separation can be reused | Changes on-chain identity and signing/action domains; does not release the global event or obligation keys; TV1 must approve an actual redeployment and disposition |
+| Read-only reconciliation with quarantine retained | Preserves evidence and prevents duplicate effects while decisions are pending | Restores no business authority; needs operator path and later G3 for any apply/activation |
+
+The last choice is the only one possible without a schema/ACL change; it is diagnostic, not recovery. TV1 must choose
+whether any recovery is authorized, its epoch/identity and approval model; TV2 must provide exact G3-1 SQL, collision
+and obligation handling; TV5 must show drain and manifest startup evidence. Code-only dependency checks cannot replace
+the G3-2 DB admission and SQL backstops.
+
+**G3-1 refined request:** decide recovery epoch/identity without spoofing on-chain deployment; event inclusion/projection
+provenance that retains colliding original observations; durable append-only request/proof/inventory/decision/outcome
+records and distinct operator/reviewer; guarded disposition of old pending/closed obligations without duplicate effects;
+minimal EXECUTE capability, no generic UPDATE/DELETE and no new runtime grants. TV2 supplies schema, compatibility,
+rollback and audit surface/table-count analysis. TV1 decides L2/L3/table-count impact. No approval is inferred.
+
+**G3-2 refined request:** authoritative manifest dependency pins and deterministic fencing in fn_admit_intent; explicit
+coverage of deferred admitted consistency and 0027 SETTLE backstop plus SQL close authority; missing/stale/quarantined/
+unknown dependency refuses. Preserve existing registry gate. TV2 decides minimum function/grant delta; TV1 approves
+per-operation map; TV5 supplies validated pins, startup/drain and private runtime evidence. Python relay/settlement and
+read-only reconciler/report work can be code-only only if existing privileges suffice and contracts are approved.
+All mutation, unquarantine, wipe, retry automation and activation remain outside this document's authorization.
 
 ## 4. Behaviour that must not change
 
@@ -233,7 +318,7 @@ G3-2, manifest-scoped fund gate in the admission function:
 ## 5. Native PostgreSQL + Anvil test plan
 
 All tests run against a real PostgreSQL 16 disposable cluster and Anvil, with the same harness and the same
-disclosures as W43/W47. None exists yet; every row is NOT_RUN today.
+disclosures as W43/W47. T1/T2 exist with attributed author-native evidence (O6); T3-T10 remain NOT_RUN.
 
 | ID | Req | What it does | Expected |
 |---|---|---|---|
@@ -264,7 +349,7 @@ disclosures as W43/W47. None exists yet; every row is NOT_RUN today.
 
 ## 6. Order of work
 
-1. T1 and T2 (test-only, no G3). They settle O6 and R-C1, and decide whether R-C1 stays "no code change".
+1. T1/T2 author evidence settles O6 and R-C1: no detection code change. Do not rerun valid evidence needlessly.
 2. R-B1 reader inventory and tests (T3-T5 reconciler read-only module, code only). Raise any open reader as a defect.
 3. TV1 approval of the dependency map (R-C3), TV2/TV5 answers below.
 4. R-C4 code gate in relay and settlement with T6, T8, T9. Code only; behaviour above finality unchanged.
@@ -272,19 +357,18 @@ disclosures as W43/W47. None exists yet; every row is NOT_RUN today.
 6. G3-1 (recovery path) then the apply gates and T10. No live recovery before TV5 drain is designed and rehearsed on a
    disposable chain.
 
-Steps 1 to 4 need no migration. Steps 5 and 6 are blocked on G3.
+Steps 1-4 are proposals within their scoped approval, not implementation permission from this file. Steps 5-6 and all successor mutation are blocked on G3; SQL backstops in 1.4 also belong in G3-2.
 
 ## 7. Open questions
 
 ### 7.1 For TV2 (database transactional invariants)
 
-1. Can a stream identity `(chain_id, contract, deployment_id)` be re-issued for the same contract after a finalized
-   reorg, or is a stream epoch column needed (R-A6)? Which is smaller under the 0020 guards?
+1. Decide an epoch/projection identity compatible with immutable on-chain deployment identity, global event PK/stream FKs and initialization keys (3.2). How are duplicate event identities retained across replacement-chain inclusions?
 2. Where is the durable audit of a recovery stored: an existing audit surface or a new table, given the AGENTS.md
    table-count rule? Who owns the append-only guard?
-3. How is a PENDING action of a quarantined stream superseded without a duplicate obligation
+3. How is a PENDING or closed action of a quarantined stream disposed without a duplicate obligation
    (`uq_chain_actions_obligation`) and without weakening the `chain_actions` close guard (`0022:296-316`)?
-4. Should `fn_admit_intent` check the manifest dependency set itself (G3-2), and should the second pin follow the
+4. Confirm authoritative dependency checks in admission, deferred consistency and 0027 SETTLE backstop (G3-2); should the additional pin follow the
    `fn_job_escrow_pin` pattern (`admission_capability.py:70`)?
 5. Is every reader of `chain_escrows` (SQL functions, triggers, views) already behind a checkpoint check? Provide the
    list that the inventory (R-B1) must match.
@@ -296,8 +380,7 @@ Steps 1 to 4 need no migration. Steps 5 and 6 are blocked on G3.
 
 ### 7.2 For TV5 (runtime drain and operations)
 
-1. How does the production composition run the Indexer: one loop per stream, per manifest, per process? Does a fault in
-   one stream stop the others (R-C2)?
+1. Source answer received: one configured stream per runner (7917596786). Supply actual startup inventory for every manifest stream, fault isolation/restart/drain evidence; production multi-stream startup remains NOT_VERIFIED (R-C2).
 2. Drain: how are the relay lanes of affected actions stopped without a duplicate send (D3 item 8 lane quiesce) while a
    stream is quarantined, and who may release the drain?
 3. Which operator identity runs the recovery CLI, with which database role, and how is the reviewer separation enforced
@@ -311,11 +394,12 @@ Steps 1 to 4 need no migration. Steps 5 and 6 are blocked on G3.
 
 1. Approve or amend the dependency map of R-C3.
 2. Confirm that a rebuild into a successor stream is an acceptable recovery shape (R-A6), or choose another.
-3. Confirm that T1 may be run before any G3 decision and that its result decides R-C1.
+3. Acknowledge corrected R-C1 author evidence and decide the feasibility/G3 boundaries in 3.2; no additional detection implementation is requested.
 
 ## 8. What this file does not claim
 
-No requirement above is implemented. No test of section 5 has been run. The W43 and W47 results are disclosed
-single-node evidence only. Statements marked `[INFERENCE]` have not been proven; O6 in particular may be wrong until T1
-runs. No G3 request has been submitted; the texts in section 3.1 are drafts. No finality, freshness or custody value
-was chosen.
+The proposed R-A/R-B/R-C3 recovery and dependency mutations are not implemented. T1/T2 have 6 attributed author-native
+PASS (O6); other design tests T3-T10 are NOT_RUN. W43/W47/W60 are single-node evidence only, not production reorg proof.
+Production multi-stream startup remains NOT_VERIFIED despite one-stream-per-runner source support. No G3 request is
+submitted; sections 3.1/3.2 are drafts. No finality/freshness/custody values were selected, no source/migration/ACL changed,
+and no recovery mutation, unquarantine, wipe, automatic retry or activation was performed.
