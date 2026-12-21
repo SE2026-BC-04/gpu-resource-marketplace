@@ -233,3 +233,74 @@ def test_a_configured_floor_must_be_a_positive_integer_within_the_ceiling(native
     for floor in (0, -1, 1.5, True, 120_001):
         with pytest.raises(ValueError):
             _unit(native["gpm_manager_app"], floor=floor)  # type: ignore[arg-type]
+
+
+class _Clock:
+    """A scripted monotonic clock: call n returns ``script[n]`` milliseconds, then the last value for ever."""
+
+    def __init__(self, *script_ms: int) -> None:
+        self._script = [ms * 1_000_000 for ms in script_ms]
+        self.calls = 0
+
+    def __call__(self) -> int:
+        value = self._script[min(self.calls, len(self._script) - 1)]
+        self.calls += 1
+        return value
+
+
+def _clocked(sessions: Any, clock: _Clock) -> PostgresUnitOfWork:
+    return PostgresUnitOfWork(
+        sessions,
+        identity=MANAGER_IDENTITY,
+        lock_timeout_ms=_LOCK,
+        statement_timeout_ms=_STATEMENT,
+        budget_floor_ms=10,
+        clock_ns=clock,
+    )
+
+
+# The clock is read five times on a call that runs: the start, the deadline, after the checkout, inside the begin,
+# and right before the body. The budget is 100 ms and the floor 10 ms.
+
+
+@pytest.mark.parametrize(("before_body_ms", "runs"), [(89, True), (90, True), (91, False)], ids=["above", "equal", "below"])
+def test_the_remaining_budget_is_checked_against_the_floor_right_before_the_body(
+    native: dict[str, Any], before_body_ms: int, runs: bool
+) -> None:
+    sessions = native["gpm_manager_app"]
+    clock = _Clock(0, 0, 0, 0, before_body_ms)
+    ran: list[int] = []
+    reports: list[Any] = []
+    unit = _clocked(sessions, clock)
+
+    if runs:
+        assert unit.read(lambda tx: ran.append(1) or "done", budget_ms=100, report=reports.append) == "done"
+        assert ran == [1]
+    else:
+        with pytest.raises(DependencyUnavailable):
+            unit.read(lambda tx: ran.append(1), budget_ms=100, report=reports.append)
+        assert ran == []  # the body never ran
+    assert clock.calls == 5
+    assert sessions.kw["bind"].pool.checkedout() == 0
+    assert [report.disposition for report in reports] == [CleanupDisposition.CLEAN]
+
+
+def test_a_budget_used_up_by_the_marker_and_read_only_setup_never_runs_a_write_body_or_commits(
+    native: dict[str, Any],
+) -> None:
+    sessions = native["gpm_manager_app"]
+    clock = _Clock(0, 0, 0, 50, 95)  # still 50 ms left when the timeouts are set, 5 ms left by the body
+    ran: list[int] = []
+    reports: list[Any] = []
+
+    with pytest.raises(DependencyUnavailable):
+        _clocked(sessions, clock).write(lambda tx: ran.append(1), budget_ms=100, report=reports.append)
+
+    assert ran == [] and sessions.kw["bind"].pool.checkedout() == 0
+    assert [report.disposition for report in reports] == [CleanupDisposition.CLEAN]  # the checkout was rolled back and released
+
+
+def test_a_budget_exactly_at_the_floor_when_the_deadline_is_computed_is_accepted(native: dict[str, Any]) -> None:
+    clock = _Clock(0, 0, 0, 0, 0)
+
+    assert _clocked(native["gpm_manager_app"], clock).read(lambda tx: 7, budget_ms=10) == 7  # 10 ms left, floor 10 ms

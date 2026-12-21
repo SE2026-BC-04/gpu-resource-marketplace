@@ -317,6 +317,7 @@ class PostgresUnitOfWork:
         lock_timeout_ms: int,
         statement_timeout_ms: int,
         budget_floor_ms: int = 1,
+        clock_ns: Callable[[], int] = time.monotonic_ns,
     ) -> None:
         if identity not in _APPROVED_IDENTITIES:
             raise ValueError("identity must be an approved runtime identity")
@@ -335,6 +336,7 @@ class PostgresUnitOfWork:
         )
         self._timeouts_ms = (("lock_timeout", lock_timeout_ms), ("statement_timeout", statement_timeout_ms))
         self._budget_floor_ms = budget_floor_ms
+        self._clock_ns = clock_ns  # injectable so a test can place the deadline exactly
 
     def read(
         self,
@@ -344,7 +346,7 @@ class PostgresUnitOfWork:
         budget_ms: int | None = None,
     ) -> T:
         """Run ``work`` read-only and return its value after a clean release."""
-        started = time.monotonic_ns()
+        started = self._clock_ns()
         if report is None:
             return self._read(work, _Ownership(), budget_ms, started)
         return _reported(report, work, lambda owned: self._read(work, owned, budget_ms, started))
@@ -357,7 +359,7 @@ class PostgresUnitOfWork:
         budget_ms: int | None = None,
     ) -> WriteResult[T]:
         """Run ``work``, then COMMIT once unless it returned :class:`Abandon`."""
-        started = time.monotonic_ns()
+        started = self._clock_ns()
         if report is None:
             return self._write(work, _Ownership(), budget_ms, started)
         return _reported(report, work, lambda owned: self._write(work, owned, budget_ms, started))
@@ -415,6 +417,7 @@ class PostgresUnitOfWork:
                 _observe_return(held)
             self._remaining_ms(deadline)  # the queue and the checkout may have used it up
             marker = self._begin(session, held, deadline, read_only=read_only)
+            self._remaining_ms(deadline)  # the marker and read-only statements may have used it up: no body after expiry
             transaction = Transaction(session)
             value = work(transaction)
             transaction._raise_if_failed()
@@ -445,7 +448,7 @@ class PostgresUnitOfWork:
         """Whole milliseconds left, or ``None`` without a budget. Less than the floor refuses the call."""
         if deadline is None:
             return None
-        remaining = (deadline - time.monotonic_ns()) // _NS_PER_MS
+        remaining = (deadline - self._clock_ns()) // _NS_PER_MS
         if remaining < self._budget_floor_ms:
             logger.error("uow_budget_refused")
             raise DependencyUnavailable()
