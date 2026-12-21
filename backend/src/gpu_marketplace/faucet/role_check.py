@@ -18,6 +18,10 @@ from gpu_marketplace.common.chain_values import require, require_bytes, require_
 MINTER_ROLE = "FAUCET_MINTER_ROLE"
 ADMIN_ROLE = "DEFAULT_ADMIN_ROLE"
 
+# The other lane-holding service roles of the pinned deployment (c-abi ROLES_DEPLOYMENT.md; the relay binding holds one
+# holder and one lane for every SignerRole, FAUCET_MINTER being the faucet's own). QUOTE_SIGNER and PAUSER hold no lane.
+REQUIRED_OTHER_ROLES = frozenset({"REGISTRAR", "BINDER", "SETTLEMENT", "ANCHOR_PUBLISHER"})
+
 
 class RoleCheckFailure(StrEnum):
     NOT_DISTINCT = "NOT_DISTINCT"  # decided from the expectation alone, before any read
@@ -44,7 +48,9 @@ class RoleChainReader(Protocol):
 
 @dataclass(frozen=True)
 class RoleExpectation:
-    """What the pinned manifest says. ``other_signers`` maps each other service role to ``(holder, lane)``;
+    """What the pinned manifest says. ``other_signers`` maps each other service role to ``(holder, lane)`` and must name
+    exactly ``REQUIRED_OTHER_ROLES``: an empty or incomplete mapping is refused here, so the distinctness and exclusivity
+    checks can never pass over a role that was left out;
     ``incompatible_roles`` lists ``(contract, role)`` pairs the faucet signer must never hold (never empty)."""
 
     chain_id: int
@@ -66,6 +72,7 @@ class RoleExpectation:
         require_bytes(self.faucet_signer, 20, "faucet_signer", nonzero=True)
         require(type(self.faucet_lane) is str and bool(self.faucet_lane), "faucet_lane")
         require(isinstance(self.other_signers, Mapping), "other_signers")
+        require(set(self.other_signers) == REQUIRED_OTHER_ROLES, "other_signers")
         for holder, lane in self.other_signers.values():
             require_bytes(holder, 20, "other_signers", nonzero=True)
             require(type(lane) is str and bool(lane), "other_signers")
