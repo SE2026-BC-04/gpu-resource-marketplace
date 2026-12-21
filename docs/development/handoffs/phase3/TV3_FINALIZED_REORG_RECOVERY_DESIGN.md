@@ -2,14 +2,47 @@
 
 agent-assisted, not a human review.
 
-Status: DESIGN ONLY; proposed recovery/dependency mutations are not implemented. This document changes no code,
-fixture, migration, grant, ACL, manifest, parameter or activation. Existing detection T1/T2 has author evidence below.
+Status: architecture and earlier T1/T2 evidence are documented; no recovery mutation is authorized. The TV1 direction
+`DEC-P3-FINALIZED-REORG-G3-DIRECTION-01` authorizes only the named code-only slices described in section 0 below,
+conditional on approved contracts and existing privileges. This document changes no migration, grant, ACL, manifest,
+parameter or activation. Existing detection T1/T2 has author evidence below.
 Delivery C-ACC (legacy C05C). Original base a49fad0b; updated 2026-12-21 against local
 83af87ba56b7585cc9d5da356a3f1e2ce03c0307 / tree 66b24f899a286980d8c7ca1087e98fd0600db97d.
 Authority source paths below are unchanged versus live #338 bcfeb3b8ed646fa16a2e0a24db8008e328f4e809 /
 tree 1cf871f7728f0cb6234d05958385cf38d06b34ad. Corrections read:
 [TV3 7917270526](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7917270526),
 [TV5 7917596786](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7917596786).
+
+## 0. Decision overlay and implementation boundary (2026-12-22)
+
+The supplied TV1 direction authorizes TV3 to implement code-only R-A2 gates 2–4, a read-only R-B reconciler/report,
+and scoped dependency guards where approved contracts and existing privileges suffice. This supersedes the earlier
+blanket “proposal only” wording in §6 for those explicitly named code slices. It does not authorize all of G3, a
+schema/ACL change, recovery apply, epoch persistence, reset/unquarantine, action reopening, refund/reversal, T10
+successor apply, or production activation. TV2 owns SQL/ACL G3-1/G3-2, resolver P2 and shared fence/lock ordering;
+TV5 owns runtime composition, stream startup, drain and in-flight send reconciliation. TV1 retains design and
+acceptance decisions.
+
+The permission is conditional on real canonical contracts and existing approved database privileges. The current
+source inspected on the local #338 candidate does not provide a complete affected-inventory reader or a typed
+canonical-finality proof port for an R-B report. Relay `authorize_send` queries quarantine only for the action's own
+`(chain_id, target_contract, deployment_id)`; settlement checks only the intent's stored stream. Neither path receives
+a validated per-contract dependency set from the manifest, and no reviewed multi-stream fence/lock contract or proof
+that existing roles may read all required checkpoints is present here. A Python-only helper cannot close those DB races
+or replace G3-2. Therefore R-B implementation and multi-stream NV14 guards are **authorized in principle but blocked at
+the exact source/privilege seam** until TV2 supplies the read/pin/lock contract and TV5 supplies validated stream
+identities. Do not fabricate a deployment pin or infer a shared `deployment_id`.
+
+R-A2 code that only expresses established pure predicates may proceed once it consumes actual validated
+`DeploymentKey` values; no new persistence or business mutation is allowed. R-B evidence still requires a complete
+affected inventory, canonical finalized proof tied to exact stream/generation/manifest, MATCH/MISMATCH/UNKNOWN,
+sticky quarantine/fail-closed unknown, canonical deterministic report bytes and hashes, and conservation at one
+verified block. Native T3–T5 are NOT_RUN until those contracts are available. T6–T9 needing transactional dependency
+fences are BLOCKED/NOT_RUN; T7 additionally waits for TV2 G3-2. Existing T1/T2 evidence is reused with its single-node
+limitations and is not reclassified as production reorg proof.
+
+No recovery or dependency implementation is accepted by this addendum. It records the authorization boundary and
+the exact missing contract for subsequent review.
 Owner decision: DEC-P3-TV3-CUSTODY-SBOM-READER-04, section "FINALIZED_REORG / orphaned fund"
 (PR 338, comment 7915193004). TV3 leads this design; TV2 owns DB transactional invariants; TV5 owns runtime drain/ops.
 
