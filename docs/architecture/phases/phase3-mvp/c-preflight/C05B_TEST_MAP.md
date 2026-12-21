@@ -61,14 +61,25 @@ calldata sent again is refused (`ClaimAlreadyMinted` or `ActionIdUsed`). It does
 | INV-17 | `JobEscrowSignerTest`, `invariant_retired_signers_stay_retired` |
 | Wallet proof and anchor commitment vectors (off chain) | `backend/tests/chain_accounts/test_siwe_v1.py`, `backend/tests/anchoring/test_commitment_v1.py` |
 
+## Added: relay validator and signer boundary (Python)
+
+Command: `pytest backend/tests/test_relay_signed_tx_negative_matrix.py backend/tests/test_relay_signer_boundary.py`.
+
+| Obligation | Test |
+|---|---|
+| Signed-transaction negatives of `signed-tx-vectors/negative_cases.json`: 302 of 313 against the relay validator, each refused for the mutated property; 7 and 4 are listed under NOT_RUN | `test_relay_signed_tx_negative_matrix.py` |
+| A signer replaced in the manifest cannot open, resend or fee-bump; a new lane does not adopt the old lane attempt; another key, role or lane is refused | `test_relay_signer_boundary.py` |
+| Unrecognized send answer or consumed nonce after an unknown send: no new signature, no outcome recorded | `test_relay_signer_boundary.py` |
+| Output of the Python settle builder accepted by `settle` (earlier recorded run, not repeated) | `test_builders_anvil_native.py` `test_07_settle_from_the_settlement_lane_conserves_the_deposit` |
+
 ## NOT_RUN
 
 | Case | Missing prerequisite |
 |---|---|
-| Signed-transaction negatives N-01..N-23 of PR #294 against a validator | a run of the #294 cases (now on main) against the manifest-bound relay validator (Agent B); none is included here |
+| N-20 and the gas or fee part of N-22: the 7 vectors marked `NOT_RUN` | approved fee parameters (`PENDING_PARAMS`) |
+| N-23 `obligationId` swap for BIND, SETTLE and PUBLISH (PV-006..PV-009, 4 vectors): the pure validator accepts it, because it takes an obligation readback only for mint and provider kinds | a composition-level check, or a decision that the stored action is the authority for these kinds (relay owner) |
 | Wallet binding identity against the registry payee | integrated C-WALLET and provider registration |
 | Quote composed from price, snapshot and the API quote signer | D-QUOTE and custody integration |
-| Output of the Python settle builder fed to `settle` | the calldata layout of PV-007 and PV-008 is run above; no run feeds the builder's own output across languages |
 | Anchor commitment from canonical custody to `publish` | the custody and publisher path (the `publish` calldata of PV-009 is run above) |
 | Finality, reorg, unknown outcome and readback; Anvil, relay and indexer integration | relay, indexer and database integration; no Anvil run in this change |
 | Drain order steps 1, 3, 6 and 7: stopping quote issuance, finality of bindings, keeping lanes until reconciled, proof before retiring | off-chain quote issuer, relay, indexer and operations |
