@@ -29,6 +29,10 @@
   "third_party_versions_equal_frontend_lock": true
  },
  "evidence_manifest_sha256": "c289d0dbde38d859336e6ed43ffcbe4b844f281e34ebc3f5d7c73b506679c3d9",
+ "hash_kinds": {
+  "git_blob": "SHA-256 of the committed Git blob at HEAD, independent of checkout line endings (lock_sbom_git_blob_sha256)",
+  "raw_external_artifact": "SHA-256 of the bytes as received, never normalized (raw_artifacts_verified_against_manifest, evidence_manifest_sha256, image_cdx_sha256)"
+ },
  "image_config_digests_in_trivy_csv": {
   "backend": "sha256:d68274a597d4aeb4da24bcb5a743e3cfc880a8da573a362a8befd8d531628dbe",
   "frontend": "sha256:6af25bdfc092c08acd28715a4b3441b6002453daa417396a38de16de58014e68",
@@ -1664,7 +1668,7 @@
      "version": "0.54.0"
     }
    ],
-   "lock_sbom_sha256": "0fc700b846ed8cbc9771da2cb07a49516a306c858afe8ae6c58c4ddfd2bb5a56"
+   "lock_sbom_git_blob_sha256": "a70c1bb30c21877fbb095588792ace08a9b11abc0fef41d399c294d9092be261"
   },
   "frontend": {
    "counts": {
@@ -3591,7 +3595,7 @@
      "version": "0.28.0"
     }
    ],
-   "lock_sbom_sha256": "82aaa52ae21f524c17164f78e2deb043d29963e33e9f5d7a961052a117f5899f"
+   "lock_sbom_git_blob_sha256": "33171450d70df7d1a7640c4d5c8b5393114554322854099164d3124bfd93db2d"
   },
   "simulator": {
    "counts": {
@@ -4897,7 +4901,7 @@
      "version": "0.54.0"
     }
    ],
-   "lock_sbom_sha256": "e84484498e5f0197cfa8aceb130a07899139abf1586a9a3122b527330f4fe0d4"
+   "lock_sbom_git_blob_sha256": "b64a56465940ba8552bf0d1f4d42cb631161ba4e2047c26fd01d7dace8838561"
   }
  },
  "raw_artifacts_verified_against_manifest": {
@@ -4937,7 +4941,7 @@
    "sha256": "7c99d1e02fdf5a88fc1ade43e9258e102dec301ad398d8d899827b354ed7e5fa"
   }
  },
- "schema": "tv3-image-reconciliation-d31-v1",
+ "schema": "tv3-image-reconciliation-d31-v2",
  "scope": "component and package inventory reconciliation only; not a legal, license, exploitability, waiver or release conclusion",
  "tools": {
   "syft": "1.58.0",

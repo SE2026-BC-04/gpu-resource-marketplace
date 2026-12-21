@@ -3,6 +3,7 @@ frontend module mapping check, and the vulnerability delta against the 846 triag
 
 Inputs are TV5's raw artifacts (kept outside Git): <artifacts>/evidence-manifest.json, *.image.cdx.json,
 frontend-module-to-package-d31.json, trivy-vulnerability-inventory-d31.csv. The raw files are not rewritten and not copied.
+Lock SBOM hashes are the committed Git blob bytes (HEAD), not the working copy; the lock files must be committed.
 Usage: python -I reconcile_d31.py <artifacts_dir> <sbom_dir> <out_dir>
 Outputs (LF, UTF-8, sorted, deterministic): IMAGE_RECONCILIATION_D31.json, TV3_VULNERABILITY_DELTA_D31.csv.
 Nothing here is a legal, license, exploitability, waiver or release conclusion.
@@ -18,10 +19,13 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 ART, SBOM, OUT = (Path(a) for a in sys.argv[1:4])
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from blobhash import committed_blob_sha256  # noqa: E402
 IMAGES = ("backend", "frontend", "simulator")
 
 
 def sha(path):
+    """Raw bytes of an external artifact or of a file this script just wrote; never normalized."""
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
@@ -130,7 +134,7 @@ for img in IMAGES:
     result[img] = {
         "image_cdx_sha256": verified[f"{img}.image.cdx.json"]["sha256"],
         "image_config_digest_per_manifest": manifest["image_transport"]["images"][img]["ci_config_digest"],
-        "lock_sbom_sha256": sha(SBOM / f"{img}.lock.cdx.json"),
+        "lock_sbom_git_blob_sha256": committed_blob_sha256(SBOM / f"{img}.lock.cdx.json"),
         "counts": dict(sorted(counts.items())),
         "lock_components": lock_rows,
         "image_components": classified,
@@ -187,7 +191,8 @@ w.writerows(rows)
 
 raw_rows = Counter(r["image"].split("/")[-1].split(":")[0] for r in new)
 doc = {
-    "schema": "tv3-image-reconciliation-d31-v1",
+    "schema": "tv3-image-reconciliation-d31-v2",
+    "hash_kinds": {"raw_external_artifact": "SHA-256 of the bytes as received, never normalized (raw_artifacts_verified_against_manifest, evidence_manifest_sha256, image_cdx_sha256)", "git_blob": "SHA-256 of the committed Git blob at HEAD, independent of checkout line endings (lock_sbom_git_blob_sha256)"},
     "scope": "component and package inventory reconciliation only; not a legal, license, exploitability, waiver or release conclusion",
     "binding": {k: manifest["candidate"][k] for k in ("source_head", "source_tree", "ci_run", "tested_synthetic_merge", "tested_tree", "base", "ci_status_at_capture")},
     "tools": manifest["tools"]["scanners"] and {"syft": manifest["tools"]["syft"], "trivy": manifest["tools"]["trivy"]},
