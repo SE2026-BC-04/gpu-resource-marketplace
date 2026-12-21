@@ -50,6 +50,8 @@ DIGEST = "sha256:" + "a" * 64
 @pytest.fixture
 def at_parent(owner: Engine, logins: Logins, alembic_config: Config) -> Engine:  # noqa: F811
     command.upgrade(alembic_config, PARENT)
+    # A schema reset does not undo a database privilege: drop what an earlier run of this revision left behind.
+    run(owner, f'REVOKE CONNECT ON DATABASE "{owner.url.database}" FROM {READER}')
     return owner
 
 
