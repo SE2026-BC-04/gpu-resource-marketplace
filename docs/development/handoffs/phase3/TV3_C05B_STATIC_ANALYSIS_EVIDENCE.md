@@ -320,5 +320,5 @@ is not covered by any row.
 ### 7.6 Committed offline report
 
 `contracts/tools/static-analysis/reports/cacc-slither-v1.json` is unchanged by this commit and by `d92cd844`. It still
-shows the pre-disposition scan (`gate.passed` false, 11 unresolved). It is not regenerated and not edited here; the
+shows the pre-disposition scan (`gate.passed` false, 11 unresolved). It is neither rebuilt nor edited here; the
 wrapper applies the dispositions at run time.
