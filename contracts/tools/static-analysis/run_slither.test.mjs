@@ -428,10 +428,62 @@ test("shipped config: all detectors, no exclusion, no path filter, no severity e
   assert.ok(!("triage_mode" in config) && !("baseline" in config), "no triage/baseline key");
 });
 
-test("shipped dispositions: empty, so no finding is waived", () => {
-  const shipped = JSON.parse(readFileSync(join(HERE, "dispositions.json"), "utf8"));
+// DEC-P3-CACC-DISPOSITION-03 D1 (TV1, PR 338 comment 7905572099): exactly eleven approved finding identities.
+const APPROVED_IDS = [
+  "96bc681857a2ede56839ee55549a044b700072252180e981b0ecf62cf079293f",
+  "cb31e5c02549cc32f4545b03e02378382fdd3b60ba8def41bb31d0a2892de618",
+  "321d1fef2c65c414ce9e32cb9ca06c928081468c8933fabce1bcc04e4c7b370d",
+  "46101a439a6ca4b477925b21e196352ac107c065eb02d78b99627af63f68cecd",
+  "6531447186da49c2c9cc56c9a15cd0be691dd1fb1816f73202712f99b6a61167",
+  "684a24495ce698fd6c27846d3fda6a1e1ad15b20dce1039f86c14d55326366df",
+  "7a163fd49492e563becb7693a0f13bfb295c6b635f15c5c7084bbda666027c60",
+  "b635b99497ad5edd9e835a8fc9e828a18047ffdcb71b57ffda992cca0ae9fea8",
+  "d92beaa20741db07d76a2539a33a5a8e9e783c16af88df8f03acb484a2ca30b7",
+  "df415df764da49062ba6548e91cfb4dbda97c89506870402a02f7c6ccac9e9c2",
+  "3e21bbc49957da86de9174ff7938f28694f051eb8f5f0769d249e7712176df74",
+];
+const shippedDispositions = () => JSON.parse(readFileSync(join(HERE, "dispositions.json"), "utf8"));
+
+test("shipped dispositions: exactly the eleven approved full finding ids, each with a complete record", () => {
+  const shipped = shippedDispositions();
   assert.equal(shipped.ruleset, "CACC-SLITHER-V1");
-  assert.deepEqual(shipped.dispositions, []);
+  const rows = shipped.dispositions;
+  assert.deepEqual(rows.map((r) => r.id).sort(), [...APPROVED_IDS].sort());
+  for (const r of rows) {
+    assert.match(r.id, /^[0-9a-f]{64}$/);
+    assert.equal(r.decision, "FALSE_POSITIVE");
+    for (const k of ["check", "rationale", "independent_evidence", "independent_reviewer", "approved_by", "approval_ref"]) {
+      assert.equal(typeof r[k], "string", `${r.id} ${k}`);
+      assert.notEqual(r[k].trim(), "", `${r.id} ${k}`);
+    }
+    assert.match(r.approval_ref, /issuecomment-7905572099$/);
+    assert.ok(Array.isArray(r.locations) && r.locations.length > 0, r.id);
+    assert.ok(r.impact === "High" || r.impact === "Medium", r.id);
+  }
+});
+
+test("shipped dispositions: no blanket entry, one row per reviewed finding and detector", () => {
+  const rows = shippedDispositions().dispositions;
+  const by = (check) => rows.filter((r) => r.check === check).length;
+  assert.equal(by("incorrect-exp"), 1);
+  assert.equal(by("unused-return"), 1);
+  assert.equal(by("divide-before-multiply"), 9);
+  assert.equal(rows.length, 11);
+});
+
+test("shipped dispositions: an approved id under another detector, or a new id, stays unresolved", () => {
+  const rows = shippedDispositions().dispositions;
+  const drifted = finding(rows[0].id, "reentrancy-eth", "High", "src/X.sol");
+  const brandNew = finding("f".repeat(64), rows[0].check, "Medium", "src/X.sol");
+  const verdict = evaluate(report(drifted, brandNew), { root: "", dispositions: rows });
+  assert.equal(verdict.passed, false);
+  assert.equal(verdict.unresolved.length, 2);
+});
+
+test("shipped dispositions: the committed offline scan holds exactly the approved High/Medium identities", () => {
+  const rep = JSON.parse(readFileSync(join(HERE, "reports", "cacc-slither-v1.json"), "utf8"));
+  const blocking = rep.findings.filter((f) => f.impact === "High" || f.impact === "Medium").map((f) => f.id);
+  assert.deepEqual(blocking.sort(), [...APPROVED_IDS].sort());
 });
 
 test("tool lock: every package is pinned with sha256 hashes and only three carry a platform marker", () => {
