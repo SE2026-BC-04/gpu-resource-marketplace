@@ -127,6 +127,39 @@ Re-run the validator over the new chain state (it recomputes role events with `h
 EIP-712 separator); confirm no unexpected holder; keep the transaction hashes with the TV1 record; discard any key that was
 retired. A pass of the validator for a disposable chain is not evidence for a real one.
 
+### 4.6 Rehearsal result (disposable Anvil 1.10.1, chain 31337)
+
+Rehearsed by `backend/tests/test_custody_rotation_anvil_native.py` (10 test items, 8 cases) against the real
+`ComputeToken`, `GPURegistry`, `JobEscrow` and `ResultAnchor` artifacts, as required by DEC-P3-TV3-CUSTODY-SBOM-READER-04 D3
+items 7 and 8. This is a rehearsal, not a real chain operation: no public chain, no real key, no release manifest, no
+production parameter. Each step is followed by a read-back (`hasRole`, state, balances) and each refusal is checked with the
+contract's own custom error, on a dry run and as a mined transaction.
+
+- 4.1 BINDER and SETTLEMENT planned rotation: drain (latest and pending nonce equal), grant, `hasRole`, switch, revoke, `hasRole`.
+  The new key signs only after the switch, the old key signs nothing after it, and its next call is refused with
+  `AccessControlUnauthorizedAccount`. Funds are conserved. PASS.
+- 4.2 QUOTE_SIGNER rotation to a fresh address: the old signer's quote is refused (`InvalidQuoteSignature`) after the revoke, the
+  new signer's quote is accepted, a quote funded earlier is unaffected, `isRetiredQuoteSigner(old)` is true. The test helper
+  refuses a retired or current holder as a candidate before any transaction; a re-grant is only attempted as a negative
+  control and the contract refuses it with `QuoteSignerRetired`. PASS.
+- 4.3 Compromise: the key is revoked first with no replacement existing, the lane has no holder and the old key is refused
+  (BINDER, SETTLEMENT and QUOTE_SIGNER each). `pauseFunding` blocks `fund` and `bind` (`FundingIsPaused`); `settle` and
+  `reclaimExpired` keep working while paused. `resumeFunding` is admin only. PASS.
+- PAUSER is pause-only: refused for bind, settle, grant, revoke, admin transfer, resume and another payer's reclaim; a repeat pause is
+  an idempotent no-op. PASS.
+- 4.4 ADMIN transfer on all four contracts: begin, pending state read back on each, accept at the schedule refused
+  (`AccessControlEnforcedDefaultAdminDelay`), accept by a stranger refused, accept after the delay on each, old admin refused
+  afterwards, service roles unchanged. A mixed state (partial begin, or two contracts accepted and two pending) is refused by the
+  test's check function as fail-closed. PASS.
+
+What is simulated: governance is ONE impersonated address, not the 2-of-3 multisig; the admin-transfer delay is 1 second moved
+with `evm_setNextBlockTimestamp` and `evm_increaseTime`, not the proposed 48 hours; one node, automine; keys are random
+in-memory test keys. The 4.1 pause-first step was not used because the drain check models the quiet lane.
+
+Stays NOT_RUN: real 2-of-3 multisig and its quorum, the real delay, real key generation, storage, backup and access control
+(custody), a real or public chain, the backend nonce lane that owns the drain in production, and any production parameter
+(`PENDING_PARAMS` stays pending).
+
 ## 5. Notes tied to this repository
 
 - The role matrix of the manifest (`MANIFEST_SEMANTICS.md` section 3.1) is the schema authority; this note only adds the
