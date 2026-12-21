@@ -44,7 +44,14 @@ from gpu_marketplace.chain_accounts.ports import (
     claim_request_fingerprint,
 )
 from gpu_marketplace.chain_relay.ports import EnqueueResult, NewAction
-from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey, require, require_int
+from gpu_marketplace.common.chain_values import (
+    MAX_UINT256,
+    CommitOutcomeUnknown,
+    DeploymentKey,
+    require,
+    require_bytes,
+    require_int,
+)
 from gpu_marketplace.repositories.chain_relay import enqueue_action
 from gpu_marketplace.repositories.unit_of_work import (
     Abandon,
@@ -105,6 +112,40 @@ class NotVerified(StrEnum):
     UNAVAILABLE = "UNAVAILABLE"  # the read failed or the inputs were malformed: indeterminate, never verified
 
 
+MAX_RESERVED_PAGE = 500
+_CURSOR_BYTES = 8 + 32  # claim_epoch (unsigned big endian), claim_id; the port allows 64
+
+
+@dataclass(frozen=True)
+class ReservedClaim:
+    """One claim that was ``RESERVED`` when its page was read, with the version a finish must pass."""
+
+    claim_id: bytes
+    version: int
+    expires_at: int
+
+
+@dataclass(frozen=True)
+class ReservedPage:
+    """Rows of one page. ``next_cursor`` is ``None`` exactly when no further ``RESERVED`` claim followed the page."""
+
+    items: tuple[ReservedClaim, ...]
+    next_cursor: bytes | None
+
+
+def encode_reserved_cursor(claim_epoch: int, claim_id: bytes) -> bytes:
+    require_int(claim_epoch, "cursor")
+    require_bytes(claim_id, 32, "cursor")
+    return claim_epoch.to_bytes(8, "big") + claim_id
+
+
+def decode_reserved_cursor(cursor: bytes) -> tuple[int, bytes]:
+    require_bytes(cursor, _CURSOR_BYTES, "cursor")
+    epoch = int.from_bytes(cursor[:8], "big")
+    require_int(epoch, "cursor")
+    return epoch, cursor[8:]
+
+
 def _lock(tx: Transaction, name: str) -> None:
     tx.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:name, 0))"), {"name": name})
 
@@ -157,7 +198,9 @@ class PostgresFaucetStore:
     Manager login: build one instance per login."""
 
     def __init__(self, unit_of_work: PostgresUnitOfWork, rule: EligibilityRule, mint_amount: int) -> None:
-        require_int(mint_amount, "mint_amount", minimum=1)
+        # Token base units are uint256, as ``FaucetLimits.amount`` and ``ck_faucet_claims_values`` say; the BIGINT
+        # default of ``require_int`` would refuse a real mint of 100 * 10**18.
+        require_int(mint_amount, "mint_amount", minimum=1, maximum=MAX_UINT256)
         self._unit = unit_of_work
         self._rule = rule
         self._mint_amount = mint_amount
@@ -357,6 +400,48 @@ class PostgresFaucetStore:
         if row.state != ClaimStatus.RESERVED.value:
             return NotVerified.NOT_RESERVED
         return VerifiedReservation(obligation_id, action_id, deployment)
+
+    def read_reserved_page(self, deployment: DeploymentKey, after: bytes | None, limit: int) -> ReservedPage:
+        """The read behind the faucet finish sweep's discovery port: at most ``limit`` ``RESERVED`` claims of one
+        pinned deployment after the opaque cursor ``after`` (``None`` = from the start), ordered by
+        ``(claim_epoch, claim_id)``. One short read-only statement: no advisory lock, no row lock, nothing held after
+        it returns, and the unit of work's own statement and lock timeouts bound it. Each claim that stays ``RESERVED``
+        appears exactly once per traversal because the cursor is a keyset on that order, never an offset. A claim
+        that leaves ``RESERVED`` between pages is simply not listed again. This is a keyset walk, not a snapshot: a
+        claim reserved during the walk is listed in it only when its key sorts after the cursor, and otherwise the next
+        traversal finds it. The version is read in the same statement, so a finish with it either matches or
+        raises :class:`ClaimVersionStale`. Raises :class:`FaucetStoreUnavailable` when the database cannot answer and
+        ``ChainValueError`` for a malformed cursor, limit or deployment."""
+        require(isinstance(deployment, DeploymentKey), "deployment")
+        require_int(limit, "limit", minimum=1, maximum=MAX_RESERVED_PAGE)
+        position = None if after is None else decode_reserved_cursor(after)
+
+        def body(tx: Transaction) -> list[Any]:
+            seek = " AND (claim_epoch, claim_id) > (:epoch, :claim)" if position is not None else ""
+            parameters: dict[str, Any] = {
+                "chain": deployment.chain_id,
+                "contract": deployment.contract,
+                "deployment": deployment.deployment_id,
+                "more": limit + 1,
+            }
+            if position is not None:
+                parameters |= {"epoch": position[0], "claim": position[1]}
+            return list(
+                tx.execute(
+                    text(
+                        "SELECT claim_id, version, expires_at, claim_epoch FROM faucet_claims"
+                        " WHERE chain_id = :chain AND token_contract = :contract AND deployment_id = :deployment"
+                        f" AND state = 'RESERVED'{seek} ORDER BY claim_epoch, claim_id LIMIT :more"
+                    ),
+                    parameters,
+                )
+            )
+
+        found = self._read(body)
+        page = found[:limit]
+        items = tuple(ReservedClaim(bytes(row.claim_id), row.version, row.expires_at) for row in page)
+        cursor = encode_reserved_cursor(page[-1].claim_epoch, bytes(page[-1].claim_id)) if len(found) > limit else None
+        return ReservedPage(items, cursor)
 
     def finish_claim(self, claim_id: bytes, expected_version: int) -> FinishResult:
         """The one write that leaves ``RESERVED``. ``MINTED`` only for a ``SUCCEEDED`` action, ``RELEASED`` only for a
