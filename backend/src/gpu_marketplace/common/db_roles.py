@@ -178,9 +178,8 @@ def _definitions(names: RoleNames) -> tuple[tuple[str, bool, set[str], set[str] 
         (names.relay_group, False, set(), {names.relay_login}),
         (names.relay_login, True, {names.relay_group}, set()),
         (names.admission_owner, False, set(), set()),
-        # The inert NOLOGIN group of the protected evidence reader (0031). Members are not judged here: an operator's
-        # login membership is a separately approved step. Migration 0031 and readiness pin that it has none today.
-        (names.evidence_reader, False, set(), None),
+        # The inert NOLOGIN group of the protected evidence reader (0031): no member, ever, until a separately approved step.
+        (names.evidence_reader, False, set(), set()),
     )
 
 

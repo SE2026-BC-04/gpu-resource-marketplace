@@ -24,6 +24,7 @@ from sqlalchemy.exc import DBAPIError
 
 from dispute_pg_support import Disputable, blocked_on_lock, insert_open_dispute, seed_job, wait_for
 from gpu_marketplace.common import rollout_readiness as readiness
+from gpu_marketplace.common.db_roles import role_definition_problems
 from gpu_marketplace.common.rollout_readiness import ProblemCode
 from test_rollout_readiness_postgres import (  # noqa: F401 - owner, logins and script are fixtures
     Logins,
@@ -50,7 +51,7 @@ DIGEST = "sha256:" + "a" * 64
 @pytest.fixture
 def at_parent(owner: Engine, logins: Logins, alembic_config: Config) -> Engine:  # noqa: F811
     command.upgrade(alembic_config, PARENT)
-    # A schema reset does not undo a database privilege: drop what an earlier run of this revision left behind.
+    # reset_schema already drops it; kept so this fixture states the approved pre-install state on its own.
     run(owner, f'REVOKE CONNECT ON DATABASE "{owner.url.database}" FROM {READER}')
     return owner
 
@@ -596,3 +597,25 @@ def test_ev07_the_fences_of_two_jobs_are_independent(at_head: Engine) -> None:
     finally:
         release.set()
         holder.join(15)
+
+
+def test_ev05_a_leftover_reader_connect_before_the_upgrade_refuses_it_atomically(
+    at_parent: Engine, alembic_config: Config
+) -> None:
+    database = at_parent.url.database
+    run(at_parent, f'GRANT CONNECT ON DATABASE "{database}" TO {READER}')
+    try:
+        before = catalog_snapshot(at_parent)
+        with pytest.raises(RuntimeError, match="unexpected ACL entry"):
+            command.upgrade(alembic_config, REVISION)
+        assert catalog_snapshot(at_parent) == before  # no column, trigger or grant was created
+    finally:
+        run(at_parent, f'REVOKE CONNECT ON DATABASE "{database}" FROM {READER}')
+
+
+def test_ev05_the_canonical_role_check_reports_a_member_of_the_reader(at_head: Engine) -> None:
+    with at_head.connect() as connection:
+        assert not [problem for problem in role_definition_problems(connection) if READER in problem]
+    with _multi(at_head, f"CREATE ROLE ev_member NOLOGIN; GRANT {READER} TO ev_member", "DROP ROLE IF EXISTS ev_member"):
+        with at_head.connect() as connection:
+            assert [problem for problem in role_definition_problems(connection) if READER in problem]

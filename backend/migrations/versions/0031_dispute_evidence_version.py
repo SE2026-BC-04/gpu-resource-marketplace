@@ -214,15 +214,14 @@ def reader_findings(bind: sa.engine.Connection, script, *, granted: bool) -> lis
     expected = _expected_reader() if granted else set()
     found += keys.effective_findings(bind, [READER], expected) + keys.ownership_findings(bind, [READER])
 
-    # A database-level CONNECT without grant option is always tolerated: a schema reset does not undo it, so a disposable
-    # cluster keeps it after an earlier run, and it is exactly the approved privilege of an inert group.
-    tolerated: set[tuple[str, str, str, bool]] = {("database", "CONNECT", "", False)}
+    # Before 0031 the reader holds no ACL entry at all, CONNECT included: a leftover entry is drift and refuses the upgrade.
+    # Once installed it holds exactly the approved column SELECTs, CONNECT on this database and USAGE on schema public.
     wanted: set[tuple[str, str, str, bool]] = set()
     if granted:
         wanted = {(f"column {table}", privilege, column, False) for privilege, table, column in expected}
         wanted |= {("database", "CONNECT", "", False), ("schema public", "USAGE", "", False)}
     actual = _acl_entries(bind, READER)
-    found += [f"{READER} has an unexpected ACL entry {entry}" for entry in sorted(actual - wanted - tolerated)]
+    found += [f"{READER} has an unexpected ACL entry {entry}" for entry in sorted(actual - wanted)]
     found += [f"{READER} lacks the ACL entry {entry}" for entry in sorted(wanted - actual)]
     return found
 
