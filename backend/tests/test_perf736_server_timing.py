@@ -2,6 +2,23 @@
 import asyncio
 import pytest
 
+
+def test_funded_admission_child_request_is_timed_as_submit():
+    from gpu_marketplace.api.perf736_timing import Perf736TimingMiddleware
+    rows = []
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 201, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+    async def send(message):
+        pass
+    asyncio.run(Perf736TimingMiddleware(app, rows.append)(
+        {"type": "http", "method": "POST", "path": "/api/v1/escrow-intents/11111111-1111-4111-8111-111111111111/admit",
+         "headers": [(b"x-perf736-request-id", b"perf736-SCA-1X-1-1-0-r2"), (b"x-perf736-operation", b"submit")]},
+        None, send))
+    assert len(rows) == 1
+    assert rows[0]["request_id"] == "perf736-SCA-1X-1-1-0-r2"
+    assert rows[0]["operation"] == "submit" and rows[0]["status"] == 201
+
 def test_timing_records_only_valid_benchmark_headers_after_final_response():
     from gpu_marketplace.api.perf736_timing import Perf736TimingMiddleware
     rows=[]
