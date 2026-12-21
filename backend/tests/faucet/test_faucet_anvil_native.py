@@ -4,11 +4,10 @@ Test only. Nothing here is production composition: there is no Manager loop, Ind
 that the finished system will own are played by the test, and each one is named where it is played:
 
 * The chain is a disposable Anvil that this module starts and stops. It deploys the exact ``ComputeToken`` artifact built
-  from ``contracts/src`` with the pinned configuration of ``fixtures/a02a/manifest_fixture_anvil.json``, except the two
-  faucet amounts, which are scaled down by a factor of 100 (same 1:5 ratio): the pinned claim amount of 100e18 does not
-  fit ``PostgresFaucetStore.__init__``, which bounds ``mint_amount`` by BIGINT although the column is ``numeric`` up to
-  uint256. ``test_0`` records that as a strict expected failure; it is a defect of the store, not of this test. Deployer and
-  governance are impersonated, and the FAUCET_MINTER lane key and every other key are random per run, held in memory and
+  from ``contracts/src`` with the pinned configuration of ``fixtures/a02a/manifest_fixture_anvil.json``, including the two
+  pinned faucet amounts (claim 100e18, daily cap 500e18, read from the pin, not scaled). ``PostgresFaucetStore`` bounds
+  ``mint_amount`` by uint256 (the column is ``numeric``), and ``test_0`` checks that it accepts the pinned amount. Deployer
+  and governance are impersonated, and the FAUCET_MINTER lane key and every other key are random per run, held in memory and
   never written anywhere. Anvil funds them (decision D2 of the TV3 handoff: gas is the environment's business).
 * The relay is the real ``Relay`` step over the real ``PostgresRelayStore`` and the real transaction validator. Only the
   signer, the sender and the finalized observation are written here. Anvil has no finality, so its latest block stands
@@ -472,10 +471,9 @@ class Wallets:
 _PINNED_FAUCET = json.loads(PIN.read_text(encoding="utf8"))["config"]["faucet"]
 PINNED_CLAIM_AMOUNT = int(_PINNED_FAUCET["claimAmountBaseUnits"])
 PINNED_DAILY_CAP = int(_PINNED_FAUCET["dailyCapBaseUnits"])
-SCALE = 100
-# The faucet amounts of this run: pinned divided by SCALE (see the module text). Cooldown is the pinned one.
-CLAIM_AMOUNT = PINNED_CLAIM_AMOUNT // SCALE
-DAILY_CAP = PINNED_DAILY_CAP // SCALE
+# The faucet amounts of this run are the pinned ones (see the module text), and so is the cooldown.
+CLAIM_AMOUNT = PINNED_CLAIM_AMOUNT
+DAILY_CAP = PINNED_DAILY_CAP
 LIMITS = FaucetLimits(
     amount=CLAIM_AMOUNT,
     cooldown=timedelta(seconds=_PINNED_FAUCET["backendCooldownSeconds"]),
@@ -743,19 +741,17 @@ def action_count(database: Engine) -> int:
         return c.execute(text("SELECT count(*) FROM chain_actions")).scalar_one()
 
 
-# --- 0. the defect that forces the scaled amounts -------------------------------------------------------------------------
+# --- 0. the pinned amounts ------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=Exception,
-    reason="DEFECT (TV2, repositories/faucet.py PostgresFaucetStore.__init__): mint_amount is bounded by BIGINT "
-    "(9.22e18) but the pinned claim amount is 100e18 and faucet_claims.amount is numeric up to uint256",
-)
 def test_0_the_store_accepts_the_pinned_claim_amount(database: Engine, logins: Logins) -> None:
+    assert (PINNED_CLAIM_AMOUNT, PINNED_DAILY_CAP) == (100 * ETHER, 500 * ETHER)
+    assert (LIMITS.amount, LIMITS.daily_cap) == (PINNED_CLAIM_AMOUNT, PINNED_DAILY_CAP)
     engine = logins.track(create_engine(logins.url(API_LOGIN)))
-    unit_of_work = PostgresUnitOfWork(sessionmaker(engine), identity=API_IDENTITY)
-    PostgresFaucetStore(unit_of_work, decide, PINNED_CLAIM_AMOUNT)
+    unit_of_work = PostgresUnitOfWork(
+        sessionmaker(engine), identity=API_IDENTITY, lock_timeout_ms=15000, statement_timeout_ms=15000
+    )
+    assert PostgresFaucetStore(unit_of_work, decide, PINNED_CLAIM_AMOUNT) is not None
 
 
 # --- 1. happy path -------------------------------------------------------------------------------------------------------
