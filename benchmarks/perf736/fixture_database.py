@@ -9,6 +9,10 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+import hashlib
+import json
+from datetime import timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -43,6 +47,90 @@ _MAX_QUEUED_JOBS = 3_000
 
 class FixtureDatabaseError(RuntimeError):
     """Redacted error for a refused or uncertain disposable fixture operation."""
+
+
+def _validate_fixture_inventory(
+    plan: Mapping[str, Any],
+    planned_row_counts: Mapping[str, int],
+    total_row_counts: Mapping[str, int],
+    listing_rows: Sequence[Mapping[str, Any]],
+) -> None:
+    """Refuse snapshots with unplanned rows or mutated baseline Listing state."""
+    counts = plan["counts"]
+    expected = {
+        "users": counts["clients"] + counts["admins"] + counts["workers"],
+        "workers": counts["workers"],
+        "listings": counts["listings"],
+        "jobs": counts["terminal_jobs"] + counts["queued_jobs"],
+        "attempts": counts["terminal_jobs"],
+        "allocations": counts["terminal_jobs"],
+        "outbox": counts["terminal_jobs"],
+        "references": counts["terminal_jobs"],
+        "inbox": counts["terminal_jobs"],
+        "signed_results": counts["terminal_jobs"],
+        "contributions": counts["terminal_jobs"],
+        "reputation_aggregates": counts["workers"],
+    }
+    if dict(planned_row_counts) != expected:
+        raise FixtureDatabaseError("materialized fixture graph is incomplete or inconsistent")
+    if dict(total_row_counts) != expected:
+        raise FixtureDatabaseError("database contains rows outside the approved disposable fixture")
+
+    expected_listings = {
+        item["id"]: (
+            item["worker_id"],
+            "PERF736-DISPOSABLE",
+            16,
+            item["total_gpu_count"],
+            0,
+            item["status"],
+            Decimal(item["mock_price_per_hour"]),
+        )
+        for item in plan["listings"]
+    }
+    observed_listings = {
+        row["listing_id"]: (
+            row["worker_id"],
+            row["gpu_model"],
+            row["vram_gb"],
+            row["total_gpu_count"],
+            row["allocated_gpu_count"],
+            row["status"],
+            Decimal(row["mock_price_per_hour"]),
+        )
+        for row in listing_rows
+    }
+    if observed_listings != expected_listings:
+        raise FixtureDatabaseError("fixture Listing state differs from the approved clean plan")
+
+
+def database_identity_from_connection(connection) -> dict[str, str]:  # noqa: ANN001
+    """Return secret-free identity for one local PostgreSQL database instance."""
+    try:
+        database, address, port, oid, started = connection.execute(text(
+            "SELECT current_database(), inet_server_addr()::text, inet_server_port(), "
+            "(SELECT oid::text FROM pg_database WHERE datname=current_database()), "
+            "pg_postmaster_start_time()"
+        )).one()
+        if not all((database, address, port, oid, started)):
+            raise ValueError
+        lineage = {
+            "database_name": str(database),
+            "database_oid": str(oid),
+        }
+        instance = {
+            **lineage,
+            "postmaster_started_at": started.astimezone(timezone.utc).isoformat(),
+        }
+        canonical_lineage = json.dumps(lineage, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        canonical = json.dumps(instance, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return {
+            "database_name": instance["database_name"],
+            "server_instance_sha256": hashlib.sha256(canonical).hexdigest(),
+            "database_lineage_sha256": hashlib.sha256(canonical_lineage).hexdigest(),
+        }
+    except Exception:
+        raise FixtureDatabaseError("could not verify the live PostgreSQL database identity") from None
 
 
 def create_fixture_engine(database_url: str) -> tuple[URL, Engine]:
@@ -324,6 +412,7 @@ def capture_fixture_snapshot(engine: Engine, plan: Mapping[str, Any]) -> dict[st
     plan_job_ids = [UUID(item["id"]) for item in (*plan["terminal_jobs"], *plan["queued_jobs"])]
     try:
         with engine.connect() as connection:
+            database_identity = database_identity_from_connection(connection)
             outcomes = dict(connection.execute(text(
                 "SELECT status || ':' || coalesce(failure_reason, 'NONE'), count(*) FROM public.jobs "
                 "WHERE id=ANY(:ids) GROUP BY status, failure_reason"
@@ -343,8 +432,10 @@ def capture_fixture_snapshot(engine: Engine, plan: Mapping[str, Any]) -> dict[st
                 "reputation_aggregates": ("worker_reputation_aggregates", "worker_id", [UUID(item["id"]) for item in plan["workers"]]),
             }
             row_counts = {}
+            total_row_counts = {}
             for name, (table, column, values) in table_queries.items():
                 row_counts[name] = connection.execute(text(f"SELECT count(*) FROM public.{table} WHERE {column}=ANY(:ids)"), {"ids": values}).scalar_one()
+                total_row_counts[name] = connection.execute(text(f"SELECT count(*) FROM public.{table}")).scalar_one()
             refs = [dict(row) for row in connection.execute(text(
                 "SELECT j.id::text AS job_id, j.client_id::text AS client_id, j.worker_id::text AS worker_id, "
                 "j.listing_id::text AS listing_id, j.status, j.failure_reason, r.seed_value, r.algorithm_version, "
@@ -427,20 +518,12 @@ def capture_fixture_snapshot(engine: Engine, plan: Mapping[str, Any]) -> dict[st
             workload_rows["references"] = refs
     except Exception:
         raise FixtureDatabaseError("fixture snapshot read failed; connection details are redacted") from None
-    counts = plan["counts"]
-    expected_rows = {
-        "users": counts["clients"] + counts["admins"] + counts["workers"],
-        "workers": counts["workers"], "listings": counts["listings"],
-        "jobs": counts["terminal_jobs"] + counts["queued_jobs"],
-        "attempts": counts["terminal_jobs"], "allocations": counts["terminal_jobs"],
-        "outbox": counts["terminal_jobs"], "references": counts["terminal_jobs"],
-        "inbox": counts["terminal_jobs"], "signed_results": counts["terminal_jobs"],
-        "contributions": counts["terminal_jobs"], "reputation_aggregates": counts["workers"],
-    }
-    if row_counts != expected_rows or len(refs) != counts["terminal_jobs"]:
-        raise FixtureDatabaseError("materialized fixture graph is incomplete or inconsistent")
+    if len(refs) != plan["counts"]["terminal_jobs"]:
+        raise FixtureDatabaseError("materialized fixture reference graph is incomplete")
+    _validate_fixture_inventory(plan, row_counts, total_row_counts, workload_rows["listings"])
     summary = normalized_snapshot_summary(
         plan=plan,
+        database_identity=database_identity,
         outcome_counts=outcomes,
         row_counts=row_counts,
         reference_rows=refs,

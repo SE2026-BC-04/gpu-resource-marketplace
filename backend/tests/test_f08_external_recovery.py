@@ -279,11 +279,13 @@ def test_scheduler_requires_one_attested_unresolved_operation(recovery, change):
     assert not starts
 
 
+@pytest.mark.parametrize("stale_root_handler", [False, True])
 @pytest.mark.parametrize("peer", ["idle", "running", "missing_report", "second_failure"])
 def test_trace_links_real_checkout_translation_and_independent_counters(
-    monkeypatch, capsys, peer, tmp_path, recovery
+    monkeypatch, capsys, peer, tmp_path, recovery, stale_root_handler
 ):
     import asyncio
+    import io
     import logging
     import threading
 
@@ -309,11 +311,19 @@ def test_trace_links_real_checkout_translation_and_independent_counters(
     monkeypatch.setattr(JsonFormatter, "format", trace._trace_format)
     monkeypatch.setattr(uow, "_check_out", trace._traced_checkout)
     logger = logging.getLogger(BoundedExecutor.__module__)
-    handler = logging.StreamHandler()
+    trace_stream = io.StringIO()
+    handler = logging.StreamHandler(trace_stream)
     handler.setFormatter(JsonFormatter())
     logger.addHandler(handler)
     supervisor_logger = logging.getLogger(ManagerSupervisor.__module__)
     supervisor_logger.addHandler(handler)
+    root_logger = logging.getLogger()
+    stale_handler = None
+    if stale_root_handler:
+        closed_stream = io.StringIO()
+        closed_stream.close()
+        stale_handler = logging.StreamHandler(closed_stream)
+        root_logger.addHandler(stale_handler)
     monkeypatch.setattr(ManagerSupervisor, "_record_failure", trace._traced_failure)
     monkeypatch.setattr(trace, "_arm", tmp_path / "not-armed")
 
@@ -375,9 +385,11 @@ def test_trace_links_real_checkout_translation_and_independent_counters(
     finally:
         supervisor_logger.removeHandler(handler)
         logger.removeHandler(handler)
+        if stale_handler is not None:
+            root_logger.removeHandler(stale_handler)
         engine.dispose()
     captured = capsys.readouterr()
-    logs = [json.loads(line) for line in captured.err.splitlines()]
+    logs = [json.loads(line) for line in trace_stream.getvalue().splitlines()]
     fatal, = [log for log in logs if log["event"] == "manager_group_fatal"]
     if peer in {"missing_report", "second_failure"}:
         assert "manager_operation_id" not in fatal

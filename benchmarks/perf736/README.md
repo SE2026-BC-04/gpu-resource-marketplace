@@ -39,6 +39,7 @@ node benchmarks/perf736/bind-accounts.mjs `
   --plan=<fixture-plan.json> `
   --actors=<private-native-actor-token-inventory.json> `
   --fixture-sha256=<normalized-database-snapshot-SHA256> `
+  --attestation=<private-clean-api-launch-attestation.json> `
   --output=<new-private-accounts.json>
 ```
 
@@ -46,19 +47,29 @@ Acquire that native token inventory through the actual API, not by creating toke
 
 ```powershell
 uv run --project backend --locked python -m benchmarks.perf736.disposable_api_replicas `
+  --profile=TEST_PROFILE `
   --host=127.0.0.1 `
   --first-port=<explicit-loopback-port> `
   --replica-count=<explicit-bounded-test-only-count> `
-  --startup-timeout-seconds=<explicit-bounded-timeout>
+  --startup-timeout-seconds=<explicit-bounded-timeout> `
+  --plan=<fixture-plan.json> `
+  --snapshot=<native-fixture-snapshot.json> `
+  --fixture-database-url-env=<disposable-owner-url-env-name> `
+  --expected-database=<exact-disposable-database-name> `
+  --expected-role=<fixture-owner-role> `
+  --confirm-database=<same-exact-database-name> `
+  --expected-alembic-revision=<exact-applied-revision> `
+  --attestation-output=<new-private-api-launch-attestation.json>
 ```
 
-This helper starts multiple real API app instances against the same TEST_PROFILE disposable database, inherits the explicit secret environment, varies only loopback ports, requires each `/auth/me` route to challenge an unauthenticated request, and terminates all child processes on shutdown. It exists only to provision authenticated tokens before the 900-second token lifetime; it is not the measured five-service runtime and must not be used to claim application scaling. Start it only after configuring the disposable API database/JWT/cursor secrets, then pass every emitted loopback URL as a repeated `--api-base-url` to the inventory command below. The login concurrency is a separate explicit bounded input shared across those real instances.
+The owner-side preflight compares the live native snapshot with the approved plan and snapshot. Each API child checks its effective `Settings.database_url`, `gpm_api_app` login, local database name, PostgreSQL instance identity and Alembic revision before binding its loopback port. The resulting private receipt names every verified process and the exact DB instance; no production endpoint or extra grant is involved. The helper requires each `/auth/me` route to challenge an unauthenticated request and terminates all child processes on shutdown. It exists only to provision authenticated tokens before the 900-second token lifetime; it is not the measured five-service runtime and must not be used to claim application scaling. Start it only after configuring the disposable API database/JWT/cursor secrets, then pass the emitted receipt and every loopback URL to inventory below. The login concurrency is a separate explicit bounded input shared across those real instances.
 
 ```powershell
 uv run --project backend --locked python -m benchmarks.perf736.actor_token_inventory `
   --profile=TEST_PROFILE `
   --plan=<fixture-plan.json> `
   --snapshot=<native-fixture-snapshot.json> `
+  --attestation=<private-clean-api-launch-attestation.json> `
   --api-base-url=http://127.0.0.1:<first-disposable-api-port> `
   --api-base-url=http://127.0.0.1:<additional-real-api-replica-port> `
   --password-env=<shared-test-password-env-name> `
@@ -84,7 +95,9 @@ The password is not written to the token inventory. Every planned Client, active
 
 These reads run against the explicitly configured local disposable API, never a production URL. The preflight checks one identity per role for route/fixture alignment; the separate native authorization tests verify row isolation. It verifies that every JWT retains the explicit requested runway; `720` seconds is the existing 120-second ramp plus 600-second measurement window. Generate a fresh inventory immediately before each measurement. The Admin action remains `review_dispute_or_reputation`; the current fixture binds it to a seeded reputation target, while the k6 workload also supports the documented per-Job Dispute route when a target is supplied. The approved SCA fixture does not seed Disputes or define a split, so no Dispute-path coverage is claimed and no fixture or route choice is added.
 
-The token inventory schema is `perf736.actor-tokens.v1`, contains `source_revision` and `accounts.CLIENT|WORKER|ADMIN` entries with `profile_id` and `access_token`; each Admin supplies fixture-backed `review_targets` containing a `{kind: "reputation", worker_id}` read. The inventory must come from disposable test identities and the existing fixture graph. Files are created exclusively with owner-only permissions. Never use production credentials or commit generated manifests.
+For a preflight on a **separate disposable database copy**, explicitly add `--smoke-workload-mutations`. It submits one 1-GPU/2-second Job with a fixture-bound idempotency key and edits one reserved Worker Listing's mock price from its seeded value to the approved fixture edit value. Before the first POST it creates an owner-only dirty marker in a persistent per-user state directory, keyed by database name and database OID. The key remains stable across PostgreSQL restarts and container IP changes, so changing snapshot or API receipt paths or restarting PostgreSQL cannot clear an unknown mutation outcome. Recreating a database on the same PostgreSQL cluster changes its OID; a new cluster that reuses the same database OID may conservatively encounter an existing marker and be refused. Writes are never retried; a timeout, malformed response, partial mutation or rejected write leaves the marker and stops the sequence. The returned inventory is always ineligible for account binding. The binder and campaign runner reject a dirty marker, changed plan/snapshot/receipt, stale inventory, or an old inventory schema. Fixture verification also rejects unplanned database rows and Listing state that differs from the approved plan, including when someone proposes a newly captured snapshot. Discard that database and perform a new verified fixture restore on a new disposable database before any normative campaign. The flag is off by default.
+
+The token inventory schema is `perf736.actor-tokens.v1`, binds the fixture-plan digest, normalized snapshot digest, exact API-launch receipt and replica URLs, and contains `accounts.CLIENT|WORKER|ADMIN` entries with `profile_id` and `access_token`; each Admin supplies fixture-backed `review_targets` containing a `{kind: "reputation", worker_id}` read. The inventory must come from a clean disposable snapshot and all verified API replicas. Files are created exclusively with owner-only permissions. Never use production credentials or commit generated manifests.
 
 ## Disposable 147-Worker signer source
 
@@ -123,12 +136,13 @@ $env:PERF736_HOST_MANIFEST = "<host-manifest.json>"
 node benchmarks/perf736/run-k6.mjs `
   --dataset=SCA-1X --repetition=1 `
   --accounts=<private-accounts.json> `
+  --fixture-attestation=<private-clean-api-launch-attestation.json> `
   --candidate=<runtime-candidate.json> `
   --telemetry-contract=<telemetry-contract.json> `
   --evidence-dir=<new-evidence-directory>
 ```
 
-Use a new absolute evidence directory outside the source worktree. The runner refuses missing/mismatched revisions, fixture epoch/hash, candidate profile, host separation, or image pinning. It writes raw k6 JSON, per-run summary, and a secret-free `run-provenance.json` with source commit/tree, manifest digests, fixture snapshot, pinned image, execution state, and runner exit code. k6 exit `99` records a completed measurement with a threshold failure; the campaign analyzer classifies that run and campaign as `FAIL`. Other nonzero exits and interrupted runs remain failed executions and cannot be counted as completed. Repeat exactly for the three repetitions at both dataset sizes; no smoke profile substitutes for ADR-007 acceptance.
+Use a new absolute evidence directory outside the source worktree. The runner refuses missing/mismatched revisions, fixture epoch/hash, plan/launch receipt, dirty mutation marker, candidate profile, host separation, or image pinning. It writes raw k6 JSON, per-run summary, and a secret-free `run-provenance.json` with source commit/tree, manifest digests, fixture plan/snapshot/launch receipt, pinned image, execution state, and runner exit code. k6 exit `99` records a completed measurement with a threshold failure; the campaign analyzer classifies that run and campaign as `FAIL`. Other nonzero exits and interrupted runs remain failed executions and cannot be counted as completed. Repeat exactly for the three repetitions at both dataset sizes; no smoke profile substitutes for ADR-007 acceptance.
 
 ## Telemetry and correctness evidence
 
