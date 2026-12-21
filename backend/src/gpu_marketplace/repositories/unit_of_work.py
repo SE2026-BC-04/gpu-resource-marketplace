@@ -299,9 +299,10 @@ class PostgresUnitOfWork:
     A call may carry an optional keyword-only ``budget_ms`` (DEC-P3-INDEXER-UOW-BUDGET-01): a positive ``int`` counted
     from the moment ``read`` or ``write`` is entered, so time spent queued before the call counts. Without it nothing
     changes. With it, the call is refused with :class:`DependencyUnavailable` before any checkout when less than
-    ``budget_floor_ms`` remains, and the remaining budget is read again after the checkout and again where the
-    transaction timeouts are set. ``lock_timeout`` and ``statement_timeout`` are then ``min(configured, remaining)``,
-    never larger than configured.
+    ``budget_floor_ms`` remains, and the remaining budget is read again after the checkout, where the transaction
+    timeouts are first set, and once more at the handoff to the body, where the timeouts are set again and a call
+    below the floor is refused. ``lock_timeout`` and ``statement_timeout`` are then ``min(configured, remaining)`` at
+    that last read, never larger than configured.
 
     What a budget does not do: ``SET LOCAL`` bounds each later statement of the body by the remaining time at that
     instant, it is not a deadline for the whole call. Pool checkout, driver connect, the statements that run before
@@ -417,7 +418,6 @@ class PostgresUnitOfWork:
                 _observe_return(held)
             self._remaining_ms(deadline)  # the queue and the checkout may have used it up
             marker = self._begin(session, held, deadline, read_only=read_only)
-            self._remaining_ms(deadline)  # the marker and read-only statements may have used it up: no body after expiry
             transaction = Transaction(session)
             value = work(transaction)
             transaction._raise_if_failed()
@@ -470,15 +470,21 @@ class PostgresUnitOfWork:
         ):
             logger.error("uow_session_misconfigured")
             raise DependencyUnavailable()
-        remaining = self._remaining_ms(deadline)
-        for name, configured in self._timeouts_ms:
-            value = configured if remaining is None else min(configured, remaining)
-            session.execute(_SET_LOCAL_SQL, {"name": name, "value": f"{value}ms"})
+        self._set_timeouts(session, self._remaining_ms(deadline))
         marker = uuid.uuid4().hex
         session.execute(_SET_MARKER_SQL, {"marker": marker})
         if read_only:
             session.execute(_READ_ONLY_SQL)
+        if deadline is not None:
+            # The marker and read-only statements used time: take the remaining budget again at the handoff to the
+            # body (refusing below the floor) and clamp both timeouts to it, so neither outlives the budget.
+            self._set_timeouts(session, self._remaining_ms(deadline))
         return marker
+
+    def _set_timeouts(self, session: Session, remaining: int | None) -> None:
+        for name, configured in self._timeouts_ms:
+            value = configured if remaining is None else min(configured, remaining)
+            session.execute(_SET_LOCAL_SQL, {"name": name, "value": f"{value}ms"})
 
 
 def attested_connection(

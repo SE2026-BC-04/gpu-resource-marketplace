@@ -259,8 +259,9 @@ def _clocked(sessions: Any, clock: _Clock) -> PostgresUnitOfWork:
     )
 
 
-# The clock is read five times on a call that runs: the start, the deadline, after the checkout, inside the begin,
-# and right before the body. The budget is 100 ms and the floor 10 ms.
+# The clock is read five times on a call that runs: the start, the deadline, after the checkout, where the timeouts
+# are first set inside the begin, and at the handoff to the body, where they are set again. The budget is 100 ms and
+# the floor 10 ms.
 
 
 @pytest.mark.parametrize(("before_body_ms", "runs"), [(89, True), (90, True), (91, False)], ids=["above", "equal", "below"])
@@ -298,6 +299,22 @@ def test_a_budget_used_up_by_the_marker_and_read_only_setup_never_runs_a_write_b
 
     assert ran == [] and sessions.kw["bind"].pool.checkedout() == 0
     assert [report.disposition for report in reports] == [CleanupDisposition.CLEAN]  # the checkout was rolled back and released
+
+
+@pytest.mark.parametrize(("at_handoff_ms", "expected"), [(85, "15ms"), (90, "10ms"), (60, "40ms")])
+def test_the_timeouts_the_body_sees_are_clamped_to_the_budget_left_at_the_handoff_not_at_the_first_setting(
+    native: dict[str, Any], at_handoff_ms: int, expected: str
+) -> None:
+    # 50 ms left when the timeouts are first set; the setup then uses time and the body starts with less.
+    clock = _Clock(0, 0, 0, 50, at_handoff_ms)
+    unit = _clocked(native["gpm_manager_app"], clock)
+
+    assert unit.read(_timeouts, budget_ms=100) == (expected, expected)
+    assert clock.calls == 5
+    clock = _Clock(0, 0, 0, 50, at_handoff_ms)
+    assert _clocked(native["gpm_manager_app"], clock).write(lambda tx: _timeouts(tx), budget_ms=100) == Committed(
+        (expected, expected)
+    )
 
 
 def test_a_budget_exactly_at_the_floor_when_the_deadline_is_computed_is_accepted(native: dict[str, Any]) -> None:
