@@ -25,8 +25,8 @@ What the test plays, each named where it is played:
   B-SETTLE) need whole job and intent fixtures and ``PUBLISH`` has no writer, so the DB owner inserts the action rows that
   the real builders made. These rows are intent, not chain evidence.
 * Setup that is not under test (provider registration, role grants, ``approve`` and ``fund`` with the EIP-712 quote) is raw
-  calldata from ``test_builders_anvil_native``. The two faucet amounts are the pinned ones divided by 100, like the faucet
-  harness, because ``PostgresFaucetStore.__init__`` bounds the mint amount by BIGINT.
+  calldata from ``test_builders_anvil_native``. The two faucet amounts are the pinned ones (100e18 and 500e18), like the faucet
+  harness.
 
 Skipped with the shared NOT_RUN reason unless the disposable PostgreSQL variables and ``GPU_MARKETPLACE_ANVIL_BINARY`` are
 set and ``forge build`` has produced the four artifacts.
@@ -201,7 +201,7 @@ _KEY_OF_ROLE = {
     p.SignerRole.ANCHOR_PUBLISHER: "publisher",
 }
 
-# --- the disposable chain: the four contracts, the faucet amounts scaled like the faucet harness ----------------------------
+# --- the disposable chain: the four contracts, the pinned faucet amounts like the faucet harness -----------------------------
 
 
 @pytest.fixture
