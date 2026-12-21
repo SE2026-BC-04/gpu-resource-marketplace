@@ -4,7 +4,7 @@ The store is the mock of ``test_a_relay``; the transaction validator is the real
 given to the validator is the only thing that names the current holder of a lane. No custody is rotated.
 """
 
-# ruff: noqa: F811  (the ``relay`` fixture is imported and then named as a test argument)
+
 from dataclasses import replace
 
 import pytest
@@ -20,7 +20,6 @@ from test_a_relay import (
     VIEW,
     _sign_tx,
     _validation_context,
-    relay,
     vector_action,
 )
 
