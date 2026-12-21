@@ -14,12 +14,12 @@ fence ``CURRENT_READ`` in ``repositories/provider_registrations.py``, which need
 
 from __future__ import annotations
 
-import importlib
 from uuid import UUID, uuid4
 
 import pytest
 
 from gpu_marketplace.chain_accounts.ports import CurrentBinding
+from gpu_marketplace.chain_accounts.payee_identity import payee_matches_wallet
 from gpu_marketplace.chain_accounts.siwe_v1 import parse_eip55, to_eip55
 from gpu_marketplace.chain_relay.fund import Quote
 
@@ -68,61 +68,39 @@ def test_different_address_has_different_bytes():
     assert parse_eip55(OTHER) != PAYEE
 
 
-# ---- the missing pure comparison (strict xfail) ------------------------------------------------------------------
-
-_MISSING = pytest.mark.xfail(
-    strict=True,
-    raises=(ImportError, AttributeError),
-    reason="GAP C-WALLET: no pure payee-vs-binding check exists; owner TV3 (C-WALLET with provider registration), "
-    "proposed home backend/src/gpu_marketplace/chain_accounts/payee_identity.py::payee_matches_wallet(binding, payee)",
-)
-
-
-def _check():
-    module = importlib.import_module("gpu_marketplace.chain_accounts.payee_identity")
-    return module.payee_matches_wallet
+# ---- pure comparison ----------------------------------------------------------------------------------------------
 
 
 def _binding(address: bytes = PAYEE) -> CurrentBinding:
     return CurrentBinding(binding_id=UUID(int=1), address=address, version=1)
 
 
-@_MISSING
 def test_checksum_and_lowercase_payee_are_the_same_identity():
-    check = _check()
-    assert check(_binding(), bytes.fromhex(CHECKSUM[2:].lower())) is True
-    assert check(_binding(), PAYEE) is True
+    assert payee_matches_wallet(_binding(), bytes.fromhex(CHECKSUM[2:].lower())) is True
+    assert payee_matches_wallet(_binding(), PAYEE) is True
 
 
-@_MISSING
 def test_different_payee_is_refused():
-    assert _check()(_binding(), parse_eip55(OTHER)) is False
+    assert payee_matches_wallet(_binding(), parse_eip55(OTHER)) is False
 
 
-@_MISSING
 def test_zero_payee_is_refused_even_against_a_zero_binding():
-    check = _check()
-    assert check(_binding(), bytes(20)) is False
-    assert check(_binding(bytes(20)), bytes(20)) is False
+    assert payee_matches_wallet(_binding(), bytes(20)) is False
+    assert payee_matches_wallet(_binding(bytes(20)), bytes(20)) is False
 
 
-@_MISSING
 def test_unlinked_wallet_is_refused():
-    assert _check()(None, PAYEE) is False
+    assert payee_matches_wallet(None, PAYEE) is False
 
 
-@_MISSING
 def test_revoked_wallet_is_refused():
     """The store port returns only the ACTIVE binding, so a revoked one reaches the check as ``None``."""
-    assert _check()(None, PAYEE) is False
+    assert payee_matches_wallet(None, PAYEE) is False
 
 
-@_MISSING
 def test_wallet_of_another_user_is_refused():
-    check = _check()
-    assert check(_binding(), PAYEE, worker_user_id=uuid4(), binding_user_id=uuid4()) is False
+    assert payee_matches_wallet(_binding(), PAYEE, worker_user_id=uuid4(), binding_user_id=uuid4()) is False
 
 
-@_MISSING
 def test_mixed_case_spoof_text_is_refused():
-    assert _check()(_binding(), _mixed_spoof(CHECKSUM)) is False
+    assert payee_matches_wallet(_binding(), _mixed_spoof(CHECKSUM)) is False
