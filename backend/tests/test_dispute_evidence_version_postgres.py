@@ -339,10 +339,13 @@ def test_ev04_the_reader_group_is_inert_and_holds_exactly_the_approved_privilege
     assert not {row for row in held if row[2] in ("seed_value", "payload_jcs_raw", "original_envelope_raw", "signature_raw")}
     with at_head.connect() as connection:
         members = connection.execute(
-            text("SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid WHERE r.rolname = ANY(:roles)"),
-            {"roles": list(RUNTIME)},
+            text(
+                "SELECT count(*) FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid JOIN pg_roles u ON u.oid = m.member"
+                " WHERE g.rolname = :reader OR u.rolname = :reader"
+            ),
+            {"reader": READER},
         ).scalar_one()
-    assert members == 0  # no runtime role is (or becomes) a member of the reader, and the reader is a member of nothing
+    assert members == 0  # nothing is a member of the reader, and the reader is a member of nothing
 
 
 # ---------------------------------------------------------------------------------------------------------- EV-05
@@ -437,8 +440,8 @@ def _multi(engine: Engine, apply: str, restore: str):  # noqa: ANN201
             "unexpected",
         ),
         (
-            f"GRANT SELECT (job_id) ON public.jobs TO {READER}",
-            f"REVOKE SELECT (job_id) ON public.jobs FROM {READER}",
+            f"GRANT SELECT (id) ON public.jobs TO {READER}",
+            f"REVOKE SELECT (id) ON public.jobs FROM {READER}",
             "unexpected",
         ),
         (
@@ -514,7 +517,7 @@ def test_ev06_a_database_at_the_parent_is_not_judged_by_the_evidence_checks(at_p
 # The per-Job fence, exercised with a session that holds it (the resolver's shared fence) and the owner's re-versioning.
 
 
-def holder_reads(engine: Engine, job_id: str, *, entered: threading.Event, release: threading.Event, seen: list) -> None:  # noqa: ANN001
+def holder_reads(engine: Engine, job_id: str, entered: threading.Event, release: threading.Event, seen: list) -> None:  # noqa: ANN001
     with engine.connect() as connection:
         transaction = connection.begin()
         try:

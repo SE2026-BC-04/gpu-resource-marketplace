@@ -180,7 +180,7 @@ def catalog_snapshot(engine: Engine) -> list[tuple[object, ...]]:
         "SELECT 'relation', c.relname, c.relacl::text FROM pg_class c "
         "WHERE c.relnamespace = 'public'::regnamespace ORDER BY 2",
         "SELECT 'column', c.relname || '.' || a.attname, a.attacl::text FROM pg_attribute a "
-        "JOIN pg_class c ON c.oid = a.attrelid WHERE c.relnamespace = 'public'::regnamespace AND a.attnum > 0 ORDER BY 2",
+        "JOIN pg_class c ON c.oid = a.attrelid WHERE c.relnamespace = 'public'::regnamespace AND a.attnum > 0 AND NOT a.attisdropped ORDER BY 2",
         "SELECT 'trigger', t.tgname, t.tgenabled::text || pg_get_triggerdef(t.oid) FROM pg_trigger t "
         "JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = 'public'::regnamespace AND NOT t.tgisinternal "
         "ORDER BY 2",
