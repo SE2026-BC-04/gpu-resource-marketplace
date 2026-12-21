@@ -6,7 +6,7 @@ Agent-assisted TV3 note, not a human review. It is not an approval, a waiver, a 
 |---|---|
 | Delivery | C-ACC (legacy C05C), extension of `TV3_C_ACC_DEPENDENCY_LICENSE_SECRET.md` (the "base note") |
 | Candidate | branch `wip/tv3-w50-sbom`, base `250170ad` |
-| Run date | 2026-12-21 |
+| Run date | 2026-12-21 (W58 update: sections 12 to 16, branch `wip/tv3-w58-sbom`, base `a49fad0b`) |
 | Decision it serves | TV1 DEC-P3-CACC-DISPOSITION-03 D2 (PR 338 comment 7905572099): locked `psycopg` / `psycopg-binary` stay for MVP development and testing; for release or distribution TV3 owns an artifact-specific SBOM and license packet; TV5 later checks the real image contents |
 | Scope | docs only. No lock file, Dockerfile, compose file, workflow, `src` file or the crosswalk was changed |
 
@@ -193,12 +193,12 @@ No option is recommended. TV1 owns the choice.
 | ID | Gap | Owner | State |
 |---|---|---|---|
 | G-SBOM-1 | No machine-readable image SBOM (SPDX or CycloneDX) exists for A1, A2, A3; CI produces provenance only | TV5 (produce on the real image), TV1 (decide format) | OPEN |
-| G-SBOM-2 | License and exact version of every library bundled in the `psycopg-binary` wheel are not read from upstream license files; the wheel's own SBOM is partial (6 of 15 libraries named, none with a license; `libpq`, OpenSSL, OpenLDAP, `libcrypt` absent) | TV3 | OPEN |
-| G-SBOM-3 | The arm64 `psycopg-binary` wheel was not opened; the target architecture of the release image is not recorded | TV3 (read wheel), TV1 (record architecture) | OPEN |
-| G-SBOM-4 | Bundled native components of other runtime wheels (`cryptography`, `coincurve`, `pycryptodome`, `cffi`, `pydantic-core`, `rpds-py`) not inventoried | TV3 | OPEN |
-| G-SBOM-5 | Which npm packages end up inlined in the built `dist/` is not measured | TV3 (needs a built bundle), TV5 | OPEN |
+| G-SBOM-2 | License and exact version of every library bundled in the `psycopg-binary` wheel are not read from upstream license files; the wheel's own SBOM is partial (6 of 15 libraries named, none with a license; `libpq`, OpenSSL, OpenLDAP, `libcrypt` absent) | TV3 | PARTIAL (W58, section 12.2): versions and source locations recorded for all 15 files; license text read for 10 of 15; 5 not read |
+| G-SBOM-3 | The arm64 `psycopg-binary` wheel was not opened; the target architecture of the release image is not recorded | TV3 (read wheel), TV1 (record architecture) | CLOSED by decision D2 (linux/amd64 only; arm64 out of release scope; TV5 verifies C12) |
+| G-SBOM-4 | Bundled native components of other runtime wheels (`cryptography`, `coincurve`, `pycryptodome`, `cffi`, `pydantic-core`, `rpds-py`) not inventoried | TV3 | DONE for the listed wheels (W58, section 13) |
+| G-SBOM-5 | Which npm packages end up inlined in the built `dist/` is not measured | TV3 (needs a built bundle), TV5 | DONE by measurement (W58, section 14); TV5 re-measures on the image |
 | G-SBOM-6 | Base image content: Debian packages and bundled Python or Node tools (`pip`, `setuptools`, `npm`) and their licenses | TV5 | OPEN |
-| G-SBOM-7 | No third-party notice file or license bundle is assembled for any image; whether `dist-info` license files survive in the image is not confirmed | TV3 (draft notice list), TV5 (check) | OPEN |
+| G-SBOM-7 | No third-party notice file or license bundle is assembled for any image; whether `dist-info` license files survive in the image is not confirmed | TV3 (draft notice list), TV5 (check) | DRAFT notice bundles in `sbom/` (W58, section 16); survival of license files in images NOT confirmed (TV5) |
 | G-LGPL-1 | Choice among options O1 to O5, and whether the LGPL source, notice and relinking duties are met, including for libraries that may themselves be LGPL (`libkeyutils`, `libcrypt`) | TV1 (owner; legal review is outside TV3) | OPEN |
 | G-REL-1 | No public image release until G-LGPL-1, G-SBOM-1, G-SBOM-2 and the TV5 checks are resolved | TV1 | OPEN, by decision D2 |
 | G-AGPL-1 | Confirm on the built images that the AGPL tool-lock packages are absent (inputs show absence; no image was inspected) | TV5 | OPEN |
@@ -214,12 +214,15 @@ No option is recommended. TV1 owns the choice.
 | Image layer inspection, file listing of the final filesystem, `docker history` | no Docker |
 | Image SBOM tools (for example `syft`, `docker sbom`, `trivy image --format cyclonedx`) | not installed and no image to scan |
 | Image vulnerability scan, secret scan and history scan | no image, no scanner (also NOT_RUN in the base note) |
-| Reading the arm64 `psycopg-binary` wheel and the pure `psycopg` wheel | only the amd64 `psycopg-binary` wheel was downloaded, to keep network use to one public file |
-| Upstream license text of each bundled native library | would need source tarballs or distribution packages; not downloaded |
-| Native components of `cryptography`, `coincurve` and the other native wheels | not downloaded or opened |
-| Built `dist/` bundle inspection | no frontend build was run (docs-only task) |
+| Reading the arm64 `psycopg-binary` wheel | out of release scope by D2 (amd64 only); not downloaded. The pure `psycopg` wheel was read in W58 (license file `LICENSE.txt`, 7,652 bytes) |
+| Upstream license text of each bundled native library | W58: read for PostgreSQL, OpenSSL, OpenLDAP, Cyrus SASL, MIT Kerberos (and libsecp256k1); NOT_RUN for com_err, keyutils, libselinux, PCRE and glibc libcrypt (no source RPM or tarball unpacked) |
+| Native components of `cryptography`, `coincurve` and the other native wheels | W58: opened and inventoried (section 13) |
+| Built `dist/` bundle inspection | W58: built and measured on the Windows host (section 14); NOT_RUN on the real image (TV5) |
 | Base image Debian, Python and Node tool license inventory | needs the pulled base image |
 | Tests, ruff, pytest | docs-only change; not applicable |
+| O1 replacement trial and rebuild (D2) | W58: NOT_RUN: Windows host, no Docker, no Linux build; steps in section 15 |
+| Official CycloneDX 1.5 JSON schema validation of `sbom/*.cdx.json` | NOT_RUN: schema not available offline; only an own structural check was run (`sbom/README.md` section 5) |
+| Source RPMs and tarballs of the bundled libraries | NOT_RUN: only reachability was checked and five license files were read (section 12.2) |
 
 ## 10. Commands TV5 can run on the real images
 
@@ -282,3 +285,136 @@ Add to section 2 of `TV3_FINAL_ACCEPTANCE_CROSSWALK.md`, directly after the row 
 | Artifact-specific SBOM and license packet (TV1 D2) | `docs/development/handoffs/phase3/TV3_C_ACC_SBOM_LICENSE_PACKET.md` | PARTIAL (packet drafted; no image evidence; no compliance or legal conclusion) | W50, author native, 2026-12-21, not independent review: 3 Dockerfiles read (backend, simulator, frontend) with base digests, install commands, lock files and `--no-dev` or copy-based filtering; A1 lists 43 Linux runtime packages and A2 23; A3 ships no `node_modules`; AGPL `slither-analyzer`, `crytic-compile`, `solc-select` appear only in `contracts/tools/static-analysis/requirements.lock` (lines 637, 1721, 1725) and 0 times in any Dockerfile, compose file or application lock; the backend image installs both `psycopg` and `psycopg-binary` (extra `binary`); the amd64 `psycopg-binary` 3.3.6 wheel was downloaded once, its hash equals the lock, and it bundles 15 shared libraries (libpq 5.18, OpenSSL 3.5.8, OpenLDAP, Cyrus SASL, Kerberos and others) with only the LGPL-3.0 text as a license file; five LGPL supply options listed without a choice | NOT_RUN: docker build, image layer inspection, image SBOM tool, arm64 wheel, upstream license texts of bundled libraries, native components of other wheels, built `dist/` bundle. Owners: image checks C1..C12 (TV5), library licenses and notice list (TV3), LGPL option and release decision (TV1) |
 
 Gate wording to keep: this packet is agent-assisted evidence. It does not approve any license, decide any LGPL obligation, waive any finding or accept the delivery. There is no public image release until TV1 resolves the open gaps.
+
+## 12. W58 update: decision D2 and G-SBOM-2 (libraries bundled in the amd64 psycopg-binary wheel)
+
+Update 2026-12-21 (W58, branch `wip/tv3-w58-sbom`, base `a49fad0b`). Agent-assisted, author native, not an independent review. It states no compliance conclusion and no legal sign-off.
+
+### 12.1 Decision D2 recorded (TV1, DEC-P3-TV3-CUSTODY-SBOM-READER-04, PR 338 comment 7915193004, section D2)
+
+| Point | Decision | Effect in this packet |
+|---|---|---|
+| Dependency | keep the locked `psycopg` / `psycopg-binary`; no dependency swap, no change made only to drop the flag | O4 and O5 are NOT done; section 7.4 table stays as history |
+| Options | O1 + O2 + O3: replace/relink path actually tried with a compatible replacement on a disposable rebuild; exact corresponding sources and build inputs plus upstream native-library sources and notices as applicable; reproducible recipe | section 15 (steps, source list, recipe). The replacement trial itself is NOT_RUN here (section 15.1) |
+| Legal | a wheel alone, or a source or rebuild link alone, is not claimed to be legal compliance; legal review with the responsible reviewer before public distribution; no blanket waiver; no public release while G-LGPL-1 / G-REL-1 are open | unchanged; G-LGPL-1 and G-REL-1 stay OPEN |
+| Architecture | release target linux/amd64 only; TV5 verifies image architecture (C12); do not advertise arm64 | G-SBOM-3 closed by decision (section 16); arm64 wheel stays unread, out of scope |
+| SBOM format | CycloneDX JSON for the machine-readable image SBOM | sections 16 and `sbom/README.md` |
+| Owners | TV3 closes G-SBOM-2/4/5/7 and prepares the license/source package per exact artifact; TV5 does C1 to C12 on the real images | section 16 states what is closed and what TV5 still owes |
+
+### 12.2 G-SBOM-2: the 15 bundled libraries
+
+Method: the amd64 wheel (SHA-256 `1679a1cb...85de`, equals the lock) was read statically again; versions were taken from embedded strings, from the wheel's own `auditwheel.cdx.json` (CentOS 7 RPM names) and from the public upstream build recipe of psycopg 3.3.6 (`.github/workflows/build-and-cache-libpq.yml`: `LIBPQ_VERSION: "18.6"`, `OPENSSL_VERSION: "3.5.8"`, `CIBW_MANYLINUX_X86_64_IMAGE: manylinux2014`; `tools/ci/build_libpq.sh`: OpenSSL and OpenLDAP 2.6.14 built from source on CentOS-family images, Kerberos from the `krb5-devel` RPM on Linux; fetched from raw.githubusercontent.com at tag 3.3.6; only public package names and versions were sent). Column "Basis" says which evidence gives the version: E = embedded string in the library, W = wheel SBOM, R = upstream recipe at tag 3.3.6, S = soname consistent with the version (inference). Where the exact patch version cannot be proven from the wheel, it says so.
+
+| Wheel file (size) | Upstream project | Exact version | Basis | Upstream license (id as published by upstream) | Upstream source location | License text file |
+|---|---|---|---|---|---|---|
+| `libpq-e9b5c9ac.so.5.18` (420,153) | PostgreSQL libpq | 18.6 | R; S (soname 5.18 = PostgreSQL 18 line); no version string inside the file | PostgreSQL License | https://ftp.postgresql.org/pub/source/v18.6/postgresql-18.6.tar.gz (HTTP 200); git tag `REL_18_6` | `COPYRIGHT` at the source root; read: raw file at tag REL_18_6, 1,198 bytes, SHA-256 `3d6af92f...fdfd`, first line "PostgreSQL Database Management System ... Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group" |
+| `libcrypto-2d1629ee.so.3` (6,502,249) | OpenSSL | 3.5.8 | E (`OpenSSL 3.5.8 25 Aug 2026`); R | Apache-2.0 | https://github.com/openssl/openssl/archive/openssl-3.5.8.tar.gz (HTTP 200) | `LICENSE.txt`; read: 10,175 bytes, SHA-256 `7d5450cb...9e7a`, Apache License 2.0 text |
+| `libssl-8bd944e8.so.3` (1,180,057) | OpenSSL | 3.5.8 | R; same build as libcrypto (links `libcrypto-2d1629ee.so.3`) | Apache-2.0 | same source as libcrypto | same file |
+| `libldap-7c3a4b12.so.2.0.200` (447,321) | OpenLDAP | 2.6.14 | R; S (soname 2.0.200 is used by 2.5 and 2.6, not 2.4); embedded string `OpenLDAP` only | OpenLDAP Public License 2.8 | https://www.openldap.org/software/download/OpenLDAP/openldap-release/openldap-2.6.14.tgz (HTTP 200); git tag `OPENLDAP_REL_ENG_2_6_14` | `LICENSE`; read: 2,214 bytes, SHA-256 `310fe25c...e569`, "The OpenLDAP Public License Version 2.8, 17 August 2003"; also `COPYRIGHT` at the root (not read) |
+| `liblber-a44a5afb.so.2.0.200` (60,977) | OpenLDAP | 2.6.14 | R; S | OpenLDAP Public License 2.8 | same as libldap | same files |
+| `libsasl2-84219a89.so.3.0.0` (142,953) | Cyrus SASL | 2.1.26 (RPM 2.1.26-24.el7_9) | E (`2.1.26`, `Cyrus SASL`); W | Cyrus (CMU) BSD-style license with attribution clause | https://github.com/cyrusimap/cyrus-sasl/releases/download/cyrus-sasl-2.1.26/cyrus-sasl-2.1.26.tar.gz (HTTP 200); CentOS 7 source RPM https://vault.centos.org/7.9.2009/updates/Source/SPackages/cyrus-sasl-2.1.26-24.el7_9.src.rpm (listed) | `COPYING`; read: 1,861 bytes, SHA-256 `9d6e5d16...0d4b`, begins "CMU libsasl, Tim Martin, Rob Earhart" |
+| `libgssapi_krb5-497db0c6.so.2.2` (357,505) | MIT Kerberos 5 | 1.15.1 (RPM 1.15.1-55.el7_9) | E (`krb5-1.15.1`); W | MIT Kerberos notice (several permissive licenses) | https://kerberos.org/dist/krb5/1.15/krb5-1.15.1.tar.gz (HTTP 200); source RPM https://vault.centos.org/7.9.2009/updates/Source/SPackages/krb5-1.15.1-55.el7_9.src.rpm (listed) | `NOTICE` at the source root; read: raw file at tag `krb5-1.15.1-final`, 61,301 bytes, SHA-256 `f83512c4...9151`, begins "Copyright (C) 1985-2017 by the Massachusetts Institute of Technology"; see note 1 |
+| `libkrb5-fcafa220.so.3.3` (1,039,441) | MIT Kerberos 5 | 1.15.1 | E; W | same | same | same |
+| `libk5crypto-b1f99d5c.so.3.1` (224,057) | MIT Kerberos 5 | 1.15.1 | W (krb5-libs) | same | same | same |
+| `libkrb5support-d0bcff84.so.0.1` (80,977) | MIT Kerberos 5 | 1.15.1 | W | same | same | same |
+| `libcom_err-2abe824b.so.2.1` (17,497) | e2fsprogs `com_err` | 1.42.9 (RPM libcom_err 1.42.9-19.el7) | W | MIT-style notice in `lib/et` sources (not read) | https://github.com/tytso/e2fsprogs/archive/refs/tags/v1.42.9.tar.gz (HTTP 200); source RPM https://vault.centos.org/7.9.2009/os/Source/SPackages/e2fsprogs-1.42.9-19.el7.src.rpm (listed) | headers of `lib/et/*.c` and the top-level `COPYING`; NOT read |
+| `libkeyutils-dfe70bd6.so.1.5` (17,913) | keyutils | 1.5.8 (RPM keyutils-libs 1.5.8-3.el7) | E (`keyutils-1.5.8`); W | library LGPL-2.1-or-later, tools GPL-2.0-or-later (upstream convention, NOT read) | source RPM https://vault.centos.org/7.9.2009/os/Source/SPackages/keyutils-1.5.8-3.el7.src.rpm (listed) | `LICENCE.LGPL`, `LICENCE.GPL` in the source; NOT read |
+| `libselinux-0922c95c.so.1` (186,537) | SELinux userspace libselinux | 2.5 (RPM libselinux 2.5-15.el7) | W | public domain (upstream convention, NOT read) | source RPM https://vault.centos.org/7.9.2009/os/Source/SPackages/libselinux-2.5-15.el7.src.rpm (listed) | `LICENSE` in the source; NOT read |
+| `libpcre-9513aab5.so.1.2.0` (406,817) | PCRE (legacy PCRE 1) | 8.32 (RPM pcre 8.32-17.el7) | W | BSD-style (upstream calls it BSD), NOT read | https://sourceforge.net/projects/pcre/files/pcre/8.32/ (HTTP 200); source RPM https://vault.centos.org/7.9.2009/os/Source/SPackages/pcre-8.32-17.el7.src.rpm (listed) | `LICENCE` in the source; NOT read |
+| `libcrypt-bc2db45e.so.1` (221,657) | GNU C Library (CentOS 7 glibc `libcrypt.so.1`) | glibc 2.17, exact RPM release NOT determinable from the wheel (the vault lists 2.17-324.el7_9 to 2.17-326.el7_9 among others) | S (soname `libcrypt.so.1`, GLIBC_2.2 to 2.14 symbols, no version string, no wheel SBOM entry) | LGPL-2.1-or-later (glibc convention, NOT read) | https://ftp.gnu.org/gnu/glibc/glibc-2.17.tar.xz (HTTP 200) | `COPYING.LIB` and `COPYING` in the source; NOT read |
+
+Note 1: krb5 `NOTICE` contains many component licenses (MIT, BSD-style and others); the SPDX field is therefore not asserted.
+
+Also the wheel's own code: the C files it ships (`_psycopg.c`, `pq.c`, `types/numutils.c`) are Cython output of psycopg 3.3.6 (`psycopg_c` source). Public source package for it: PyPI `psycopg-c` 3.3.6 sdist `psycopg_c-3.3.6.tar.gz`, SHA-256 `29c56842...9ff8` and 698,245 bytes as published by PyPI metadata (not in `backend/uv.lock`, not downloaded here, so not hash-verified by TV3). `psycopg-binary` itself has no sdist on PyPI (66 files, all wheels).
+
+Reachability: every "HTTP 200" and "listed" was checked on 2026-12-21; only the five files with a size and SHA-256 above were downloaded and read. A source RPM marked "listed" appears in the CentOS vault directory index; it was not downloaded or unpacked. License ids marked NOT read come from the upstream convention and from general knowledge, not from the text, and must be read from the source before use.
+
+Result for G-SBOM-2: PARTIAL. Done: all 15 files named with exact size; upstream project, exact version (or version evidence class) and source location for each; license text read for PostgreSQL (libpq, 1 file), OpenSSL (2 files), OpenLDAP (2), Cyrus SASL (1) and MIT Kerberos (4), which covers 10 of the 15 files. Not done: the license texts of e2fsprogs com_err, keyutils, libselinux, PCRE and glibc libcrypt (5 files) are not read; the exact glibc RPM release of `libcrypt` and the exact OpenLDAP patch release are proven only by the upstream recipe, not by the wheel. Reason for NOT_RUN: no source RPM or tarball was unpacked (token and time scope of this task); TV5 or a later TV3 task can do it with the commands in section 15.4.
+
+## 13. W58 update: G-SBOM-4, native components in the other runtime wheels
+
+Linux amd64 wheels from `backend/uv.lock` and `simulator/uv.lock` were downloaded from the public URLs in the locks (files.pythonhosted.org), SHA-256 compared with the lock (all equal), and read statically (zip listing, ELF names, embedded strings, the wheels' own SBOM files). Nothing was executed. Wheel choice: the lock lists several wheels per package for Linux x86_64; the one that `uv sync` picks on the Debian bookworm base (glibc 2.36) is inferred, so for `cryptography` the three `cp311-abi3` Linux x86_64 files (manylinux2014, 2_28, 2_34) were all opened and give the same component list. pyyaml, colorama and pytest are dev only and not opened.
+
+| Wheel (in lock) | Native files found | Bundled or statically linked components found | License files inside the wheel | Notes |
+|---|---|---|---|---|
+| cffi 2.1.1 (backend, simulator) | `_cffi_backend.cpython-312-x86_64-linux-gnu.so` (348,856 bytes) | none beyond libc and libpthread (no `.libs` directory) | `LICENSE` (MIT-0) | libffi is not bundled in this wheel (no libffi file; the string search found no libffi shared object) |
+| cryptography 50.0.2 (backend, simulator) | `hazmat/bindings/_rust.abi3.so` (about 14.3 to 14.4 MB) | OpenSSL 4.0.3 statically linked (string `OpenSSL 4.0.3 29 Sep 2026`; wheel `sbom.json` names `openssl 4.0.3` without a license); Rust crates: wheel SBOM `cryptography-rust.cyclonedx.json` lists 39 components (for example `openssl` 0.10.81 Apache-2.0, `openssl-sys` 0.9.117 MIT, `pyo3` 0.29.2, `asn1` 0.24.1 BSD-3-Clause, `pem` 4.0.0 MIT, `self_cell` 1.3.0 Apache-2.0 OR GPL-2.0-only); 9 crates seen as source paths in the binary | `LICENSE`, `LICENSE.APACHE`, `LICENSE.BSD` | links libc, libgcc_s (and libdl, libpthread, librt on the older tags); no license text for OpenSSL 4.0.3 or any Rust crate is in the wheel |
+| coincurve 21.0.0 (backend only) | `_libsecp256k1.cpython-312-x86_64-linux-gnu.so` (1,353,912), `_cffi_backend...so` (1,114,632) | libsecp256k1 statically built from the vendored upstream ref `1ad5185cd42c0636104129fcc9f6a4bf9c67cc40` (taken from the sdist's `cm_vendored_library/CMakeLists.txt`, default; whether the published wheel used the same ref is not proven); a second copy of cffi's backend | `LICENSE-APACHE`, `LICENSE-MIT`, `LICENSE-cffi`, `NOTICE` | the `NOTICE` names libsecp256k1 (MIT); its own text (`COPYING`, read from upstream at that ref: 1,057 bytes, SHA-256 `a735999c...632f`, MIT, Copyright (c) 2013 Pieter Wuille) is not in the wheel |
+| pycryptodome 3.24.1 (backend only) | 42 `.abi3.so` files under `Crypto/` | none: each links libc and libpthread only; the code is the project's own C | `LICENSE.rst` (states BSD and public-domain parts), `AUTHORS.rst`; metadata `License: BSD, Public Domain`, no SPDX | flag U-3 stays: no SPDX value |
+| pydantic-core 2.50.1 (backend, simulator) | `_pydantic_core.cpython-312-x86_64-linux-gnu.so` (4,843,520) | Rust crates statically linked: wheel SBOM `pydantic-core.cyclonedx.json` lists 99 components (includes build-time crates); 26 crates seen as source paths in the binary (for example `regex` 1.13.1, `serde_json` 1.0.151, `url` 2.5.8, `icu_normalizer` 1.5.0 Unicode-3.0, `idna` 1.1.0, `jiter` 0.16.0, `speedate` 0.17.0, `uuid` 1.23.4) | `LICENSE` (MIT) | wheel SBOM license ids include MIT, Apache-2.0, Unicode-3.0, Zlib, BSD-2-Clause, Unlicense and one `r-efi` entry `MIT OR Apache-2.0 OR LGPL-2.1-or-later` (a Windows/UEFI crate, build-time; presence in the Linux binary not shown); crate license texts are not in the wheel |
+| rpds-py 2026.9.1 (backend only) | `rpds/rpds.cpython-312-x86_64-linux-gnu.so` (1,039,656) | Rust crates: wheel SBOM `rpds-py.cyclonedx.json` lists 17 components (`rpds` 1.2.1 MIT, `archery` 1.2.3 MIT, `triomphe` 0.1.16, `pyo3` 0.29.3 and others); 6 crates seen in the binary | `LICENSE` (MIT) | no crate license text in the wheel |
+| markupsafe 3.0.4 (backend only) | `_speedups.cpython-312-x86_64-linux-gnu.so` (44,072) | none | `LICENSE.txt` (BSD-3-Clause) | |
+| sqlalchemy 2.1.5 (backend only) | 8 Cython `*_cy` extension files | none | `LICENSE`, `AUTHORS` (MIT) | |
+| psycopg-binary 3.3.6 (backend only) | 2 own extensions plus 15 bundled libraries | see section 12.2 | `LICENSE.txt` (LGPL-3.0) only | |
+
+Simulator: only cffi, cryptography and pydantic-core are native (the simulator lock closure has 23 packages). All other runtime packages in both locks are `py3-none-any` pure-Python wheels (checked: of the 43 backend runtime wheels downloaded and hash-verified against the lock, exactly nine contain `.so` files, the nine listed above; for cffi, cryptography and pydantic-core the lock hash of the wheel is identical in the backend and simulator locks).
+
+Result for G-SBOM-4: DONE for the wheels listed (native files, statically linked libraries, wheel-shipped SBOMs and license files). Limits: statically linked Rust crates are taken from the wheels' own SBOMs and from source paths inside the binaries, not from a separate build; only the cryptography and pydantic-core wheels ship an SBOM, and for libsecp256k1 the ref is from the sdist. No crate or OpenSSL license text is in any of these wheels (a notice-bundle point, section 16).
+
+## 14. W58 update: G-SBOM-5, frontend `dist/`
+
+Done in this worktree (not committed): `npm ci --ignore-scripts` (115 packages) then `npm run build` (`tsc -b && vite build`). Result and the sourcemap method are in `sbom/README.md` section 4. Packages inlined in `dist/assets/index-*.js`: `react` 19.3.1, `react-dom` 19.3.1, `scheduler` 0.28.0 (all MIT); the other 29 sourcemap sources are first-party. `lightningcss` does not appear in the sourcemap sources (it is the CSS compiler, build stage only). The bundle has no license banner. Limits: Node 24.21.0 on a Windows host, not the Dockerfile's Node 24.22.0 on Linux; the measurement is deterministic only for the lock, and TV5 re-measures on the real image (C4, C11). Result: G-SBOM-5 DONE (measurement). Open consequence: the MIT notice text of the three packages is not in `dist/` (section 16).
+
+## 15. W58 update: O1, O2, O3 (documentation only)
+
+### 15.1 What was not run, and why
+
+The replacement trial that D2 asks for (a compatible `psycopg-binary` replaced on a disposable rebuild) is NOT_RUN. Reasons: the host is Windows, no Docker daemon exists, and no Linux build environment is available, so no linux/amd64 image or venv can be built or loaded here; the lead cut the trial from this task to save tokens. It is therefore NOT claimed that the replace/relink path works. The steps below are what a Linux run (TV5 or a later TV3 task) has to execute and observe.
+
+### 15.2 O1: replace/relink path (steps)
+
+What can be replaced. In the backend image the LGPL-covered pieces are two separate parts: (a) the pure-Python package `psycopg` 3.3.6 in `/app/.venv/lib/python3.12/site-packages/psycopg/`, which is plain replaceable source text; (b) `psycopg_binary` 3.3.6 in `.../psycopg_binary/` with two extension modules (`_psycopg...so`, `pq...so`, RUNPATH `$ORIGIN/../psycopg_binary.libs`) and 15 shared libraries in `psycopg_binary.libs/`. Python loads them dynamically, so a different compatible `psycopg_binary` wheel or a different `libpq` set can be substituted without relinking the application code. Which duty this satisfies is a legal question for the owner (section 7.4).
+
+Exact steps for a disposable build (all on Linux amd64 with Docker; each step lists what to observe):
+
+1. Build the baseline from the repository: `docker build -t gpm-backend:base backend/` (Dockerfile pins the base digest, `uv==0.13.4`, `uv sync --frozen --no-dev --no-editable`). Observe: image ID, `docker image inspect --format '{{.Architecture}}' gpm-backend:base` prints `amd64`.
+2. Record the baseline: commands C5 and C6 of section 10 (`pq.__impl__` must print `binary`; `sha256sum psycopg_binary.libs/*`; `RECORD`).
+3. Choose a compatible replacement. Preferred: the same `psycopg-binary` line with a different patch release, for example `psycopg[binary]==3.3.x` available on PyPI at the time of the run, same cp312 manylinux x86_64 tag, pip-hash-checked; alternative: a locally rebuilt `psycopg-c` 3.3.6 from the sdist (`psycopg_c-3.3.6.tar.gz`) against a locally built `libpq` (`tools/ci/build_libpq.sh` of the psycopg repository at tag 3.3.6). Record its SHA-256 and the exact version string.
+4. Replace without touching application code or the lock: in a scratch copy of the repository change only the `psycopg-binary` entry (or run `docker run --rm -v ...` with `pip install --no-deps --force-reinstall --target` into a copy of the venv), or build a derived image `FROM gpm-backend:base` that runs `/app/.venv/bin/python -m pip install --no-deps --force-reinstall psycopg-binary==<replacement>` as root. Do NOT commit this change; it must not enter `backend/uv.lock`.
+5. Verify the swap took effect: `python -c "import psycopg, psycopg_binary, psycopg.pq as pq; print(psycopg_binary.__version__, pq.__impl__, pq.version())"` prints the replacement version and `binary`; `sha256sum psycopg_binary.libs/*` differs from the baseline; `ldd` on `pq...so` resolves only inside `psycopg_binary.libs` and glibc.
+6. Verify function against a disposable PostgreSQL 16: run the repository's DB smoke test (a one-statement `SELECT 1` through psycopg, and the project's native PostgreSQL test group that the lead names). Observe PASS or FAIL.
+7. Restore the baseline and compare hashes with step 2 (the replacement must be reversible).
+8. Record: baseline and replacement versions, hashes, commands, outputs, PASS/FAIL. Until this exists, G-LGPL-1 cannot be evaluated by evidence.
+
+### 15.3 O2: corresponding source and build inputs (list)
+
+| Input | Exact identity | Source |
+|---|---|---|
+| `psycopg` 3.3.6 sdist | `psycopg-3.3.6.tar.gz`, SHA-256 `c081f2250df751a943036e42db6df4571c66cd0aabe8291a7a506512b12007d2` (equals `backend/uv.lock`; also equals the SHA-256 of the file downloaded earlier for this task) | the lock URL on files.pythonhosted.org |
+| `psycopg-c` 3.3.6 sdist (source of the extension modules) | `psycopg_c-3.3.6.tar.gz`, SHA-256 `29c568426ad61c1b702c7d73505c43ca2c9fc5d97a8431d8d9049e731e319ff8` (PyPI metadata, not in the lock, not downloaded: confirm before use) | PyPI project `psycopg-c` |
+| `psycopg-binary` 3.3.6 wheel | `psycopg_binary-3.3.6-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl`, 5,235,723 bytes, SHA-256 `1679a1cb93fbe5a6d1fd58d82cbddcc6fcb8c61446ba7cae6eb2a7b19bc585de` (equals the lock, re-verified in W58); contains the Cython-produced C files | the lock URL |
+| psycopg build recipe | repository `psycopg/psycopg`, tag `3.3.6`, files `.github/workflows/build-and-cache-libpq.yml`, `.github/workflows/packages-bin.yml`, `tools/ci/build_libpq.sh` | public repository |
+| Bundled library sources | the table of section 12.2: PostgreSQL 18.6, OpenSSL 3.5.8, OpenLDAP 2.6.14 (tarballs listed), and the CentOS 7 source RPMs for Cyrus SASL, krb5, e2fsprogs, keyutils, libselinux, PCRE (vault URLs listed), glibc 2.17 | upstream and CentOS vault |
+| Upstream notices | license texts: those read in 12.2, plus the files named as NOT read | upstream source packages |
+| Other wheels with native code | `cryptography` 50.0.2 (OpenSSL 4.0.3 source is needed for its corresponding source, not fetched), `coincurve` 21.0.0 sdist SHA-256 `8b37ce4265a82bebf0e796e21a769e56fdbf8420411ccbe3fafee4ed75b6a6e5` and libsecp256k1 ref `1ad5185c...c40`, `cffi` 2.1.1 sdist `dd31f52e...12be`, `pycryptodome` 3.24.1 sdist `3f9e7444...2bb3`; Rust crates by the wheel SBOMs | the lock URLs; this applies "as applicable", TV1 decides scope |
+
+This is a list of inputs. It does not say which of them a distributor must provide; that is the legal review TV1 reserved.
+
+### 15.4 O3: reproducible recipe
+
+| Element | Where / value |
+|---|---|
+| Dockerfiles | `backend/Dockerfile`, `simulator/Dockerfile`, `frontend/Dockerfile` (paths at base `a49fad0b`) |
+| Locks (SHA-256 of the committed LF blobs) | `backend/uv.lock` `c59da3ab...725e`, `simulator/uv.lock` `f56aed4d...9684`, `frontend/package-lock.json` `f960336e...746b` (full values in `sbom/README.md` section 2) |
+| Dockerfile hashes (LF blobs) | backend `2fb852e8...9bbd`, simulator `e15aa6e7...1362`, frontend `8e70c75d...f1a1` (full values in `sbom/README.md`) |
+| Pinned base digests | Python: `python:3.12.15-slim-bookworm@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258`; Node: `node:24.22.0-bookworm-slim@sha256:a5f4366e834695d5f363b920c104953a535d3a9864d1bdf74566a0ebe01daee5` |
+| Not pinned by hash | `uv==0.13.4` is installed by `pip` without hashes (G-DEP-2); this is a reproducibility gap for the recipe, not changed here |
+| Build commands | `docker build backend/`, `docker build simulator/`, `docker build --build-arg VITE_API_BASE_URL=<value> frontend/` (run from the repository root at the recorded commit); platform `linux/amd64` (`--platform linux/amd64` if the builder is not amd64) |
+| Source retrieval commands | `curl -LO` of each URL in 12.2 and 15.3, then `sha256sum` and compare with the values recorded there |
+| Verify | TV5 C1 to C12 (section 10), image digest recorded with `docker image inspect`, SBOM with `syft <image> -o cyclonedx-json` |
+| Result of a rebuild | NOT_RUN: no Docker here; it is not claimed that two builds are bit-identical |
+
+## 16. W58 update: gap states
+
+| ID | New state | Basis |
+|---|---|---|
+| G-SBOM-2 | PARTIAL (15 of 15 files identified with version and source location; license text read for 10 of 15 files; 5 not read, the exact glibc RPM release and OpenLDAP patch release rest on the upstream recipe) | section 12.2 |
+| G-SBOM-3 | CLOSED by decision D2 (linux/amd64 only; arm64 wheel stays unread and out of release scope) | section 12.1 |
+| G-SBOM-4 | DONE for the listed wheels | section 13 |
+| G-SBOM-5 | DONE (measurement); TV5 re-measures on the real image | section 14 |
+| G-SBOM-7 | DRAFT notice bundles assembled per artifact; TV5 check list included; whether license files survive in the images is NOT confirmed | `sbom/NOTICES-backend.md`, `NOTICES-simulator.md`, `NOTICES-frontend.md` |
+| G-SBOM-1 | OPEN (TV5: image SBOM, CycloneDX JSON). Lock-derived SBOMs exist in `sbom/` and are not image SBOMs | `sbom/README.md` |
+| G-LGPL-1, G-REL-1 | OPEN | D2 forbids a public release while open; the replacement trial is NOT_RUN |
+| Other gaps | unchanged | |
+
+Section 11 row text for the crosswalk is updated in the W58 report; the crosswalk file is not edited.
