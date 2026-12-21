@@ -329,6 +329,10 @@ class PostgresUnitOfWork:
             raise ValueError(f"budget_floor_ms must be integer milliseconds in [1, {_MAX_TIMEOUT_MS}]")
         self._sessions = sessions
         self._identity = identity
+        self._timeouts = (
+            ("lock_timeout", f"{lock_timeout_ms}ms"),
+            ("statement_timeout", f"{statement_timeout_ms}ms"),
+        )
         self._timeouts_ms = (("lock_timeout", lock_timeout_ms), ("statement_timeout", statement_timeout_ms))
         self._budget_floor_ms = budget_floor_ms
 
