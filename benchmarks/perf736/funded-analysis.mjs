@@ -34,7 +34,7 @@ export function analyzeFundedAdmissions({ responses, serverSamples, outcomes, st
       outcome.currentness_verified === true && identity.every((v) => typeof v === "string" && v.length > 0)) {
       if (jobIds.has(outcome.job_id) || intentIds.has(outcome.intent_id)) throw new TypeError("duplicate admitted Job or Intent");
       jobIds.add(outcome.job_id); intentIds.add(outcome.intent_id);
-      classification = "ACCEPTED";
+      classification = "PROVISIONAL_CANDIDATE";
       if (timing.timestamp_ms >= startMs && timing.timestamp_ms < endMs) accepted.push(timing.duration_ms);
     }
     classifications.push({ request_id: id, classification });
@@ -43,7 +43,10 @@ export function analyzeFundedAdmissions({ responses, serverSamples, outcomes, st
     if (!outcomeById.has(id)) classifications.push({ request_id: id, classification: "MISSING_OUTCOME" });
   }
   accepted.sort((a, b) => a - b);
-  return { classifications, accepted_samples: accepted.length,
-    server_p95_ms: accepted.length ? accepted[Math.ceil(accepted.length * 0.95) - 1] : null,
-    sample_count_sufficient: accepted.length >= 500, verdict: "BLOCKED_PENDING_INTEGRATED_EVIDENCE" };
+  // The supplied fields are not an authoritative oracle. Do not publish a
+  // qualifying sample count or p95 until the independently verified producer
+  // contract and integrated evidence are available.
+  return { classifications, provisional_candidates: accepted.length,
+    accepted_samples: 0, server_p95_ms: null,
+    sample_count_sufficient: false, verdict: "BLOCKED_PENDING_INTEGRATED_EVIDENCE" };
 }

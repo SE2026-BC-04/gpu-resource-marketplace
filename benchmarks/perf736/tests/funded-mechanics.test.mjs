@@ -42,14 +42,16 @@ function evidence(count) {
 
 test("only newly committed authoritative admissions contribute server p95 and 500-sample boundary", () => {
   let input = evidence(500), result = analyzeFundedAdmissions(input);
-  assert.equal(result.accepted_samples, 500);
-  assert.equal(result.server_p95_ms, 474);
-  assert.equal(result.sample_count_sufficient, true);
+  assert.equal(result.provisional_candidates, 500);
+  assert.equal(result.accepted_samples, 0);
+  assert.equal(result.server_p95_ms, null);
+  assert.equal(result.sample_count_sufficient, false);
   input.outcomes[0].disposition = "REPLAYED";
   input.responses[1].status = input.serverSamples[1].status = 202;
   input.outcomes[2].authoritative_readback = false;
   result = analyzeFundedAdmissions(input);
-  assert.equal(result.accepted_samples, 497);
+  assert.equal(result.provisional_candidates, 497);
+  assert.equal(result.accepted_samples, 0);
   assert.equal(result.sample_count_sufficient, false);
   assert.equal(result.verdict, "BLOCKED_PENDING_INTEGRATED_EVIDENCE");
 });
