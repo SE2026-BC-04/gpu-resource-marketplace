@@ -56,6 +56,10 @@ def fixture_dirty_marker_path(database_lineage_sha256: str) -> Path:
 def process_is_alive(pid: int) -> bool:
     if type(pid) is not int or pid < 1:
         return False
+    if os.name == "nt":
+        # Windows os.kill(pid, 0) calls TerminateProcess; use the existing
+        # read-only process query and fail closed if it cannot be inspected.
+        return process_start_identity(pid) is not None
     try:
         os.kill(pid, 0)
         return True
@@ -112,6 +116,8 @@ def process_start_identity(pid: int) -> str | None:
                     handle, ctypes.byref(created), ctypes.byref(exited),
                     ctypes.byref(kernel_time), ctypes.byref(user_time),
                 ):
+                    return None
+                if exited.high or exited.low:
                     return None
                 filetime = (created.high << 32) | created.low
                 return f"windows:{filetime}"

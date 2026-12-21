@@ -28,6 +28,18 @@ from benchmarks.perf736.fixture_attestation import (
 from benchmarks.perf736.fixture_database import FixtureDatabaseError, _validate_fixture_inventory, database_identity_from_connection
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows process liveness regression")
+def test_windows_process_liveness_never_sends_a_signal(monkeypatch):
+    from benchmarks.perf736 import fixture_attestation
+
+    def no_signal(*args):
+        raise AssertionError("liveness must not terminate or signal a process")
+
+    monkeypatch.setattr(fixture_attestation.os, "kill", no_signal)
+    assert fixture_attestation.process_is_alive(os.getpid()) is True
+    assert fixture_attestation.process_is_alive(0) is False
+
+
 class FakeResult:
     def __init__(self, row=None, values=None):
         self.row = row
