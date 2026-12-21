@@ -177,7 +177,7 @@ def test_a_clamped_statement_timeout_really_cancels_a_slow_statement(native: dic
     assert caught.value.sqlstate == "57014"  # query_canceled, well before the configured 7s
 
 
-def test_a_clamped_lock_timeout_surfaces_its_sqlstate(native: dict[str, Any], probe_database: Engine) -> None:
+def test_a_clamped_lock_wait_is_cancelled_by_the_remaining_budget(native: dict[str, Any], probe_database: Engine) -> None:
     unit = _unit(native["gpm_manager_app"])
     lock = text("SELECT pg_advisory_xact_lock(902011)")
 
@@ -186,7 +186,8 @@ def test_a_clamped_lock_timeout_surfaces_its_sqlstate(native: dict[str, Any], pr
         with pytest.raises(DependencyUnavailable) as caught:
             unit.write(lambda tx: tx.execute(lock), budget_ms=400)
 
-    assert caught.value.sqlstate == "55P03"
+    # Clamped, both timeouts are the remaining time, so either may fire first; neither waits for the configured values.
+    assert caught.value.sqlstate in ("55P03", "57014")
 
 
 def test_a_budget_does_not_change_write_outcomes_abandon_or_cleanup(
