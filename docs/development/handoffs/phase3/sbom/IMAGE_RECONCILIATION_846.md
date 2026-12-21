@@ -6,6 +6,20 @@ Status: PARTIAL. This record binds the available image evidence to source HEAD
 `d4711857d3ce259fa4259ef166888cb31d58e230`. It does not claim complete
 component-level reconciliation, release acceptance, or a green Full CI run.
 
+## NV35–NV36 current-candidate evidence
+
+This addendum is for #338 HEAD `d31c7dcc08097475a0c069978ebcfc855a1fab19`, tree `2b86996d3768ae2fe6bbc4cbfc0f1ae8263b06d4`; the image table below remains historical image evidence for `846b713c`. Full CI `50897241982` is IN_PROGRESS and Concurrency CI `50897242009` is SUCCESS. Contracts job `157108432787` passed; its Foundry result is 237 PASS across unit, fuzz, invariant, vector and mutation tests, with ABI/pin and digest-vector checks. The job result does not make Full CI green.
+
+CACC-SLITHER-V1 passed its gate in that job. Artifact `17479920907` has ZIP SHA-256 `7a52897fae40cae873ea0766314acefc85cc5cb49431f39e8dfa1276ab26e063`; its report says `gate.passed=true` and no unresolved high/medium findings under the documented gate. Findings and vendor dispositions remain in the report; this does not mean zero findings or a waiver.
+
+The three committed CycloneDX 1.5 source-lock SBOMs passed structure/schema validation and blob hash verification: backend `a70c1bb30c21877fbb095588792ace08a9b11abc0fef41d399c294d9092be261`, frontend `33171450d70df7d1a7640c4d5c8b5393114554322854099164d3124bfd93db2d`, simulator `b64a56465940ba8552bf0d1f4d42cb631161ba4e2047c26fd01d7dace8838561`. These do not replace raw image CycloneDX JSON or the C11 source map/module mapping, which are not available in this local evidence packet.
+
+O2 materials are delivered outside Git. `SHA256SUMS` and `MANIFEST.tsv` each verify 19 entries (file hashes `6904D4375BF9CBDF11FF97F6DEE89A5BD5CCD9E4A08B708EF966684A33D24617` and `DA363B5684FC7AF8BB5608E4600E1DA9AC19387DAA9881A54A0943906DC166D6`); the retained legacy manifest verifies 12 entries. Four source RPM/NVR and license sets exist, but exact wheel ELF to source-build equivalence is unproven and libcrypt remains open.
+
+A02A artifact `17478897563` (ZIP SHA-256 `243871ef4d5cdb26bcccc85553e95476a85ec62f7fa4b6e4f2c08cf0501ac791`) labels its result `FOUR_CONTRACTS_VERIFIED_LOCALLY`, while its details report C-ABI not frozen, stale profile inventory, blocked manifest validation and `deploymentAllowed=false`. It is not an approved manifest, deployment authorization or finality proof. TV5's separate N=4 and PostgreSQL evidence is disposable projection evidence; authoritative consumer BOUND readback and provider-stream freshness remain NOT_RUN.
+
+The CI image transport/restore job passed, but no captured inspection binds `/app/dist/THIRD_PARTY_NOTICES.txt` and its expected hash to a final frontend image digest. Notice inclusion in the final image remains unverified. No tests were rerun and no acceptance state changed.
+
 ## Image and SBOM identity
 
 | Image | OCI manifest digest | Syft CycloneDX component count | Reported JSON SHA-256 |
@@ -14,7 +28,7 @@ component-level reconciliation, release acceptance, or a green Full CI run.
 | frontend | `a91748aa75b8c202eebbeea405a17cadd99e0f97c508e134b9889492a308c5a3` | 3,371 | `ca26911830cb1e4be5429055070a99fc92456a789c1455fac3834020e5969d40` |
 | simulator | `e9d092757bc07ae23380d010eb2878cc568fa368fea5162cc615d272a90753e6` | 3,429 | `c52eae5e8e30e4382343236430d90523453de19fd8d899d0002f275df8181746` |
 
-Evidence source: TV5 comment [7924522833](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7924522833), which reports the images restored and scanned in Full CI run `50877034399`. The source-lock SBOM JSON SHA-256 reported there is `33171450…` (full value/raw file not included in accessible evidence). Secret scan reported 0 findings. A later live check and TV5 correction [7924955146](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7924955146) confirm Full CI `50877034399` completed SUCCESS at this exact source HEAD/tree. CI success does not replace the missing raw component and source-map inputs listed below.
+Evidence source: TV5 comment [7924522833](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7924522833), which reports the images restored and scanned in Full CI run `50877034399`. The committed frontend source-lock SBOM SHA-256 is `33171450d70df7d1a7640c4d5c8b5393114554322854099164d3124bfd93db2d`; its full JSON is available at `frontend.lock.cdx.json`. Secret scan reported 0 findings. A later live check and TV5 correction [7924955146](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7924955146) confirm Full CI `50877034399` completed SUCCESS at this exact source HEAD/tree. CI success does not replace the missing raw image component and source-map inputs listed below.
 
 ## Frontend bundle and notices
 
@@ -36,9 +50,18 @@ verified.
 
 ## Missing inputs and limits
 
-To finish reproducible C10/C11 reconciliation, attach the three raw CycloneDX
-JSON files with the hashes above, the full source-lock SBOM JSON and its complete
-hash, and the raw C11 source map (or its complete module mapping list). The
+The three committed source-lock CycloneDX SBOMs are directly usable and their
+blob hashes verify as follows: `backend.lock.cdx.json`:
+`a70c1bb30c21877fbb095588792ace08a9b11abc0fef41d399c294d9092be261`;
+`frontend.lock.cdx.json`:
+`33171450d70df7d1a7640c4d5c8b5393114554322854099164d3124bfd93db2d`;
+`simulator.lock.cdx.json`:
+`b64a56465940ba8552bf0d1f4d42cb631161ba4e2047c26fd01d7dace8838561`.
+They are CycloneDX 1.5 JSON and passed the repository structure/schema checks.
+They are lock SBOMs, not raw image SBOMs. To finish reproducible C10/C11
+reconciliation, the three raw image CycloneDX JSON files and the raw C11 source
+map (or complete module-to-package mapping) remain missing. Do not request the
+lock SBOMs or bundle provenance again. The
 historical b295 snapshot is preserved verbatim in
 `IMAGE_RECONCILIATION_338_B295.md`. Its exact blob is unchanged from artifact
 commit `2c1afe51`; it records b295 image digests, bundle hashes, five then-open
