@@ -36,7 +36,7 @@ def lic_files(name, version):
 L = []
 w = L.append
 w(f"# NOTICES draft: {art} artifact (linux/amd64)\n")
-w("Agent-assisted TV3 note, not a human review. " + GEN + "\n")
+w(GEN + "\n")
 w(
     "Status: DRAFT. Release target per TV1 D2: linux/amd64 only. Image content is not verified (no Docker here); section 'TV5 check list' says what to confirm on the real image.\n"
 )

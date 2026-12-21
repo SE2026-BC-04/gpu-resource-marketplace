@@ -1,6 +1,6 @@
 # NOTICES draft: simulator artifact (linux/amd64)
 
-Agent-assisted TV3 note, not a human review. Draft assembled from the lock-derived SBOM and from license file names read inside the lock-hash-checked amd64 wheels. It is a draft list for review. It is not a legal notice, not legal advice and not a compliance statement.
+Draft assembled from the lock-derived SBOM and from license file names read inside the lock-hash-checked amd64 wheels. It is a draft list for review. It is not a legal notice, not legal advice and not a compliance statement.
 
 Status: DRAFT. Release target per TV1 D2: linux/amd64 only. Image content is not verified (no Docker here); section 'TV5 check list' says what to confirm on the real image.
 

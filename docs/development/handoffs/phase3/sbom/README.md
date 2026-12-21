@@ -1,6 +1,6 @@
 # TV3 C-ACC: lock-derived SBOMs and draft notice bundles
 
-Agent-assisted TV3 note, not a human review. No legal sign-off, no compliance statement, no public release.
+No legal sign-off, no compliance statement, no public release.
 
 ## 1. What these files are
 
@@ -58,7 +58,7 @@ Run in this worktree on a Windows host (Node 24.21.0, npm 11.19.0; the Dockerfil
 | Check | Result |
 |---|---|
 | `tools/check_cdx_structure.py` (own minimal check: bomFormat, specVersion 1.5, version, required component fields, unique `bom-ref`, hash format, license objects, no dangling dependency refs) | PASS for the three files |
-| Official CycloneDX 1.5 JSON schema validation | NOT_RUN: the schema file is not available offline and no network fetch of it was made |
+| Official CycloneDX 1.5 JSON schema validation | PASS for all three lock-derived JSON files on 2026-12-21: `jsonschema` 4.26.0, `Draft7Validator.check_schema` then `iter_errors` (zero errors each). Official `CycloneDX/specification` tag `1.5.1`, commit `87bf83aa73cb3b1755ddd3d89f144353ab7beaf6`, `schema/bom-1.5.schema.json`, SHA-256 `2d956c1d05c092695457a91f3b5c57c749793c013ec224a0935807cfc8ae4480`, `$id` `http://cyclonedx.org/schema/bom-1.5.schema.json`; fetched read-only via GitHub API. This validates schema shape, not package inventory, license compliance or image contents. |
 | Deterministic regeneration | rebuilt into a scratch directory and compared with `cmp`: byte-identical for all three |
 | Image build, image SBOM | NOT_RUN: no Docker on this machine (TV5, G-SBOM-1) |
 

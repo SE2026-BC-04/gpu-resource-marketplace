@@ -221,7 +221,7 @@ No option is recommended. TV1 owns the choice.
 | Base image Debian, Python and Node tool license inventory | needs the pulled base image |
 | Tests, ruff, pytest | docs-only change; not applicable |
 | O1 replacement trial and rebuild (D2) | W58: NOT_RUN: Windows host, no Docker, no Linux build; steps in section 15 |
-| Official CycloneDX 1.5 JSON schema validation of `sbom/*.cdx.json` | NOT_RUN: schema not available offline; only an own structural check was run (`sbom/README.md` section 5) |
+| Official CycloneDX 1.5 JSON schema validation of `sbom/*.cdx.json` | PASS on 2026-12-21 for all three lock-derived JSON files; official schema source, pinned revision and SHA-256 are in `sbom/README.md` section 5. This is not image SBOM validation. |
 | Source RPMs and tarballs of the bundled libraries | NOT_RUN: only reachability was checked and five license files were read (section 12.2) |
 
 ## 10. Commands TV5 can run on the real images
@@ -418,3 +418,16 @@ This is a list of inputs. It does not say which of them a distributor must provi
 | Other gaps | unchanged | |
 
 Section 11 row text for the crosswalk is updated in the W58 report; the crosswalk file is not edited.
+
+## 17. Follow-up validation on the local #338 candidate (2026-12-21)
+
+The three committed lock-derived CycloneDX 1.5 JSON files pass the official Draft 7 schema at the pinned CycloneDX specification revision and hash recorded in `sbom/README.md` section 5 (zero errors, 43/23/3 components). This checks serialization only. Deterministic regeneration and the local structure check also pass; the three SBOM files themselves remain byte-identical to `83af87ba`.
+
+| Gate | Local result | Remaining evidence |
+|---|---|---|
+| G-SBOM-2 | OPEN: 15 bundled `psycopg-binary` libraries inventoried, but five upstream license texts and some exact build versions remain unverified | Read and hash the five source license texts, pin exact package/build identity, then compare with the actual linux/amd64 image |
+| G-SBOM-4 | PASS for the six specifically enumerated native wheels in section 13; whole image inventory OPEN | TV5 checks installed files and transitive native libraries in the exact image |
+| G-SBOM-5 | PASS for the measured Windows lock-based `dist/` (React, React DOM, scheduler); image confirmation NOT_RUN | TV5 checks built linux/amd64 `dist/` and its license/notice contents (C4/C11) |
+| G-SBOM-7 | OPEN: three draft NOTICES regenerated consistently, with attribution preserved; image license-file survival NOT_RUN | TV5 verifies each image's license/notice files and third-party obligations |
+
+O1 replacement/relink trial and O3 rebuild are **NOT_RUN**: this host has no Docker executable or Linux image builder. O2 is an input/source location list, not a complete delivered corresponding-source package. The lockfile, an installed Windows environment and a linux/amd64 image are three distinct inventories; no equality is claimed. G-LGPL-1 and G-REL-1 remain OPEN for TV1 and the responsible legal reviewer. This follow-up does not change TV5 C1-C12, authorize a release, or make a compliance conclusion.
