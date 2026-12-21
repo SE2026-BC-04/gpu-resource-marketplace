@@ -57,7 +57,8 @@ ADMISSION = "0026_b_admit_admission"
 SETTLEMENT = "0027_settlement_obligation"
 AUTHORITY = "0028_dispute_authority"
 QUARANTINE = "0029_provider_quarantine_guard"
-HEAD = "0030_c_faucet_store"
+FAUCET = "0030_c_faucet_store"
+HEAD = "0031_dispute_evidence_version"
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -606,9 +607,9 @@ def test_each_revision_names_its_approved_heads_and_the_fence_keeps_the_parent_g
     fence = script.get_revision(REVISION).module
     parent = script.get_revision(PARENT).module
 
-    assert list(script.get_heads()) == ["0030_c_faucet_store"]
+    assert list(script.get_heads()) == ["0031_dispute_evidence_version"]
     assert script.get_revision(REVISION).down_revision == PARENT
-    assert parent.APPROVED_HEADS == (PARENT, REVISION, UNIQUE_KEY, PROVISIONING, HOLD, RECOVERY, PURGE, DISPUTE, ADMIN, RECEIPT, STORAGE, CHAIN, WALLET, RELAY, INTENT, LISTING, PROVIDER, ADMISSION, SETTLEMENT, AUTHORITY, QUARANTINE, HEAD)
+    assert parent.APPROVED_HEADS == (PARENT, REVISION, UNIQUE_KEY, PROVISIONING, HOLD, RECOVERY, PURGE, DISPUTE, ADMIN, RECEIPT, STORAGE, CHAIN, WALLET, RELAY, INTENT, LISTING, PROVIDER, ADMISSION, SETTLEMENT, AUTHORITY, QUARANTINE, FAUCET, HEAD)
     assert fence.APPROVED_HEADS == (REVISION, UNIQUE_KEY, PROVISIONING, HOLD, RECOVERY, PURGE, DISPUTE, ADMIN, RECEIPT, STORAGE, CHAIN, WALLET, RELAY, INTENT, LISTING, PROVIDER, ADMISSION, SETTLEMENT, AUTHORITY, QUARANTINE, HEAD)
     assert fence.METADATA_GRANTS == parent.METADATA_GRANTS + fence.FENCE_GRANTS
 

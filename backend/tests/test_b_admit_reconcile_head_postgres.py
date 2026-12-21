@@ -31,7 +31,7 @@ from gpu_marketplace.escrow_intents.admission import AbortResult, AdmitResult
 from gpu_marketplace.repositories.escrow_admission import PostgresIntentAbort, PostgresIntentAdmission
 from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, MANAGER_IDENTITY, PostgresUnitOfWork
 
-HEAD = "0030_c_faucet_store"
+HEAD = "0031_dispute_evidence_version"
 LANDED = "0026_b_admit_admission"
 
 FUNCTIONS = (

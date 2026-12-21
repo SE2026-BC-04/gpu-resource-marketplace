@@ -59,6 +59,7 @@ class RoleNames:
     relay_group: str = "gpm_relay_rw"
     relay_login: str = "gpm_relay_app"
     admission_owner: str = "gpm_admission_owner"
+    evidence_reader: str = "gpm_evidence_reader"
 
     def __post_init__(self) -> None:
         for name in (
@@ -69,6 +70,7 @@ class RoleNames:
             self.indexer_group, self.indexer_login,
             self.relay_group, self.relay_login,
             self.admission_owner,
+            self.evidence_reader,
         ):
             if not ROLE_NAME_PATTERN.fullmatch(name):
                 raise ValueError("role name must match ^[a-z][a-z0-9_]{0,62}$")
@@ -176,6 +178,9 @@ def _definitions(names: RoleNames) -> tuple[tuple[str, bool, set[str], set[str] 
         (names.relay_group, False, set(), {names.relay_login}),
         (names.relay_login, True, {names.relay_group}, set()),
         (names.admission_owner, False, set(), set()),
+        # The inert NOLOGIN group of the protected evidence reader (0031). Members are not judged here: an operator's
+        # login membership is a separately approved step. Migration 0031 and readiness pin that it has none today.
+        (names.evidence_reader, False, set(), None),
     )
 
 
