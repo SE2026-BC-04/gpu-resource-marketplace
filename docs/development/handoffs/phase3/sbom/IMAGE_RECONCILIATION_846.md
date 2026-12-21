@@ -36,11 +36,20 @@ verified.
 
 ## Missing inputs and limits
 
-To finish reproducible reconciliation, attach the three raw CycloneDX JSON
-files with the hashes above, the full source-lock SBOM JSON and its complete
+To finish reproducible C10/C11 reconciliation, attach the three raw CycloneDX
+JSON files with the hashes above, the full source-lock SBOM JSON and its complete
 hash, and the raw C11 source map (or its complete module mapping list). The
-five bundled native-library source/license gaps remain tracked in the existing
-`IMAGE_RECONCILIATION_338_B295.md`; this record does not assert those gaps are
-closed. Package presence in an image does not by itself establish runtime
-reachability. The vulnerability disposition is in
-`TV3_VULNERABILITY_TRIAGE_846.csv` and is preliminary/non-waiver.
+historical b295 snapshot is preserved verbatim in
+`IMAGE_RECONCILIATION_338_B295.md`. Its exact blob is unchanged from artifact
+commit `2c1afe51`; it records b295 image digests, bundle hashes, five then-open
+native-library materials and evidence limits. It is not current-image evidence. Later local O2 work matched four auditwheel-SBOM
+source NVRs for the lock-matching psycopg_binary 3.3.6 Linux/x86_64 wheel to
+source RPMs and extracted license materials: e2fsprogs/libcom_err, keyutils,
+libselinux and pcre. The source-delivery manifest and materials are kept outside
+Git because they include RPM archives. Exact binary-to-source build equivalence
+is not attested by the wheel SBOM alone. `libcrypt` remains open: the wheel ELF
+does not match the tested glibc RPM binary and the wheel SBOM does not provide
+the exact provider NVR/build. O2 is therefore PARTIAL, not closed. Package
+presence in an image does not by itself establish runtime reachability. The
+vulnerability disposition is in `TV3_VULNERABILITY_TRIAGE_846.csv` and is
+preliminary/non-waiver.
