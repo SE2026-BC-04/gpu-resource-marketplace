@@ -3,8 +3,9 @@
 Agent-assisted TV3 note, not a human review.
 
 - **Delivery:** C-PREFLIGHT. **Decision:** DEC-P3-CACC-DISPOSITION-03 D1/D3.
-- **Owner:** TV3 (preparation only). **Decides:** TV1. **Status:** evidence for review. Nothing here approves, grants,
-  rotates or activates anything.
+- **Owner:** TV3 (preparation only). **Decides:** TV1. **Status:** section 6 records TV1's D3 decisions of [DEC-P3-TV3-CUSTODY-SBOM-READER-04](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7915193004)
+  (items 1 to 8 and 10 CLOSED by TV1, item 9 HOLD, the 48h delay `PENDING_PARAMS`). Nothing here approves, grants,
+  rotates or activates anything; the section 4 runbook is accepted in principle only and still needs an Anvil rehearsal.
 - **Not in this note:** real credentials, any key or mnemonic, any public chain or Sepolia value, a release manifest,
   production custody, a signer service, an ACL or production parameter (`PENDING_PARAMS` stays).
 
@@ -133,19 +134,30 @@ retired. A pass of the validator for a disposable chain is not evidence for a re
   function-level view read from the sources.
 - The producer grants roles with the governance account and renounces nothing else; it is test machinery, not the custody
   procedure of section 4.
-- The 4.1 ordering (grant new, switch, revoke old) is TV3's proposal for review; it has not been rehearsed on a node in this work.
+- The 4.1 ordering (grant new, switch, revoke old) is accepted in principle by TV1 (section 6 item 8); the Anvil rehearsal TV1
+  requires before acceptance has not been run (NOT_RUN, owner TV3).
 
-## 6. Decisions TV1 must still make (all OPEN)
+## 6. TV1 decisions (D3, items 1 to 10)
 
-| # | Decision | Status |
+Source: [DEC-P3-TV3-CUSTODY-SBOM-READER-04](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7915193004), section "D3", items 1 to 10, made at reviewed HEAD `a49fad0b`. These are design, implementation and evidence
+scope decisions, not release, activation, live custody or legal sign-off. Summaries below follow the comment; the comment
+text governs.
+
+| # | Decision (summary of TV1's text) | Status |
 |---|---|---|
-| 1 | Who is the admin/governance holder on each contract, and is it an EOA, multisig or contract; where its key is stored | OPEN |
-| 2 | Key generation and storage for each service lane (faucet, registry, binder, settlement, pauser, anchor) and for the quote signer, and whether any is shared across lanes | OPEN |
-| 3 | Who may trigger a signature (approvals, limits, two-person rule) for SETTLEMENT and the admin, given section 2 | OPEN |
-| 4 | Admin transfer delay and any other production parameter | OPEN, `PENDING_PARAMS` |
-| 5 | Rotation cadence and the trigger list for emergency revocation; who may order 4.3 | OPEN |
-| 6 | Backup, recovery and destruction of retired keys; audit trail kept per procedure | OPEN |
-| 7 | Whether PAUSER may be a separate lower-trust key from BINDER and SETTLEMENT | OPEN |
-| 8 | Approval of the section 4 ordering, after a rehearsal on a disposable node if wanted | OPEN |
-| 9 | Any Sepolia rehearsal, the `release` manifest class and its `approval`, activation | OPEN, separate decision, not prepared here |
-| 10 | Whether the disposable observed manifest in `artifacts/` is accepted as the D3 evidence of an observed deployment, and where it is stored | OPEN |
+| 1 | Governance/admin of all four contracts: direction is a 2-of-3 multisig, TV1 coordinating, three independent key holders; no personal EOA as the release admin. Actual holders, addresses, multisig implementation and devices/custody need separate approval; no real key is created in this work | CLOSED by TV1 |
+| 2 | Separate keys for FAUCET_MINTER, REGISTRAR, BINDER, SETTLEMENT, PAUSER, ANCHOR_PUBLISHER and QUOTE_SIGNER; no key shared between lanes; no key or mnemonic in Git, logs, images, manifests or clients. Generation by CSPRNG in suitable custody (encrypted secret store or isolated signer), least privilege; only disposable test keys in rehearsal. TV3 describes provenance; TV5 designs runtime composition when separately decided | CLOSED by TV1 |
+| 3 | The SETTLEMENT service signs only for a canonical committed obligation, with the exact deployment, action, payer, payee, amount and the agreed guards (no arbitrary signing, no human co-signature per transaction). ADMIN acts through the 2-of-3 multisig, with operator/reviewer separation and an auditable request. No change to the settlement/business oracle or signer authority | CLOSED by TV1 |
+| 4 | A 48h admin-transfer delay is proposed for release design and rehearsal only. The production value stays `PENDING_PARAMS` until there is evidence and TV1 approves the exact manifest. Anvil's 1 second is not a production default; no other parameter is chosen | CLOSED by TV1 as a proposal; value `PENDING_PARAMS` |
+| 5 | Custody review at least every 90 days; rotation by risk, expiry or owner change (no automatic on-chain key change). Emergency triggers: suspected compromise, unintended signing or grant, loss of control, integrity drift. TV1 or authorized governance coordinates; the pauser may pause under the incident policy and governance revokes by quorum. Pause is not a SETTLEMENT lock | CLOSED by TV1 |
+| 6 | Encrypted, separated backups with restore tested in a disposable environment, access control and a log (decision, holder transition, manifest revision, chain tx and readback). Retired keys follow the retention/recovery policy and are never reused; no secret is written to evidence | CLOSED by TV1 |
+| 7 | PAUSER is an independent, lower-trust, pause-only lane/key with no BINDER, SETTLEMENT or admin rights; resume stays admin-only | CLOSED by TV1 |
+| 8 | The section 4 runbook is accepted in principle; an Anvil rehearsal is REQUIRED before acceptance. Planned rotation: quiesce/drain the lane, grant new, verify, switch, revoke old, verify, new immutable manifest revision; no dual-active signing and no duplicate send. Compromise: revoke the compromised service key through governance before replacement, stop the affected lane, pause funding where suitable (settle and reclaim keep working per the contract). A new QUOTE_SIGNER is always a fresh address; verify retirement and no regrant. ADMIN transfer checks all four contracts, pending state and delay, and a partial transition fails closed. The rehearsal is not a real chain operation | CLOSED by TV1 in principle; Anvil rehearsal NOT_RUN, owner TV3 (required before acceptance) |
+| 9 | Sepolia or any public chain, release manifest class and approval, real key generation or provisioning, and any live grant, rotation, deploy or activation | HOLD, separate TV1 clearance |
+| 10 | The W49 observed disposable manifest, evidence and ledger are accepted as a D3 observed-deployment TEST artifact only (Anvil 31337, `releaseReady=false`). Store the artifacts immutably (manifest, evidence, ledger, hashes, provenance), keep scoped `-text` for the hash-bound bytes, report the negative controls. The original node is gone, so no live revalidation is claimed. It is not custody acceptance or release acceptance and is not to be promoted to the final D2/release manifest | CLOSED by TV1 (scope above) |
+
+Consequences recorded here:
+
+- The 48h delay is a proposal for release rehearsal only; section 4.4 still names the disposable 1 second as an observation, and no production delay exists.
+- Section 4 acceptance is conditional. Until the Anvil rehearsal runs and its result is recorded, section 4 is "accepted in principle", not accepted. Rehearsal status: NOT_RUN. Owner: TV3.
+- Item 9 stays HOLD: nothing in this note authorizes a public-chain step, real key or release manifest.

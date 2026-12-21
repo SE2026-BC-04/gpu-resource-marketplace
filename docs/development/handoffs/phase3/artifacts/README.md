@@ -11,6 +11,22 @@ Agent-assisted TV3 note, not a human review.
 - Keys: only Anvil's well-known public dev accounts (the public test mnemonic named in the Anvil command below). No key,
   mnemonic or secret is stored in any file here. These accounts are never production material.
 
+## Acceptance scope (TV1, D3 item 10)
+
+Per [DEC-P3-TV3-CUSTODY-SBOM-READER-04](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7915193004) (section "D3", item 10), TV1 accepted these files as a **D3 observed-deployment TEST artifact only** (Anvil chain
+31337, `releaseReady=false`).
+
+- It is **not** the final D2 or release manifest, and must not be promoted to one.
+- It is **not** custody acceptance and **not** release acceptance. Custody item 9 (Sepolia, release manifest class, real
+  keys, live grant/rotation/deploy/activation) stays HOLD.
+- The original Anvil node is gone, so no live revalidation is claimed; the validation result below was taken while the node ran.
+- Immutable storage: the manifest, evidence and ledger are kept byte-exact with the hashes and provenance in the table below.
+  The bytes of these three files were not changed by this note.
+- Scoped `-text` rule: `.gitattributes` in this directory sets `-text` for the hash-bound bytes, so no checkout, autocrlf or
+  eol conversion can alter them. Do not remove or widen it; any change to a file here changes its hash and needs a new run
+  and a new revision.
+- Negative controls are reported in the validation section below.
+
 | Item | Value |
 |---|---|
 | Produced (UTC) | 2026-12-21T11:27:11Z (manifest `createdAt`) |
