@@ -245,3 +245,80 @@ The scan must also be re-run on the final integrated candidate and the exact RC.
 | Lock parse and `uv pip compile` regeneration (scratch) | PASS, identical but for the header |
 | Linux run | NOT_RUN (BLOCKED, no Linux host) |
 | Upstream `v5.6.1` tag comparison of `Math.sol` | NOT_RUN |
+
+## 7. Per-finding dispositions (TV1 D1)
+
+Agent-assisted TV3 note, not a human review. This section records, and does not extend, the decision. Decision:
+DEC-P3-CACC-DISPOSITION-03 D1 (TV1, thangSy221105), https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7905572099. TV1 approved eleven exact per-finding
+dispositions, each `FALSE_POSITIVE`; commit `d92cd844` recorded them in `contracts/tools/static-analysis/dispositions.json`
+with 45 wrapper tests. The pinned scanner, detector inventory, severities and config are unchanged. There is no blanket
+exclusion, suppression or baseline: the original detector and severity stay visible in the report.
+
+### 7.1 The eleven rows
+
+| ID (first 8) | Detector, impact/confidence | Location | Decision | Evidence pointers |
+|---|---|---|---|---|
+| `321d1fef` | divide-before-multiply, Medium/Medium | vendor `Math.sol#206-277` (247, 274) | FALSE_POSITIVE | `TV3_C05B_OZ_FINDINGS_PACKET.md`; `contracts/test/OzMathMulDivDifferential.t.sol` 18/18; TV5 comment 7888041882 |
+| `3e21bbc4` | divide-before-multiply, Medium/Medium | vendor `Math.sol#317-363` (339, 341-348), `invMod` | FALSE_POSITIVE | `TV3_C05B_OZ_FINDINGS_PACKET.md`; `contracts/test/OzMathMulDivDifferential.t.sol` 18/18; TV5 comment 7888041882 |
+| `46101a43` | divide-before-multiply, Medium/Medium | vendor `Math.sol#206-277` (244, 268) | FALSE_POSITIVE | `TV3_C05B_OZ_FINDINGS_PACKET.md`; `contracts/test/OzMathMulDivDifferential.t.sol` 18/18; TV5 comment 7888041882 |
+| `65314471` | divide-before-multiply, Medium/Medium | vendor `Math.sol#206-277` (244, 259) | FALSE_POSITIVE | `TV3_C05B_OZ_FINDINGS_PACKET.md`; `contracts/test/OzMathMulDivDifferential.t.sol` 18/18; TV5 comment 7888041882 |
+| `684a2449` | divide-before-multiply, Medium/Medium | vendor `Math.sol#206-277` (244, 266) | FALSE_POSITIVE | `TV3_C05B_OZ_FINDINGS_PACKET.md`; `contracts/test/OzMathMulDivDifferential.t.sol` 18/18; TV5 comment 7888041882 |
+| `7a163fd4` | divide-before-multiply, Medium/Medium | vendor `Math.sol#206-277` (244, 267) | FALSE_POSITIVE | `TV3_C05B_OZ_FINDINGS_PACKET.md`; `contracts/test/OzMathMulDivDifferential.t.sol` 18/18; TV5 comment 7888041882 |
+| `96bc6818` | unused-return, Medium/Medium | first-party `src/JobEscrow.sol#257-263` (259) | FALSE_POSITIVE | `TV3_C05B_FINDING_96BC6818_PACKET.md`; `contracts/test/JobEscrowQuoteSignature.t.sol` 19/19; TV5 comment 7888041882 |
+| `b635b994` | divide-before-multiply, Medium/Medium | vendor `Math.sol#206-277` (244, 264) | FALSE_POSITIVE | `TV3_C05B_OZ_FINDINGS_PACKET.md`; `contracts/test/OzMathMulDivDifferential.t.sol` 18/18; TV5 comment 7888041882 |
+| `cb31e5c0` | incorrect-exp, High/Medium | vendor `Math.sol#206-277` (259) | FALSE_POSITIVE | `TV3_C05B_OZ_FINDINGS_PACKET.md`; `contracts/test/OzMathMulDivDifferential.t.sol` 18/18; TV5 comment 7888041882 |
+| `d92beaa2` | divide-before-multiply, Medium/Medium | vendor `Math.sol#206-277` (244, 263) | FALSE_POSITIVE | `TV3_C05B_OZ_FINDINGS_PACKET.md`; `contracts/test/OzMathMulDivDifferential.t.sol` 18/18; TV5 comment 7888041882 |
+| `df415df7` | divide-before-multiply, Medium/Medium | vendor `Math.sol#206-277` (244, 265) | FALSE_POSITIVE | `TV3_C05B_OZ_FINDINGS_PACKET.md`; `contracts/test/OzMathMulDivDifferential.t.sol` 18/18; TV5 comment 7888041882 |
+
+Full ids are in `dispositions.json` (64 hex characters each; the first 8 characters above are unique within the 83
+findings). OpenZeppelin rows also cite OpenZeppelin Contracts 5.6.1 (lock integrity `sha512-Ly6SlsVJ3mj+...`) and installed
+`Math.sol` SHA-256 `bdfdbe133991c0c78042957ff5cd97167926fcaf6d15664f3835a076cb066457`. The reviewer is TV5 for every row;
+the approver is TV1.
+
+### 7.2 Revalidation on candidate `d92cd844`
+
+| Check | Result |
+|---|---|
+| High/Medium ids in the offline report `reports/cacc-slither-v1.json` versus `dispositions.json` | PASS: the same 11 ids |
+| High/Medium ids in the real Linux CI report (run 50778618549, artifact `cacc-slither-v1-linux`) versus `dispositions.json` | PASS: the same 11 ids; all 83 ids equal the offline report |
+| Installed `Math.sol` SHA-256 after `npm ci --ignore-scripts` | PASS: `bdfdbe13...6457`, equal to the value in the dispositions (computed by TV3 on a separate checkout) |
+| Lock integrity | PASS: `contracts/package-lock.json` pins OpenZeppelin Contracts 5.6.1 with the integrity value cited in the dispositions |
+| Foundry in the same CI run (contracts job, before the scanner step) | 237/237 PASS, read from the CI log |
+
+Not re-run in this documentation commit: the scanner, forge, and the wrapper tests (docs only).
+
+### 7.3 What is NOT claimed
+
+- A CI run with the dispositions applied on the exact head: **NOT_RUN** until a run is linked. The CI run above scanned
+  without the dispositions and its gate was red, as expected.
+- No acceptance of static analysis. Status stays as recorded elsewhere; TV5 has not yet independently checked the recorded
+  rows against `dispositions.json`, and a TV1 or reviewer acceptance of the final candidate is separate.
+- Nothing about Low or Informational findings changes (section 7.4).
+
+### 7.4 Low and Informational review status
+
+The review record is still section 3.2 (first-party) and section 3.3 (vendor); the dispositions do not touch them. The CI
+report has 13 Low + 59 Informational = 72. Coverage check against the CI report:
+
+| Group | In the CI report | Covered by | Status |
+|---|---|---|---|
+| First-party timestamp, Low | 4 | 3.2 rows `1cf861ba`, `08ff68d9`, `f8035f2d`, `f0c26f91` | covered |
+| First-party pragma, Informational | 1 | 3.2 row `3b017a98` | covered |
+| Vendor timestamp, Low | 9 | 3.3 | covered |
+| Vendor assembly, Informational | 45 | 3.3 | covered |
+| Vendor too-many-digits, Informational | 7 | 3.3 | covered |
+| Vendor solc-version, Informational | 4 | 3.3 | covered |
+| Vendor naming-convention, Informational | 2 | 3.3 | covered |
+| Total | 72 | | 0 OPEN by count and detector; the 3.2/3.3 dispositions remain NO_ACTION for reviewer confirmation, not independently confirmed |
+
+### 7.5 Drift rule
+
+Any change of a finding id, the OpenZeppelin version or lock integrity, the installed `Math.sol` hash, a scanned path or
+the scanner, config or detector set invalidates the affected row until it is reviewed again. A new High or Medium finding
+is not covered by any row.
+
+### 7.6 Committed offline report
+
+`contracts/tools/static-analysis/reports/cacc-slither-v1.json` is unchanged by this commit and by `d92cd844`. It still
+shows the pre-disposition scan (`gate.passed` false, 11 unresolved). It is not regenerated and not edited here; the
+wrapper applies the dispositions at run time.
