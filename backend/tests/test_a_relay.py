@@ -24,6 +24,7 @@ from gpu_marketplace.common.chain_values import (
     CommitOutcomeUnknown,
     DeploymentKey,
 )
+from gpu_marketplace.repositories.faucet import VerifiedReservation
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _SIGNING_KEY = PrivateKey((97).to_bytes(32, "big"))
@@ -685,8 +686,13 @@ def test_live_attempt_progresses_when_finalized_precondition_is_false(
         fingerprint=action.call_fingerprint(),
         proof=replace(PROOF, deployment=action.deployment, action_id=action.action_id),
     )
+    reservation = (
+        VerifiedReservation(action.obligation_id, action.action_id, action.deployment)
+        if action.kind is p.ActionKind.MINT_CLAIM
+        else None
+    )
 
-    assert worker.step(item, view) == "SUBMITTED"
+    assert worker.step(item, view, reservation_verification=reservation) == "SUBMITTED"
     (first,) = worker.store.read_attempts.return_value
     worker.send.reset_mock()
     worker.store.authorize_send.reset_mock()
@@ -694,7 +700,12 @@ def test_live_attempt_progresses_when_finalized_precondition_is_false(
     finalized = replace(view, proof=replace(view.proof, precondition_code=precondition))
     if replace_live_attempt:
         worker.store.read_attempt_by_id.return_value = first
-        result = worker.step(item, finalized, replace_hash=first.tx_hash)
+        result = worker.step(
+            item,
+            finalized,
+            replace_hash=first.tx_hash,
+            reservation_verification=reservation,
+        )
         assert result == "SUBMITTED"
         replacement_tx = worker.store.open_attempt.call_args.args[1]
         assert replacement_tx.replaces == first.attempt_id
@@ -702,7 +713,7 @@ def test_live_attempt_progresses_when_finalized_precondition_is_false(
         worker.store.read_attempt_by_id.assert_called_once_with(first.attempt_id)
         worker.send.assert_called_once_with(replacement_tx.signed_tx)
     else:
-        assert worker.step(item, finalized) == "SUBMITTED"
+        assert worker.step(item, finalized, reservation_verification=reservation) == "SUBMITTED"
         worker.store.open_attempt.assert_called_once()
         worker.store.authorize_send.assert_called_once_with(CLAIM, first.attempt_id)
         worker.send.assert_called_once_with(first.signed_tx)
@@ -990,6 +1001,11 @@ def test_canonical_digest_before_signing(relay, kind):
                 VIEW,
                 fingerprint=a.call_fingerprint(),
                 proof=replace(PROOF, deployment=a.deployment),
+            ),
+            reservation_verification=(
+                VerifiedReservation(a.obligation_id, a.action_id, a.deployment)
+                if a.kind is p.ActionKind.MINT_CLAIM
+                else None
             ),
         )
 
