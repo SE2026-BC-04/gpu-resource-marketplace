@@ -78,3 +78,9 @@ test_a_role_that_holds_the_minter_role_is_found_for_each_of_the_four_roles PASSE
 
 - `RoleExpectation` has no production caller; the only constructor outside `role_check.py` is the test fixture, now a complete four-role map. The change adds a construction check only: the read-only chain path and its fail-closed mapping (`UNREADABLE`, non-boolean answers, reader without methods) are unchanged, as are the admin-drift, signer-is-admin, minter-exclusivity and incompatible-privilege checks.
 - The canonical set equals `{role.value for role in SignerRole} - {FAUCET_MINTER}` (asserted by a test); `QUOTE_SIGNER` and `PAUSER` hold no relay lane and keep their separate-key and role gates (`c-abi/ROLES_DEPLOYMENT.md`).
+
+## Addendum: patch hash reconciliation (TV5 comment 7937871284)
+
+The published hashes `b3ccf28e...` (`git diff 105290ac^ 105290ac`) and `2b697024...` (`git format-patch -1 105290ac --stdout`) were produced with Git 2.45.1.windows.1 in a repository where the automatic `core.abbrev` is 8 characters. TV5 got `b6df01b7...` and `f4fa26b9...` with Git 2.43.0 in a clean worktree. The cause is output rendering, not content: with `-c core.abbrev=8` the diff hash is `b3ccf28e...`, with `-c core.abbrev=7` it is `b6df01b7...`; `git format-patch` also ends with the Git version trailer, and with abbrev 7 and the trailer set to `2.43.0` it is `f4fa26b9...`. `core.autocrlf` (false, input, true) does not change these outputs and the patch contains no CR bytes. The published hashes are kept as recorded.
+
+Canonical, abbreviation-independent patch: `git diff --full-index --no-color --no-ext-diff 105290ac^ 105290ac | sha256sum` = `7ddb1d3961242e64830fbfda9e5d0679107fb969729e7aaecfa7bc974f4af744` (13,542 bytes; identical to `git show --full-index --format= 105290ac`).
