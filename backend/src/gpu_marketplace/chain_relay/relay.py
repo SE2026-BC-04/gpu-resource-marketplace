@@ -205,7 +205,6 @@ def _consistent_history(
             return False
     return excluded <= mined and not mined.intersection(unresolved)
 
-
 @dataclass(frozen=True)
 class Observation:
     """Trusted finalized view for this lane and action. Event already decoded against pinned ABI."""
@@ -217,23 +216,6 @@ class Observation:
     receipt: p.Finality | None = None
     mined_hash: bytes | None = None
     retry_cleared: bool = False
-
-
-@dataclass(frozen=True)
-class RelaySelection:
-    """One bounded selection made after open-lane recovery has been checked."""
-
-    items: tuple[p.PendingAction, ...]
-    open_attempt: bool
-
-
-@dataclass(frozen=True)
-class PendingRelaySend:
-    """A persisted attempt waiting for a fresh Manager reservation read before send."""
-
-    pending: p.PendingAction
-    claim: p.LaneClaim
-    attempt: p.StoredAttempt
 
 
 @dataclass(frozen=True)
@@ -255,18 +237,10 @@ class Relay:
         action: p.NewAction,
         attempt: p.SignedAttempt | p.StoredAttempt,
         previous: p.StoredAttempt | None = None,
-        *,
-        reservation_verification=None,
     ) -> str | None:
         context_reader = self.validation_context
         if context_reader is None:
             return "VALIDATION_REQUIRED"
-        if action.kind is p.ActionKind.MINT_CLAIM:
-            if reservation_verification is not None:
-                if not self._reservation_matches(action, reservation_verification):
-                    return "VALIDATION_REFUSED"
-            elif not getattr(context_reader, "_faucet_reservation_guard", False):
-                return "VALIDATION_REQUIRED"
         replaces = attempt.replaces
         if replaces is None:
             if previous is not None:
@@ -323,14 +297,6 @@ class Relay:
             return "VALIDATION_REFUSED"
         return None
 
-    @staticmethod
-    def _reservation_matches(action: p.NewAction, verification) -> bool:
-        return (
-            getattr(verification, "obligation_id", None) == action.obligation_id
-            and getattr(verification, "claim_id", None) == action.action_id
-            and getattr(verification, "deployment", None) == action.deployment
-        )
-
     def discover(self, limit: int):
         require_int(limit, "limit", minimum=1)
         opened = p.recover_open_attempts(self.store, self.lane)
@@ -340,44 +306,28 @@ class Relay:
             [k for k, role in p.SIGNER_ROLE_OF.items() if role is self.role], limit
         )
 
-    def select_pending(self, limit: int) -> RelaySelection:
-        """Select after recovery, without observing, validating, signing, or sending.
-
-        This is the Option A split point: an async owner can perform a separate
-        Manager admission for each returned Faucet item before calling ``step``.
-        An open lane remains exclusive to its recorded action.
-        """
+    def resume(self, limit: int, observe: Callable[[p.PendingAction], Observation]):
+        """Start with just the configured lane. Never substitute a different due action."""
         require_int(limit, "limit", minimum=1)
         state = self.store.read_lane(self.lane)
         ref = state.open_action_ref if state else None
         if ref is not None:
             if not p.recover_open_attempts(self.store, self.lane):
-                return RelaySelection((), True)
+                return "WAIT"
             item = self.store.read_pending(ref)
             if item is None or item.action_ref != ref:
-                return RelaySelection((), True)
-            return RelaySelection((item,), True)
-        kinds = [k for k, role in p.SIGNER_ROLE_OF.items() if role is self.role]
-        items = tuple(
-            item
-            for item in self.store.next_pending(kinds, limit)
-            if item.action.deployment.chain_id == self.lane.chain_id
-        )
-        return RelaySelection(items, False)
-
-    def resume(self, limit: int, observe: Callable[[p.PendingAction], Observation]):
-        """Start with just the configured lane. Never substitute a different due action."""
-        selection = self.select_pending(limit)
-        if selection.open_attempt:
-            if not selection.items:
                 return "WAIT"
-            item = selection.items[0]
             return self.step(item, observe(item))
-        for item in selection.items:
-            view = observe(item)
-            result = self.step(item, view)
-            if result != "WAIT" or not self._can_advance_after_wait(item, view):
-                return result
+        kinds = [k for k, role in p.SIGNER_ROLE_OF.items() if role is self.role]
+        for item in self.store.next_pending(kinds, limit):
+            if item.action.deployment.chain_id == self.lane.chain_id and ref in (
+                None,
+                item.action_ref,
+            ):
+                view = observe(item)
+                result = self.step(item, view)
+                if result != "WAIT" or not self._can_advance_after_wait(item, view):
+                    return result
         return "WAIT"
 
     def _can_advance_after_wait(self, pending: p.PendingAction, view: Observation) -> bool:
@@ -405,8 +355,6 @@ class Relay:
         view: Observation,
         *,
         replace_hash: bytes | None = None,
-        reservation_verification=None,
-        defer_mint_send: bool = False,
     ):
         action, ref, proof = pending.action, pending.action_ref, view.proof
         require(
@@ -581,14 +529,7 @@ class Relay:
             ):
                 return "STALE"
             if latest and replace_hash is None:
-                if defer_mint_send and action.kind is p.ActionKind.MINT_CLAIM:
-                    return PendingRelaySend(pending, claim, latest)
-                return self._broadcast(
-                    claim,
-                    latest,
-                    action,
-                    reservation_verification=reservation_verification,
-                )
+                return self._broadcast(claim, latest, action)
             retry = bool(rows and not live)
             if retry:
                 if any(
@@ -635,10 +576,7 @@ class Relay:
             )
             require(all(r.tx_hash != tx.tx_hash for r in rows), "duplicate")
             validation_failure = self._validate_attempt(
-                action,
-                tx,
-                latest if tx.replaces is not None else None,
-                reservation_verification=reservation_verification,
+                action, tx, latest if tx.replaces is not None else None
             )
             if validation_failure is not None:
                 return validation_failure
@@ -648,14 +586,7 @@ class Relay:
                 saved = db.read_attempt(self.lane.chain_id, tx.tx_hash)
                 if not saved or not saved.records_attempt(tx):
                     return "OPEN_UNKNOWN"
-                if defer_mint_send and action.kind is p.ActionKind.MINT_CLAIM:
-                    return PendingRelaySend(pending, claim, saved)
-                return self._broadcast(
-                    claim,
-                    saved,
-                    action,
-                    reservation_verification=reservation_verification,
-                )
+                return self._broadcast(claim, saved, action)
             if (
                 opened.result is not p.OpenAttemptResult.OPENED
                 or opened.attempt_id is None
@@ -668,38 +599,16 @@ class Relay:
                 or not saved.records_attempt(tx)
             ):
                 return "WAIT"
-            if defer_mint_send and action.kind is p.ActionKind.MINT_CLAIM:
-                return PendingRelaySend(pending, claim, saved)
-            return self._broadcast(
-                claim, saved, action, reservation_verification=reservation_verification
-            )
+            return self._broadcast(claim, saved, action)
         except CommitOutcomeUnknown:
             db.read_lane(self.lane)
             db.read_action_state(ref)
             return "COMMIT_UNKNOWN"
 
-    def send_persisted(self, pending_send: PendingRelaySend, reservation_verification):
-        """Authorize and send one persisted Faucet attempt after a fresh exact read."""
-        if type(pending_send) is not PendingRelaySend:
-            return "VALIDATION_REFUSED"
-        action = pending_send.pending.action
-        if action.kind is not p.ActionKind.MINT_CLAIM or not self._reservation_matches(
-            action, reservation_verification
-        ):
-            return "VALIDATION_REFUSED"
-        return self._broadcast(
-            pending_send.claim,
-            pending_send.attempt,
-            action,
-            reservation_verification=reservation_verification,
-        )
-
-    def _broadcast(self, claim, row, action, *, reservation_verification=None):
+    def _broadcast(self, claim, row, action):
         if transaction_hash(row.signed_tx) != row.tx_hash:
             return "BLOCKED"
-        validation_failure = self._validate_attempt(
-            action, row, reservation_verification=reservation_verification
-        )
+        validation_failure = self._validate_attempt(action, row)
         if validation_failure is not None:
             return validation_failure
         auth = self.store.authorize_send(claim, row.attempt_id)
