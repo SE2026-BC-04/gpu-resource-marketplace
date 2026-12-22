@@ -30,12 +30,14 @@ OTHER_DIGEST = "sha256:" + "b2" * 32
 SENTINEL_DIGEST = "sha256:" + "5e" * 32
 # What must never be shown. "5e5e" catches a truncated sentinel.
 PROTECTED = (SENTINEL_DIGEST, "5e5e", "WORKER_FAULT", "demo-v1-public1", DIGEST)
-# Fixed: a random UUID can contain "5e5e" by chance, and the subject identity is shown in every repr.
+# Fixed, so that every run scans the same text.
 SUBJECT = DisputeSubject(
     dispute_id=UUID("00000000-0000-4000-8000-000000000001"),
     job_id=UUID("00000000-0000-4000-8000-000000000002"),
     result_id=UUID("00000000-0000-4000-8000-000000000003"),
 )
+# The job_id of a failed CI run: a valid identity that contains "5e5e".
+COLLIDING_SUBJECT = replace(SUBJECT, job_id=UUID("cd07f27c-5e5e-462f-9345-a0a3a3328cd0"))
 
 
 def receipt(**changes: object) -> ReceiptFields:
@@ -197,26 +199,40 @@ def test_category_errors_carry_no_input() -> None:
         assert error.__context__ is None and error.__cause__ is None
 
 
-def assert_reference_hidden(values: tuple[object, ...], log_text: str) -> None:
+def assert_reference_hidden(subject: DisputeSubject, values: tuple[object, ...], log_text: str) -> None:
     shown = "".join(repr(value) for value in values)
+    # The subject identity may be shown. Only its three exact UUIDs are masked before the search.
+    for identity in (subject.dispute_id, subject.job_id, subject.result_id):
+        shown = shown.replace(str(identity), "<id>")
+        log_text = log_text.replace(str(identity), "<id>")
     for secret in PROTECTED:
         assert secret not in shown
         assert secret not in log_text
 
 
-def shown_values() -> tuple[ReferenceFields, ReceiptFields, Compared | Refused]:
+def shown_values(subject: DisputeSubject) -> tuple[ReferenceFields, ReceiptFields, Compared | Refused]:
     protected = reference(
-        expected_outcome="FAILED", expected_failure_reason="WORKER_FAULT", expected_digest=SENTINEL_DIGEST
+        job_id=subject.job_id,
+        expected_outcome="FAILED",
+        expected_failure_reason="WORKER_FAULT",
+        expected_digest=SENTINEL_DIGEST,
     )
-    claimed = receipt()
-    return protected, claimed, compare_fields(SUBJECT, claimed, protected)
+    claimed = receipt(job_id=subject.job_id, result_id=subject.result_id)
+    return protected, claimed, compare_fields(subject, claimed, protected)
 
 
 def test_reference_values_reach_no_repr_result_or_log(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
-    # Precondition: the identity, which may be shown, contains nothing the check looks for.
-    assert not any(secret in repr(SUBJECT) for secret in PROTECTED)
-    assert_reference_hidden(shown_values(), caplog.text)
+    assert_reference_hidden(SUBJECT, shown_values(SUBJECT), caplog.text)
+
+
+def test_a_job_id_that_contains_the_fragment_is_not_a_leak(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    values = shown_values(COLLIDING_SUBJECT)
+    assert values[2] == Compared(COLLIDING_SUBJECT, Comparison.MISMATCH)
+    assert "5e5e" in repr(values)
+    logging.getLogger("gpu_marketplace.disputes.comparison").debug("job=%s", COLLIDING_SUBJECT.job_id)
+    assert_reference_hidden(COLLIDING_SUBJECT, values, caplog.text)
 
 
 class Leak:
@@ -233,8 +249,9 @@ class Leak:
 @pytest.mark.parametrize("secret", PROTECTED, ids=("digest", "fragment", "reason", "version", "claimed"))
 def test_the_redaction_check_detects_a_leak(channel: str, secret: str, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
-    protected, claimed, result = shown_values()
-    assert_reference_hidden((protected, claimed, result), caplog.text)  # nothing else makes it fail
+    protected, claimed, result = shown_values(COLLIDING_SUBJECT)
+    # Nothing but the injected leak makes the check fail.
+    assert_reference_hidden(COLLIDING_SUBJECT, (protected, claimed, result), caplog.text)
     values: tuple[object, ...] = (protected, claimed, result)
     if channel == "repr":
         values = (Leak(secret), claimed, result)
@@ -243,4 +260,4 @@ def test_the_redaction_check_detects_a_leak(channel: str, secret: str, caplog: p
     else:
         logging.getLogger("gpu_marketplace.disputes.comparison").debug("expected=%s", secret)
     with pytest.raises(AssertionError):
-        assert_reference_hidden(values, caplog.text)
+        assert_reference_hidden(COLLIDING_SUBJECT, values, caplog.text)
