@@ -36,7 +36,11 @@ from gpu_marketplace.disputes.comparison_ports import DisputeSubject, Refusal, R
 from gpu_marketplace.disputes.reader_config import ReaderBudget
 from gpu_marketplace.disputes.resolution_ports import ProtectedVerdict
 from gpu_marketplace.disputes.verdict_provider import ProtectedVerdictProvider
-from gpu_marketplace.repositories.protected_reader import PostgresEvidenceSource, ReaderConnectionFactory
+from gpu_marketplace.repositories.protected_reader import (
+    PostgresEvidenceSource,
+    ReaderConnectionFactory,
+    require_authorized_form,
+)
 
 
 class _LedgerClosed(Exception):
@@ -103,19 +107,23 @@ class BoundedStats:
 class BoundedReferenceProvider:
     """``ProtectedVerdictPort`` with a hard deadline. Build it with an injected reader connection factory and a budget.
 
-    ``receipt_version=True`` is the production pair form; the default single-version form is compatibility/test-only
-    (see ``PostgresEvidenceSource``).
+    ``receipt_version`` is required and has no default. ``True`` is the production pair form; the single-version form is
+    compatibility/test-only and is refused at construction unless ``allow_single_version_for_tests=True`` is passed too.
     """
 
     def __init__(
-        self, connect: ReaderConnectionFactory, budget: ReaderBudget, *, receipt_version: bool = False
+        self,
+        connect: ReaderConnectionFactory,
+        budget: ReaderBudget,
+        *,
+        receipt_version: bool,
+        allow_single_version_for_tests: bool = False,
     ) -> None:
         if not callable(connect):
             raise TypeError("connect is a callable returning a context manager of the reader connection")
         if type(budget) is not ReaderBudget:
             raise TypeError("budget is a ReaderBudget")
-        if type(receipt_version) is not bool:
-            raise TypeError("receipt_version is a bool")
+        require_authorized_form(receipt_version, allow_single_version_for_tests)
         self._connect = connect
         self._budget = budget
         self._pair = receipt_version

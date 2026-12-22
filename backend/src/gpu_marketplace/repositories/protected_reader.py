@@ -166,16 +166,38 @@ def _snapshot(row: tuple[object, ...], pair: bool = False) -> EvidenceSnapshot |
     )
 
 
+def require_authorized_form(receipt_version: object, allow_single_version_for_tests: object) -> None:
+    """The construction contract shared by both providers; it raises before any connection is acquired.
+
+    ``True`` is the pair. ``False`` (a single version) needs the explicit test-only flag. Only a real ``bool`` counts.
+    """
+    if type(receipt_version) is not bool:
+        raise TypeError("receipt_version is a bool")
+    if type(allow_single_version_for_tests) is not bool:
+        raise TypeError("allow_single_version_for_tests is a bool")
+    if not receipt_version and not allow_single_version_for_tests:
+        raise ValueError("a single-version provider is test-only: it needs allow_single_version_for_tests=True")
+
+
 class ProtectedReferenceProvider:
     """``ProtectedVerdictPort`` over the protected reader. Build it only with an injected reader connection factory.
 
-    Production contract: ``receipt_version=True`` (the pair). The default single-version form is compatibility/test-only
-    and its verdicts are not an eligible production adjudication input (DEC-P3-CCOMPARE-READER-G3-02). One verdict calls
-    ``connect`` exactly ``ACQUISITIONS_PER_VERDICT`` times and has NO deadline of its own: the hard deadline belongs to
+    Production contract: ``receipt_version=True`` (the pair), always passed explicitly: the keyword is required and has no
+    default. The single-version form is compatibility/test-only, needs ``allow_single_version_for_tests=True`` as well,
+    and its verdicts are not an eligible production adjudication input (DEC-P3-CCOMPARE-READER-G3-02). Anything else is
+    refused at construction, before any connection is acquired. One verdict calls ``connect`` exactly
+    ``ACQUISITIONS_PER_VERDICT`` times and has NO deadline of its own: the hard deadline belongs to
     ``protected_reader_deadline.BoundedReferenceProvider``.
     """
 
-    def __init__(self, connect: ReaderConnectionFactory, *, receipt_version: bool = False) -> None:
+    def __init__(
+        self,
+        connect: ReaderConnectionFactory,
+        *,
+        receipt_version: bool,
+        allow_single_version_for_tests: bool = False,
+    ) -> None:
+        require_authorized_form(receipt_version, allow_single_version_for_tests)
         self._provider = ProtectedVerdictProvider(PostgresEvidenceSource(connect, receipt_version=receipt_version))
 
     def verdict(self, subject: DisputeSubject) -> ProtectedVerdict | Refused:
