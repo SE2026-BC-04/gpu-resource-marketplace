@@ -20,7 +20,11 @@ import pytest
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refusal, Refused
 from gpu_marketplace.disputes.reader_config import ReaderBudget
 from gpu_marketplace.disputes.resolution_ports import EvidenceVersion, ProtectedVerdict
-from gpu_marketplace.repositories.protected_reader import ACQUISITIONS_PER_VERDICT, ProtectedReferenceProvider
+from gpu_marketplace.repositories.protected_reader import (
+    ACQUISITIONS_PER_VERDICT,
+    PostgresEvidenceSource,
+    ProtectedReferenceProvider,
+)
 from gpu_marketplace.repositories.protected_reader_deadline import BoundedReferenceProvider
 
 DIGEST = "sha256:" + "c1" * 32
@@ -169,9 +173,10 @@ def test_a_hung_statement_is_cancelled_at_the_deadline_and_no_further_connection
     subject = subject_of()
     world = FakeWorld(subject, "hang-cancellable")
     provider = BoundedReferenceProvider(world, BUDGET, receipt_version=True)
-    started = time.monotonic()
+    # perf_counter: on Windows time.monotonic() moves in 15.6 ms steps and can read a full 100 ms wait as 94 ms
+    started = time.perf_counter()
     result = provider.verdict(subject)
-    elapsed = time.monotonic() - started
+    elapsed = time.perf_counter() - started
     assert result == unavailable(subject)
     assert 0.1 <= elapsed < 0.1 + 0.1 + 0.15  # deadline, then at most cleanup
     assert world.calls == 1  # the confirmation was never acquired
@@ -276,7 +281,7 @@ def test_the_provider_takes_a_callable_a_budget_and_a_real_bool_only() -> None:
         BoundedReferenceProvider(FakeWorld(subject), BUDGET, receipt_version=1)  # type: ignore[arg-type]
 
 
-# --- F-1: the construction contract of BOTH providers; every refusal happens before any acquisition -----------------
+# --- F-1: the construction contract of the source and both providers; every refusal happens before any acquisition -----------------
 
 
 def _unbounded(connect, **keywords) -> ProtectedReferenceProvider:
@@ -285,6 +290,10 @@ def _unbounded(connect, **keywords) -> ProtectedReferenceProvider:
 
 def _bounded(connect, **keywords) -> BoundedReferenceProvider:
     return BoundedReferenceProvider(connect, BUDGET, **keywords)
+
+
+def _source(connect, **keywords) -> PostgresEvidenceSource:
+    return PostgresEvidenceSource(connect, **keywords)
 
 
 class CountingFactory:
@@ -301,9 +310,14 @@ class CountingFactory:
 MALFORMED = [0, 1, None, "True", "", 1.0, object()]
 MALFORMED_IDS = ["zero", "one", "none", "text", "empty-text", "float", "object"]
 both_providers = pytest.mark.parametrize("build", [_unbounded, _bounded], ids=["unbounded", "bounded"])
+every_constructor = pytest.mark.parametrize(
+    "build", [_unbounded, _bounded, _source], ids=["unbounded", "bounded", "source"]
+)
 
 
-@pytest.mark.parametrize("provider_type", [ProtectedReferenceProvider, BoundedReferenceProvider])
+@pytest.mark.parametrize(
+    "provider_type", [ProtectedReferenceProvider, BoundedReferenceProvider, PostgresEvidenceSource]
+)
 def test_f1_receipt_version_is_keyword_only_without_a_default_and_the_test_flag_defaults_to_false(
     provider_type,
 ) -> None:
@@ -313,7 +327,7 @@ def test_f1_receipt_version_is_keyword_only_without_a_default_and_the_test_flag_
     assert flag.kind is inspect.Parameter.KEYWORD_ONLY and flag.default is False
 
 
-@both_providers
+@every_constructor
 @pytest.mark.parametrize(
     "keywords",
     [{}, {"allow_single_version_for_tests": True}, {"allow_single_version_for_tests": False}],
@@ -326,7 +340,7 @@ def test_f1_a_missing_receipt_version_is_refused_before_any_acquisition(build, k
     assert connect.calls == 0
 
 
-@both_providers
+@every_constructor
 @pytest.mark.parametrize("keywords", [{}, {"allow_single_version_for_tests": False}], ids=["no-flag", "flag-false"])
 def test_f1_a_single_version_without_the_test_only_flag_is_refused_before_any_acquisition(build, keywords) -> None:
     connect = CountingFactory()
@@ -335,7 +349,7 @@ def test_f1_a_single_version_without_the_test_only_flag_is_refused_before_any_ac
     assert connect.calls == 0
 
 
-@both_providers
+@every_constructor
 @pytest.mark.parametrize("wrong", MALFORMED, ids=MALFORMED_IDS)
 def test_f1_a_malformed_receipt_version_is_refused_before_any_acquisition(build, wrong) -> None:
     connect = CountingFactory()
@@ -345,7 +359,7 @@ def test_f1_a_malformed_receipt_version_is_refused_before_any_acquisition(build,
     assert connect.calls == 0
 
 
-@both_providers
+@every_constructor
 @pytest.mark.parametrize("wrong", MALFORMED, ids=MALFORMED_IDS)
 def test_f1_a_malformed_test_only_flag_is_refused_before_any_acquisition(build, wrong) -> None:
     connect = CountingFactory()

@@ -127,6 +127,7 @@ class BoundedReferenceProvider:
         self._connect = connect
         self._budget = budget
         self._pair = receipt_version
+        self._single_version_allowed = allow_single_version_for_tests
         self._lock = threading.Lock()
         self._active: set[ConnectionLedger] = set()
         self._workers: set[threading.Thread] = set()
@@ -157,7 +158,11 @@ class BoundedReferenceProvider:
 
         def work() -> None:
             try:
-                source = PostgresEvidenceSource(ledger, receipt_version=self._pair)
+                source = PostgresEvidenceSource(
+                    ledger,
+                    receipt_version=self._pair,
+                    allow_single_version_for_tests=self._single_version_allowed,
+                )
                 box.append(ProtectedVerdictProvider(source).verdict(subject))
             except BaseException:  # noqa: BLE001, S110
                 pass

@@ -80,22 +80,27 @@ ACQUISITIONS_PER_VERDICT = 2
 class PostgresEvidenceSource:
     """``ProtectedEvidenceSource`` over the injected reader connection. Stateless; safe to share between threads.
 
-    ``receipt_version`` (default False) selects the single-version form (the reference version alone). It is
-    COMPATIBILITY/TEST-ONLY: DEC-P3-CCOMPARE-READER-G3-02 makes the pair (reference version, receipt version) the
-    production contract, because a receipt-only change is not seen by the single form (see the drift test of the
-    pair suite). Production builds the source with ``receipt_version=True``, which needs the real
-    ``signed_results.evidence_version`` column and its reader grant (0031, TV2); with the flag off the statement never
-    names the column, so the source also works against a schema that has only the reference version.
+    ``receipt_version`` is required and has no default. ``True`` is the pair (reference version, receipt version), the
+    production contract of DEC-P3-CCOMPARE-READER-G3-02; it needs the real ``signed_results.evidence_version`` column and
+    its reader grant (0031, TV2). ``False`` is the single-version form (the reference version alone). It is
+    COMPATIBILITY/TEST-ONLY, because a receipt-only change is not seen by it (see the drift test of the pair suite), and
+    it needs ``allow_single_version_for_tests=True`` as well. That statement never names the receipt column, so it also
+    works against a schema that has only the reference version.
 
     Every table is schema-qualified (``public.``): the statement does not depend on the login's ``search_path`` and an
     object of the same name in another schema cannot shadow a table.
     """
 
-    def __init__(self, connect: ReaderConnectionFactory, *, receipt_version: bool = False) -> None:
+    def __init__(
+        self,
+        connect: ReaderConnectionFactory,
+        *,
+        receipt_version: bool,
+        allow_single_version_for_tests: bool = False,
+    ) -> None:
         if not callable(connect):
             raise TypeError("connect is a callable returning a context manager of the reader connection")
-        if type(receipt_version) is not bool:
-            raise TypeError("receipt_version is a bool")
+        require_authorized_form(receipt_version, allow_single_version_for_tests)
         self._connect = connect
         self._pair = receipt_version
 
@@ -167,7 +172,7 @@ def _snapshot(row: tuple[object, ...], pair: bool = False) -> EvidenceSnapshot |
 
 
 def require_authorized_form(receipt_version: object, allow_single_version_for_tests: object) -> None:
-    """The construction contract shared by both providers; it raises before any connection is acquired.
+    """The construction contract of the source and both providers; it raises before any connection is acquired.
 
     ``True`` is the pair. ``False`` (a single version) needs the explicit test-only flag. Only a real ``bool`` counts.
     """
@@ -197,8 +202,12 @@ class ProtectedReferenceProvider:
         receipt_version: bool,
         allow_single_version_for_tests: bool = False,
     ) -> None:
-        require_authorized_form(receipt_version, allow_single_version_for_tests)
-        self._provider = ProtectedVerdictProvider(PostgresEvidenceSource(connect, receipt_version=receipt_version))
+        source = PostgresEvidenceSource(
+            connect,
+            receipt_version=receipt_version,
+            allow_single_version_for_tests=allow_single_version_for_tests,
+        )
+        self._provider = ProtectedVerdictProvider(source)
 
     def verdict(self, subject: DisputeSubject) -> ProtectedVerdict | Refused:
         return self._provider.verdict(subject)
