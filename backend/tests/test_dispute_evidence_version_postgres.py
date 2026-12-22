@@ -4,7 +4,8 @@ Only the disposable cluster that passes ``db_safety.py`` is used; otherwise thes
 deployed database. Seeds are written by the owner with triggers skipped (``session_replication_role = replica``) where
 a settlement closure would otherwise be needed; every behaviour test of a guard runs with the triggers on.
 
-Not covered here (NOT_RUN until their consumers land): the resolver recheck in ``dispute_resolution.py``, the isolated
+The resolver recheck in ``dispute_resolution.py`` is covered by ``test_dispute_resolution_postgres.py``.
+Not covered here (NOT_RUN until their consumers land): the isolated
 reader process, the purge cascade, and a race with the real finalization and admission writers. The fence is exercised with the owner's
 re-versioning and a lock-holding session that stands for the resolver.
 """

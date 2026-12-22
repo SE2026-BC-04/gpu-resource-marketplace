@@ -14,7 +14,10 @@ fence delta 3.4.1):
 3. ONE write unit of work: the Worker lock SHARED, then the hold read in a LATER statement; a held Worker leaves the
    Dispute ``OPEN`` and writes nothing (D02). Listing, Job, Dispute locks, then the locator AND the subject are
    rechecked against the locked rows: a changed Dispute, Job or signed result discards the verdict and fails closed. A
-   ``RESOLVED`` Dispute is a no-op;
+   ``RESOLVED`` Dispute is a no-op. Then the per-Job evidence fence of revision 0031 SHARED (writers of a reference or
+   a receipt take it EXCLUSIVE in their row triggers, held to their COMMIT) and, in a LATER statement, both persisted
+   evidence versions: unless the pair still equals the one the verdict was computed from (re-versioned, deleted,
+   replaced, or a verdict without a receipt version) the verdict is stale and is handled exactly like a refusal;
 4. the Dispute must be DUE under the locks: ``next_retry_at`` is ``NULL`` (first attempt, immediately due) or not after
    the database clock sampled under the locks; otherwise the call is ``NOT_DUE`` and writes nothing (R291-02). A refusal
    records the 15 minute retry IN THE SAME transaction (``attempts + 1``, the next instant of the 900 second grid of
@@ -27,9 +30,8 @@ fence delta 3.4.1):
 6. the Dispute becomes ``RESOLVED`` and an existing retention exception is closed; one COMMIT.
 
 Several callers can hold a verdict for the same Dispute at once; the Dispute lock and its guarded UPDATEs let exactly one
-of them decide. The verdict carries no evidence version yet: the protected evidence identity/version that TV1 requires
-TV3 to attest (DEC-P3-BDIS-COMPARE-CALL-05, freshness boundary) has no typed seam, so it cannot be revalidated here and
-is NOT claimed.
+of them decide. The lock-time version recheck needs revision 0031; without it the read fails and the call is
+``DependencyUnavailable``.
 
 The reference, its seed and its expected values never enter this module. The signed receipt is never updated.
 
@@ -50,6 +52,7 @@ from gpu_marketplace.disputes.comparison import COMPARISON_RULE_REVISION
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refused
 from gpu_marketplace.disputes.policy import ADJUDICATION_RETRY, correction_delta
 from gpu_marketplace.disputes.resolution_ports import (
+    EvidenceVersion,
     ProtectedVerdict,
     ProtectedVerdictPort,
     Resolution,
@@ -84,6 +87,16 @@ _LOCK_LISTING = text("SELECT id FROM gpu_listings WHERE id = :listing FOR UPDATE
 _LOCK_JOB = text("SELECT listing_id, worker_id FROM jobs WHERE id = :job FOR UPDATE")
 _LOCK_DISPUTE = text(
     "SELECT job_id, signed_result_id, status, decision FROM public.disputes WHERE id = :dispute FOR UPDATE"
+)
+# The key of the evidence guards of revision 0031. Shared: resolvers do not exclude each other, only evidence writers.
+_LOCK_EVIDENCE = text(
+    "SELECT pg_catalog.pg_advisory_xact_lock_shared(pg_catalog.hashtextextended("
+    "'gpm:dispute-evidence:' || CAST(CAST(:job AS uuid) AS text), 0))"
+)
+# A statement of its own, after the fence: its snapshot holds whatever a writer committed while the fence was awaited.
+_EVIDENCE = text(
+    "SELECT r.evidence_version AS reference, s.evidence_version AS receipt FROM public.signed_results AS s "
+    "JOIN public.simulation_references AS r ON r.job_id = :job WHERE s.result_id = :result AND s.job_id = :job"
 )
 _LOCK_CONTRIBUTION = text(
     "SELECT worker_id, effective_category, correction_version FROM public.job_reputation_contributions "
@@ -170,6 +183,13 @@ def _lock_prefix(tx: Transaction, dispute_id: UUID, subject: DisputeSubject) -> 
     return _Locked(dispute.job_id, dispute.signed_result_id, dispute.status, dispute.decision, located.worker_id)
 
 
+def _evidence_is_current(tx: Transaction, locked: _Locked, evidence: EvidenceVersion) -> bool:
+    """Whether the persisted pair still is the one the verdict names. The value built here is only compared."""
+    tx.execute(_LOCK_EVIDENCE, {"job": locked.job_id})
+    row = tx.execute(_EVIDENCE, {"job": locked.job_id, "result": locked.result_id}).one_or_none()
+    return row is not None and EvidenceVersion(row.reference, row.receipt) == evidence
+
+
 def _unlocked(tx: Transaction, dispute_id: UUID) -> Resolution | DisputeSubject:
     """Step 1: no lock is taken. A Dispute that needs no verdict is answered here; otherwise its identity-only subject."""
     row = tx.execute(_PRELOCK, {"dispute": dispute_id}).one_or_none()
@@ -191,8 +211,13 @@ def _resolve(
     locked = _lock_prefix(tx, dispute_id, subject)
     if isinstance(locked, Abandon):
         return locked
-    # A verdict of another comparison-rule revision cannot decide: it is handled exactly like a refusal.
-    if isinstance(verdict, Refused) or verdict.rule_revision != COMPARISON_RULE_REVISION:
+    # A verdict of another comparison-rule revision, or of evidence that changed or is gone, cannot decide: it is
+    # handled exactly like a refusal.
+    if (
+        isinstance(verdict, Refused)
+        or verdict.rule_revision != COMPARISON_RULE_REVISION
+        or not _evidence_is_current(tx, locked, verdict.evidence)
+    ):
         if tx.execute(_SCHEDULE_RETRY, {"dispute": dispute_id}).one_or_none() is None:
             raise DependencyUnavailable()
         return Resolution(ResolutionState.RETRY_SCHEDULED, dispute_id)
