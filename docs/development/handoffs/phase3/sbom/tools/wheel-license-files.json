@@ -1,0 +1,139 @@
+{
+ "alembic-1.20.0.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "annotated_doc-0.0.5.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "annotated_types-0.8.0.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "anyio-4.15.1.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "attrs-26.1.0.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "boto3-1.44.21.dist-info": [
+  "LICENSE",
+  "NOTICE"
+ ],
+ "botocore-1.44.21.dist-info": [
+  "LICENSE.txt",
+  "NOTICE"
+ ],
+ "certifi-2026.10.19.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "cffi-2.1.1.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "click-8.5.0.dist-info": [
+  "licenses/LICENSE.txt"
+ ],
+ "coincurve-21.0.0.dist-info": [
+  "licenses/LICENSE-APACHE",
+  "licenses/LICENSE-MIT",
+  "licenses/LICENSE-cffi",
+  "licenses/NOTICE"
+ ],
+ "cryptography-50.0.2.dist-info": [
+  "licenses/LICENSE",
+  "licenses/LICENSE.APACHE",
+  "licenses/LICENSE.BSD"
+ ],
+ "fastapi-0.156.4.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "h11-0.16.0.dist-info": [
+  "licenses/LICENSE.txt"
+ ],
+ "httpcore-1.0.9.dist-info": [
+  "licenses/LICENSE.md"
+ ],
+ "httpx-0.28.1.dist-info": [
+  "licenses/LICENSE.md"
+ ],
+ "idna-3.20.dist-info": [
+  "licenses/LICENSE.md"
+ ],
+ "jmespath-1.1.0.dist-info": [
+  "LICENSE"
+ ],
+ "jsonschema-4.26.0.dist-info": [
+  "licenses/COPYING"
+ ],
+ "jsonschema_specifications-2025.9.1.dist-info": [
+  "licenses/COPYING"
+ ],
+ "mako-1.4.3.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "markupsafe-3.0.4.dist-info": [
+  "licenses/LICENSE.txt"
+ ],
+ "opentelemetry_api-1.45.2.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "psycopg-3.3.6.dist-info": [
+  "licenses/LICENSE.txt"
+ ],
+ "psycopg_binary-3.3.6.dist-info": [
+  "licenses/LICENSE.txt"
+ ],
+ "pycparser-3.12.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "pycryptodome-3.24.1.dist-info": [
+  "LICENSE.rst"
+ ],
+ "pydantic-2.14.1.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "pydantic_core-2.50.1.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "pydantic_settings-2.16.1.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "python_dateutil-2.9.0.post0.dist-info": [
+  "LICENSE"
+ ],
+ "python_dotenv-1.2.4.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "referencing-0.37.0.dist-info": [
+  "licenses/COPYING"
+ ],
+ "rfc8785-0.1.4.dist-info": [
+  "LICENSE"
+ ],
+ "rpds_py-2026.9.1.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "s3transfer-0.19.3.dist-info": [
+  "LICENSE.txt",
+  "NOTICE.txt"
+ ],
+ "six-1.17.0.dist-info": [
+  "LICENSE"
+ ],
+ "sqlalchemy-2.1.5.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "starlette-1.9.0.dist-info": [
+  "licenses/LICENSE.md"
+ ],
+ "typing_extensions-4.16.0.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "typing_inspection-0.4.4.dist-info": [
+  "licenses/LICENSE"
+ ],
+ "urllib3-2.8.0.dist-info": [
+  "licenses/LICENSE.txt"
+ ],
+ "uvicorn-0.54.0.dist-info": [
+  "licenses/LICENSE.md"
+ ]
+}

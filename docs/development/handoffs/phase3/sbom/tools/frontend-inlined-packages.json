@@ -1,0 +1,4 @@
+{
+  "_comment": "Measured on 2026-12-21: npm ci --ignore-scripts then npm run build in frontend/ (vite 8.3.7), then a second vite build with --sourcemap to a scratch directory; the packages named in node_modules/ paths of the sourcemap 'sources' list.",
+  "inlined_packages": ["react", "react-dom", "scheduler"]
+}
