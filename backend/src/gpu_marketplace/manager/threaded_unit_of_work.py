@@ -18,6 +18,9 @@ The logical operation around those calls is owned by ``ManagerOwnedResources.run
 * Cancelling the awaiting task refuses every later unit of work, keeps the key and the caller until the thread ends and
   then raises the cancellation. A unit of work already accepted runs to its end. Before an external send the body calls
   ``operation.raise_if_cancelled()``.
+* A cancelled caller gets ``CancelledError`` only, never what an accepted write returned or raised: that write may have
+  committed or ended unknown, so the caller reads back authoritatively before any new write.
+* An operation ends when its thread returns. A context copied from it starts nothing afterwards (``closed``).
 
 What a caller may conclude:
 
@@ -82,10 +85,11 @@ class ManagerUnitOfWorkUnresolved(Exception):
 class ManagerThreadedOperation:
     """One logical operation: what its thread may still do."""
 
-    __slots__ = ("_cancelled",)
+    __slots__ = ("_cancelled", "_ended")
 
     def __init__(self) -> None:
         self._cancelled = threading.Event()
+        self._ended = threading.Event()
 
     @property
     def cancelled(self) -> bool:
@@ -94,9 +98,16 @@ class ManagerThreadedOperation:
     def cancel(self) -> None:
         self._cancelled.set()
 
+    def end(self) -> None:
+        """Called by the owner when the operation's thread returns."""
+        self._ended.set()
+
     def raise_if_cancelled(self) -> None:
+        """Refuse the next step of a cancelled operation, or of one whose thread has already returned."""
         if self.cancelled:
             raise ManagerUnitOfWorkNotRun("cancelled")
+        if self._ended.is_set():
+            raise ManagerUnitOfWorkNotRun("closed")
 
 
 _CURRENT: contextvars.ContextVar[ManagerThreadedOperation | None] = contextvars.ContextVar(
@@ -120,8 +131,11 @@ class ManagerThreadedOperations:
 
         def enter():
             _CURRENT.set(operation)
-            operation.raise_if_cancelled()
-            return body(operation)
+            try:
+                operation.raise_if_cancelled()
+                return body(operation)
+            finally:
+                operation.end()
 
         # A plain executor future, not a task: cancelling every task of the loop must not forget a running thread.
         work = asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, enter)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
 from uuid import uuid4
 
@@ -297,6 +298,27 @@ def test_one_operation_per_key_and_none_after_drain() -> None:
         with pytest.raises(ManagerUnitOfWorkNotRun) as closed:
             await owner.run_threaded_operation("dispute-2", work)
         assert closed.value.reason == "closed"
+
+    _scenario(body)
+
+
+def test_a_context_kept_after_its_operation_ended_is_refused() -> None:
+    async def body(owner, _admission, completions):
+        sinks, kept = [], []
+        bridge = _bridge(owner, _fake(_unit(), sinks, write=Committed(1)))
+
+        def keep(operation):
+            kept.append((operation, contextvars.copy_context()))
+
+        await owner.run_threaded_operation("operation", keep)
+        operation, context = kept[0]
+        await owner.drain_threaded_operations()
+        with pytest.raises(ManagerUnitOfWorkNotRun) as refused:
+            await asyncio.to_thread(context.run, bridge.write, lambda _tx: None)
+        assert refused.value.reason == "closed"
+        with pytest.raises(ManagerUnitOfWorkNotRun):
+            operation.raise_if_cancelled()  # nor may it send anything
+        assert sinks == [] and completions == []
 
     _scenario(body)
 
