@@ -1,6 +1,6 @@
 ARG VITE_API_BASE_URL=http://localhost:8000
 
-FROM node:24.22.0-bookworm-slim@sha256:a5f4366e834695d5f363b920c104953a535d3a9864d1bdf74566a0ebe01daee5 AS build
+FROM node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS build
 WORKDIR /app
 ARG VITE_API_BASE_URL
 ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
@@ -11,7 +11,7 @@ COPY src ./src
 COPY public ./public
 RUN npm run build
 
-FROM node:24.22.0-bookworm-slim@sha256:a5f4366e834695d5f363b920c104953a535d3a9864d1bdf74566a0ebe01daee5 AS runtime
+FROM node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS runtime
 ARG VITE_API_BASE_URL
 ENV NODE_ENV=production VITE_API_BASE_URL=${VITE_API_BASE_URL}
 WORKDIR /app
