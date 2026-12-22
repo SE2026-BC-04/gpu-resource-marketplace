@@ -7,6 +7,7 @@ installs. Waiting is on observed lock state, never a sleep.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -38,6 +39,8 @@ from gpu_marketplace.disputes.policy import next_retry_due
 from gpu_marketplace.jobs.cancel_ports import CommitOutcomeUnknown
 from gpu_marketplace.repositories.dispute_resolution import PostgresDisputeResolution
 from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
+from test_manager_phase3_chain_index_resource_adapter import _owned_resources, _shutdown
+from test_manager_threaded_unit_of_work import _bridge
 from test_outbox_delivery_postgres import native  # noqa: F401 - fixture
 
 
@@ -118,6 +121,51 @@ def resolver(native, verdicts: FakeVerdicts) -> PostgresDisputeResolution:  # no
     return PostgresDisputeResolution(
         native(MANAGER_LOGIN), verdicts, lock_timeout_ms=10_000, statement_timeout_ms=15_000
     )
+
+
+def resolve_as_manager(native, verdicts: FakeVerdicts, dispute_id: UUID, sessions=None) -> Resolution:  # noqa: F811
+    """The real resolver over per-UoW Manager admission, as one owned logical operation."""
+
+    async def run() -> Resolution:
+        resources, admission, executors = _owned_resources(lambda _completion: None)
+        try:
+            resolution = PostgresDisputeResolution(
+                sessions or native(MANAGER_LOGIN),
+                verdicts,
+                lock_timeout_ms=10_000,
+                statement_timeout_ms=15_000,
+                wrap_unit_of_work=lambda unit: _bridge(resources, unit),
+            )
+            return await resources.run_threaded_operation(
+                ("dispute", dispute_id), lambda _operation: resolution.resolve(dispute_id)
+            )
+        finally:
+            await _shutdown(admission, executors)
+
+    return asyncio.run(run())
+
+
+def test_match_resolves_through_per_uow_manager_admission(owner: Engine, native) -> None:  # noqa: F811
+    seeded = seed_job(owner)
+    dispute_id = UUID(insert_open_dispute(owner, seeded, marker=True))
+    assert resolve_as_manager(native, MATCH_REJECTING(), dispute_id) == Resolution(
+        ResolutionState.RESOLVED, dispute_id, decision="REJECTED"
+    )
+
+
+@pytest.mark.parametrize("durable", [True, False], ids=["committed", "lost"])
+def test_an_unknown_commit_through_admission_is_reconciled_by_a_new_resolve(
+    owner: Engine, native, durable: bool  # noqa: F811
+) -> None:
+    seeded = seed_job(owner)
+    dispute_id = UUID(insert_open_dispute(owner, seeded, marker=True))
+    with pytest.raises(CommitOutcomeUnknown):
+        resolve_as_manager(
+            native, MATCH_REJECTING(), dispute_id, _losing_the_ack(native(MANAGER_LOGIN), durable=durable)
+        )
+    again = resolve_as_manager(native, MATCH_REJECTING(), dispute_id)  # reads first: never a blind second write
+    assert again.state is (ResolutionState.ALREADY_RESOLVED if durable else ResolutionState.RESOLVED)
+    assert again.decision == "REJECTED"
 
 
 def snapshot(owner: Engine, seeded: Disputable) -> dict[str, object]:
