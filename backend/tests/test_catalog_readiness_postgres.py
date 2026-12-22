@@ -254,6 +254,17 @@ def test_rd03_a_sub_microsecond_part_is_refused_at_any_number_of_digits() -> Non
     assert bound_micros(Decimal("0.000001")) == 1 and bound_micros(Decimal("0.0000009")) is None
 
 
+def test_rd03_bound_micros_refuses_extreme_magnitudes_without_building_them() -> None:
+    for bad in (Decimal("1E+999999999"), Decimal("1E-999999999"), Decimal("1E+14"), Decimal("9E+13")):
+        assert bound_micros(bad) is None, bad.adjusted()
+    # A coefficient past CPython's int-from-string digit limit stays exact and never raises.
+    assert bound_micros(Decimal("1." + "0" * 5000)) == 1_000_000
+    assert bound_micros(Decimal("1." + "0" * 5000 + "1")) is None
+    largest = Decimal("86399999999999.999999")  # timedelta.max in seconds
+    assert bound_micros(largest) == 86_399_999_999_999_999_999
+    assert bound_micros(Decimal("86400000000000")) is None
+
+
 def test_rd03_an_exact_decimal_boundary_survives_the_round_trip(registered: Scene, reader: PostgresCatalogReadiness) -> None:
     assert state_of(reader, worker_of(registered), Decimal("9007199254.740993")) is Readiness.READY  # 16 digits, exact
 
