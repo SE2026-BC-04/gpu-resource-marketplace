@@ -1,4 +1,6 @@
-# Draft: C10/C11 evidence review request for TV5 (not posted)
+# Superseded draft: C10/C11 evidence review request for TV5 (not posted)
+
+Superseded: the `lock_sbom_sha256` limit (item 1) was fixed in `b2fe8ddc` (the JSON now records `lock_sbom_git_blob_sha256`, with a regression), the parse5 lock change was merged in `db82218a`, and TV5 reviewed C10/C11 in #338 comment 7928530542. Kept only as a record.
 
 @NguyenDucThang-tb, please review the d31 reconciliation now on #338 (head `04d4b522`). Files are under `sbom/`: `IMAGE_RECONCILIATION_D31.md`, `.json`, `TV3_VULNERABILITY_DELTA_D31.csv`, `tools/reconcile_d31.py`. This is inventory evidence only, not a legal, license, security, waiver or release conclusion.
 
