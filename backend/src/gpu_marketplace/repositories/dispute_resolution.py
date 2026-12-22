@@ -268,14 +268,17 @@ class PostgresDisputeResolution:
         *,
         lock_timeout_ms: int,
         statement_timeout_ms: int,
+        wrap_unit_of_work: Callable[[PostgresUnitOfWork], PostgresUnitOfWork] | None = None,
     ) -> None:
         self._verdicts = verdicts
-        self._uow = PostgresUnitOfWork(
+        unit = PostgresUnitOfWork(
             sessions,
             identity=MANAGER_IDENTITY,
             lock_timeout_ms=lock_timeout_ms,
             statement_timeout_ms=statement_timeout_ms,
         )
+        # The Manager passes a wrapper that admits each UoW on its own; the verdict port stays outside both.
+        self._uow = unit if wrap_unit_of_work is None else wrap_unit_of_work(unit)
 
     def resolve(self, dispute_id: UUID, *, report: UowCleanupReportSink | None = None) -> Resolution:
         early = self._uow.read(lambda tx: _unlocked(tx, dispute_id), report=report)
