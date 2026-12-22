@@ -18,6 +18,8 @@ Limits of that evidence, all stated in the test and in the report: Anvil has no 
 
 **Defect found (not fixed, STOP rule).** `PostgresFaucetStore.__init__` (`repositories/faucet.py:160`) checks `mint_amount` with `require_int(..., minimum=1)`, whose default maximum is `MAX_BIGINT` (`2**63 - 1`, about 9.22e18). The pinned deployment (`fixtures/a02a/manifest_fixture_anvil.json`) has 18 decimals and a claim amount of 100e18, so a store cannot be built for the pinned deployment. `faucet_claims.amount` is `numeric` up to uint256 and `FaucetLimits` allows uint256, so the bound is the adapter's alone. The Anvil test therefore deploys with the two faucet amounts divided by 100 (same 1:5 claim to daily-cap ratio) and carries the pinned case as a strict expected failure (`test_0`). Owner of the fix: TV2 (`repositories/faucet.py`), a one-line bound that needs its own review. It must land before any pinned-amount activation.
 
+**Superseded (checked on #338 at the NV45 base):** the BIGINT bound above no longer holds. `PostgresFaucetStore.__init__` now bounds `mint_amount` by `MAX_UINT256` (`repositories/faucet.py`, from the C-FAUCET uint256 store change of #341, commit `d2815e5d`, which is in this branch), `test_0_the_store_accepts_the_pinned_claim_amount` is a normal test, and the pinned-amount Anvil run is the 10 PASS recorded at [comment 7925487898](https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7925487898). The historical text above is kept as the record of what was found.
+
 ## 2. Which process calls `finish`
 
 `finish_claim` is the one write that leaves `RESERVED`, and it runs on a Manager unit of work only (`MANAGER_IDENTITY`; the API login has no `UPDATE` on `faucet_claims`). So the caller is a Manager process. The Worker Simulator cannot be the caller (it has no database), and the API process must not be (wrong login, and a request thread is not a place for an unbounded poll).
@@ -50,6 +52,8 @@ One claim at a time, no batching of writes:
 
 - **Event trigger:** when the relay step in the same process returns `CloseResult.CLOSED` for a `MINT_CLAIM` action, call `finish(action_id, version)` once for that claim. Fast, but lost on a crash between the close and the call.
 - **Sweep trigger (the one that guarantees liveness):** a bounded sweep over `RESERVED` claims, oldest first, at most a bounded number per cycle. This needs one read port (for example "next `RESERVED` claim ids after a cursor, limit n") on `FaucetStore`. It needs no DDL and, if the Manager keeps the `SELECT` it already holds on `faucet_claims`, no new grant. It is a TV2 port decision and is **not in the repository today**. Without it, a crash between close and finish leaves a `RESERVED` claim whose action is already terminal, and its reservation counts against the cap and cooldown until someone asks. Expiry alone releases nothing (D4 of `handoff/TV3.md`).
+
+**Superseded (NV45):** the read port now exists as the `ReservedClaimDiscovery` Protocol (`faucet/discovery.py`, `list_reserved(deployment, after, limit)`) with the uint256 store page read and discovery adapter from #341 (`d2815e5d`, TV2, Draft). The sentence "not in the repository today" is outdated; #341 stays a dependency until TV2 and TV1 accept it, and nothing here wires it into the Manager.
 
 ## 4. Bounded retry schedule for `STILL_OPEN`
 
@@ -113,7 +117,7 @@ The tests prove the contract refuses everyone but the FAUCET_MINTER holder. The 
 
 1. `hasRole(FAUCET_MINTER_ROLE, lane.signer)` is true on the pinned deployment.
 2. `hasRole(DEFAULT_ADMIN_ROLE, lane.signer)` is false on every contract of the manifest, and the lane signer is not any contract's pending or current default admin. A minter key must not be an administrator.
-3. The six service roles use six distinct holders and six distinct lanes (`RelayManifestBinding` already enforces this at validation; the runtime check re-reads the chain's role holders against the manifest).
+3. The six service roles use six distinct holders and six distinct lanes (`RelayManifestBinding` already enforces this at validation; the runtime check re-reads the chain's role holders against the manifest). **Canonical set (NV45):** the runtime check pins the faucet signer plus exactly four other lane roles, `REGISTRAR`, `BINDER`, `SETTLEMENT` and `ANCHOR_PUBLISHER` (the five `SignerRole` lanes of `RelayManifestBinding`, `c-abi/ROLES_DEPLOYMENT.md`); `QUOTE_SIGNER` (API process) and `PAUSER` hold no lane and are not in `RoleExpectation`. `RoleExpectation` refuses an empty, incomplete or extended `other_signers` at construction.
 4. The faucet signer address differs from every other lane signer and from the governance address. Whether the faucet and the settlement signer may share a machine is D3 of the audit and is a TV1 decision, not assumed here.
 5. The API process and the Simulator hold no signer material and no `finish` capability.
 

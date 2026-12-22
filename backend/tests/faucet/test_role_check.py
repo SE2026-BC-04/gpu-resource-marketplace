@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import pytest
 
+from gpu_marketplace.chain_relay import ports as p
 from gpu_marketplace.faucet.role_check import (
+    REQUIRED_OTHER_ROLES,
     RoleCheckFailure,
     RoleExpectation,
     check_faucet_signer_roles,
@@ -15,9 +17,21 @@ from gpu_marketplace.faucet.role_check import (
 
 CHAIN = 31337
 TOKEN, ESCROW, REGISTRY = b"\xa1" * 20, b"\xa2" * 20, b"\xa3" * 20
-FAUCET, REGISTRAR, BINDER, SETTLER, GOVERNANCE = (bytes([n]) * 20 for n in (0xB1, 0xB2, 0xB3, 0xB4, 0xB5))
+FAUCET, REGISTRAR, BINDER, SETTLER, GOVERNANCE, PUBLISHER = (bytes([n]) * 20 for n in (0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6))
 MINTER_ROLE = "FAUCET_MINTER_ROLE"
 ADMIN_ROLE = "DEFAULT_ADMIN_ROLE"
+
+
+def others(**replace: tuple[bytes, str]) -> dict[str, tuple[bytes, str]]:
+    """The complete canonical set of other lane roles; ``replace`` changes one entry."""
+    values = {
+        "REGISTRAR": (REGISTRAR, "lane-reg"),
+        "BINDER": (BINDER, "lane-bind"),
+        "SETTLEMENT": (SETTLER, "lane-set"),
+        "ANCHOR_PUBLISHER": (PUBLISHER, "lane-anchor"),
+    }
+    values.update(replace)
+    return values
 
 
 def expectation(**override: object) -> RoleExpectation:
@@ -27,11 +41,7 @@ def expectation(**override: object) -> RoleExpectation:
         "contracts": (TOKEN, ESCROW, REGISTRY),
         "faucet_signer": FAUCET,
         "faucet_lane": "lane-faucet",
-        "other_signers": {
-            "REGISTRAR": (REGISTRAR, "lane-reg"),
-            "BINDER": (BINDER, "lane-bind"),
-            "SETTLEMENT": (SETTLER, "lane-set"),
-        },
+        "other_signers": others(),
         "governance": GOVERNANCE,
         "incompatible_roles": ((ESCROW, "SETTLEMENT_ROLE"), (REGISTRY, "REGISTRAR_ROLE"), (TOKEN, "BINDER_ROLE")),
     }
@@ -49,6 +59,7 @@ class FakeChain:
         self.pending: dict[bytes, bytes | None] = {}
         self.fail_on: str | None = None
         self.calls: list[str] = []
+        self.minter_reads: set[bytes] = set()
 
     def chain_id(self) -> int:
         self.calls.append("chain_id")
@@ -58,6 +69,8 @@ class FakeChain:
 
     def has_role(self, contract: bytes, role: str, account: bytes) -> bool:
         self.calls.append("has_role")
+        if role == MINTER_ROLE:
+            self.minter_reads.add(account)
         if self.fail_on == "has_role":
             raise TimeoutError("rpc detail")
         return (contract, role, account) in self.roles
@@ -143,10 +156,10 @@ def test_another_service_holding_the_minter_role_fails() -> None:
         {"faucet_lane": "lane-reg"},  # shares a lane
         {"faucet_signer": GOVERNANCE},
         {"faucet_signer": TOKEN},  # a contract cannot be the signer
-        {
-            "other_signers": {"REGISTRAR": (BINDER, "lane-reg"), "BINDER": (BINDER, "lane-bind")}
-        },  # two services, one holder
-        {"other_signers": {"REGISTRAR": (REGISTRAR, "lane-x"), "BINDER": (BINDER, "lane-x")}},  # two services, one lane
+        {"other_signers": others(REGISTRAR=(BINDER, "lane-reg"))},  # two services, one holder
+        {"other_signers": others(REGISTRAR=(REGISTRAR, "lane-bind"))},  # two services, one lane
+        {"other_signers": others(ANCHOR_PUBLISHER=(PUBLISHER, "lane-set"))},  # the fourth role shares a lane too
+        {"other_signers": others(ANCHOR_PUBLISHER=(SETTLER, "lane-anchor"))},  # and a holder
     ],
 )
 def test_holder_or_lane_collisions_fail_before_any_read(override: dict[str, object]) -> None:
@@ -190,3 +203,41 @@ def test_a_reader_without_the_methods_fails_closed() -> None:
 def test_a_malformed_expectation_is_refused_at_construction(override: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         expectation(**override)
+
+
+def test_the_required_role_set_is_the_relay_lane_roles_other_than_the_faucet() -> None:
+    assert REQUIRED_OTHER_ROLES == {role.value for role in p.SignerRole} - {p.SignerRole.FAUCET_MINTER.value}
+
+
+def test_the_complete_valid_role_set_is_accepted_and_every_role_is_read() -> None:
+    chain = FakeChain()
+    assert check_faucet_signer_roles(expectation(other_signers=others()), chain) is None
+    assert chain.minter_reads == {FAUCET, REGISTRAR, BINDER, SETTLER, PUBLISHER}
+
+
+@pytest.mark.parametrize(
+    "other_signers",
+    [
+        {},  # empty
+        {"REGISTRAR": (REGISTRAR, "lane-reg")},  # one of four
+        {role: value for role, value in others().items() if role != "ANCHOR_PUBLISHER"},  # the publisher left out
+        {role: value for role, value in others().items() if role != "SETTLEMENT"},  # the settlement role left out
+    ],
+)
+def test_an_empty_or_incomplete_role_set_is_refused_at_construction(other_signers: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        expectation(other_signers=other_signers)
+
+
+def test_an_unknown_or_extra_role_is_refused_at_construction() -> None:
+    with pytest.raises(ValueError):
+        expectation(other_signers={**others(), "QUOTE_SIGNER": (b"\xb7" * 20, "lane-quote")})
+    with pytest.raises(ValueError):
+        expectation(other_signers={**{k: v for k, v in others().items() if k != "BINDER"}, "BINDR": (BINDER, "lane-bind")})
+
+
+def test_a_role_that_holds_the_minter_role_is_found_for_each_of_the_four_roles() -> None:
+    for holder in (REGISTRAR, BINDER, SETTLER, PUBLISHER):
+        chain = FakeChain()
+        chain.roles.add((TOKEN, MINTER_ROLE, holder))
+        assert check_faucet_signer_roles(expectation(), chain) is RoleCheckFailure.MINTER_NOT_EXCLUSIVE
