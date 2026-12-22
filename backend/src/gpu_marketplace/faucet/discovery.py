@@ -61,3 +61,17 @@ class ReservedClaimDiscovery(Protocol):
         start), in one stable order, each exactly once per traversal while it stays ``RESERVED``. One short read: no lock
         is held after it returns. Raises when the source cannot answer."""
         ...
+
+
+class AsyncReservedClaimDiscovery(Protocol):
+    """Event-loop orchestration port for one independently admitted page read.
+
+    Implementations may dispatch the synchronous repository call to a Manager
+    worker, but one invocation must cover exactly one page UoW.
+    """
+
+    async def list_reserved_async(
+        self, deployment: DeploymentKey, after: bytes | None, limit: int
+    ) -> ReservedClaimPage:
+        """Read one page and release its Manager admission before returning."""
+        ...
