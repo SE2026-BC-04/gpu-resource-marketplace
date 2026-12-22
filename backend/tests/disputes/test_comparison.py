@@ -29,7 +29,19 @@ DIGEST = "sha256:" + "a1" * 32
 OTHER_DIGEST = "sha256:" + "b2" * 32
 SENTINEL_DIGEST = "sha256:" + "5e" * 32
 # What must never be shown. "5e5e" catches a truncated sentinel.
-PROTECTED = (SENTINEL_DIGEST, "5e5e", "WORKER_FAULT", "demo-v1-public1", DIGEST)
+RECEIPT_OUTCOME_SENTINEL = "TV5-RECEIPT-OUTCOME-5f219a"
+RECEIPT_FAILURE_SENTINEL = "TV5-RECEIPT-FAILURE-8c40d1"
+REFERENCE_OUTCOME_SENTINEL = "TV5-REFERENCE-OUTCOME-c79a34"
+PROTECTED = (
+    SENTINEL_DIGEST,
+    "5e5e",
+    "WORKER_FAULT",
+    "demo-v1-public1",
+    DIGEST,
+    RECEIPT_OUTCOME_SENTINEL,
+    RECEIPT_FAILURE_SENTINEL,
+    REFERENCE_OUTCOME_SENTINEL,
+)
 # Fixed, so that every run scans the same text.
 SUBJECT = DisputeSubject(
     dispute_id=UUID("00000000-0000-4000-8000-000000000001"),
@@ -226,6 +238,24 @@ def test_reference_values_reach_no_repr_result_or_log(caplog: pytest.LogCaptureF
     assert_reference_hidden(SUBJECT, shown_values(SUBJECT), caplog.text)
 
 
+@pytest.mark.parametrize(
+    ("row_factory", "field_name", "secret"),
+    (
+        (receipt, "outcome", RECEIPT_OUTCOME_SENTINEL),
+        (receipt, "failure_reason", RECEIPT_FAILURE_SENTINEL),
+        (reference, "expected_outcome", REFERENCE_OUTCOME_SENTINEL),
+    ),
+    ids=("receipt-outcome", "receipt-failure-reason", "reference-expected-outcome"),
+)
+def test_sensitive_outcome_fields_are_absent_from_row_repr_and_logs(
+    row_factory: Any, field_name: str, secret: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    row = replace(row_factory(), **{field_name: secret})
+    logging.getLogger("gpu_marketplace.disputes.comparison").debug("evidence row=%r", row)
+    assert secret not in repr(row) + caplog.text
+
+
 def test_a_job_id_that_contains_the_fragment_is_not_a_leak(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
     values = shown_values(COLLIDING_SUBJECT)
@@ -246,7 +276,20 @@ class Leak:
 
 
 @pytest.mark.parametrize("channel", ("repr", "result", "log"))
-@pytest.mark.parametrize("secret", PROTECTED, ids=("digest", "fragment", "reason", "version", "claimed"))
+@pytest.mark.parametrize(
+    "secret",
+    PROTECTED,
+    ids=(
+        "digest",
+        "fragment",
+        "reason",
+        "version",
+        "claimed",
+        "receipt-outcome",
+        "receipt-failure",
+        "reference-outcome",
+    ),
+)
 def test_the_redaction_check_detects_a_leak(channel: str, secret: str, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
     protected, claimed, result = shown_values(COLLIDING_SUBJECT)
