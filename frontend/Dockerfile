@@ -17,6 +17,7 @@ ENV NODE_ENV=production VITE_API_BASE_URL=${VITE_API_BASE_URL}
 WORKDIR /app
 COPY --from=build --chown=node:node /app/dist ./dist
 COPY --chown=node:node server.mjs ./server.mjs
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 USER node
 EXPOSE 5173
 HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
