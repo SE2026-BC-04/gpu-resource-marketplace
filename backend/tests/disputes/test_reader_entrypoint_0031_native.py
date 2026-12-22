@@ -40,6 +40,8 @@ Socket/TLS/private-network/process isolation, deployed login, production params 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import secrets
 import subprocess
 import sys
@@ -82,36 +84,75 @@ from gpu_marketplace.repositories.dispute_resolution import PostgresDisputeResol
 
 CANDIDATE = "bcfeb3b8ed646fa16a2e0a24db8008e328f4e809"
 ENTRYPOINT = "backend/src/gpu_marketplace/disputes/reader_entrypoint.py"
+SOURCE_ROOT = "backend/src/gpu_marketplace"
+# Git blob ids of the immutable #338 candidate's entrypoint and every part it imports. They are pinned here so the
+# fixture needs no ``git show`` of the (possibly unfetched) candidate commit: the checked-out file must hash to the
+# same blob id after CRLF -> LF normalisation, which is the same identity check the history lookup performed.
+PINNED_BLOBS = {
+    "disputes/reader_entrypoint.py": "66418624460a377acfa8b62161f84e292d47f22d",
+    "disputes/reader_config.py": "9ffd58e81de66a31b4c849468a8f4aa91b2d1a34",
+    "disputes/reader_service.py": "726a5c8aa775e20c8de7f0e3b13e6d72b83bb6a4",
+    "disputes/reader_wire.py": "33c5b0cd80cc0a522bc28dbc5258ab5b54c2ff91",
+    "repositories/protected_reader.py": "66c187a59ab0f08208e79879ee319c8fd1f22cfb",
+    "repositories/protected_reader_deadline.py": "4024b5954a2000a09355c5d4527f66a265b5fdd4",
+    "disputes/comparison.py": "777b7c03da3dbf28fdf0fc94557fe45bc2cfcbab",
+    "disputes/comparison_ports.py": "33ad761aeb10e5e36811628cd34eb68f396575f5",
+    "disputes/resolution_ports.py": "fcae353065289aefe1102e1b7ce5e52cf4e4e407",
+    "disputes/verdict_provider.py": "f7d3744da5c1f4149c48636d3c3dbaebd51b54af",
+}
+
+
+def blob_id(data: bytes) -> str:
+    data = data.replace(b"\r\n", b"\n")
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()  # git object id, not security
+
+
+def verified_entrypoint_source(root: Path) -> bytes:
+    """The entrypoint bytes after proving every imported part is the pinned #338 source; reads only the checkout."""
+    for path, expected in PINNED_BLOBS.items():
+        assert blob_id((root / SOURCE_ROOT / path).read_bytes()) == expected, path
+    return (root / SOURCE_ROOT / "disputes/reader_entrypoint.py").read_bytes().replace(b"\r\n", b"\n")
 
 
 @pytest.fixture(scope="module")
 def entrypoint():
-    root = Path(__file__).resolve().parents[3]
-    # Verify every imported part of the entrypoint is the same source as #338; DB bootstrap stays on TV2's trial.
-    paths = [
-        "disputes/reader_config.py",
-        "disputes/reader_service.py",
-        "disputes/reader_wire.py",
-        "repositories/protected_reader.py",
-        "repositories/protected_reader_deadline.py",
-        "disputes/comparison.py",
-        "disputes/comparison_ports.py",
-        "disputes/resolution_ports.py",
-        "disputes/verdict_provider.py",
-    ]
-    for path in paths:
-        relative = f"backend/src/gpu_marketplace/{path}"
-        candidate = subprocess.check_output(["git", "show", f"{CANDIDATE}:{relative}"], cwd=root)
-        assert (root / relative).read_bytes().replace(b"\r\n", b"\n") == candidate.replace(b"\r\n", b"\n"), path
-    source = subprocess.check_output(["git", "show", f"{CANDIDATE}:{ENTRYPOINT}"], cwd=root)
+    # DB bootstrap stays on TV2's trial; the exact source identity is checked against the pinned blobs above.
+    source = verified_entrypoint_source(Path(__file__).resolve().parents[3])
     name = "_tv3_exact_candidate_reader_entrypoint"
     module = types.ModuleType(name)
     sys.modules[name] = module  # dataclass resolves its defining module
     try:
-        exec(compile(source, f"{CANDIDATE}:{ENTRYPOINT}", "exec"), module.__dict__)  # noqa: S102 - exact trusted git source
+        exec(compile(source, f"{CANDIDATE}:{ENTRYPOINT}", "exec"), module.__dict__)  # noqa: S102 - pinned trusted source
         yield module
     finally:
         sys.modules.pop(name, None)
+
+
+def test_entrypoint_fixture_needs_no_history_in_a_depth_one_checkout(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[3]
+    clone = tmp_path / "depth1"
+    git = ["git", "-c", "protocol.file.allow=always"]
+    subprocess.run([*git, "clone", "--quiet", "--depth", "1", root.as_uri(), str(clone)], check=True)
+    assert subprocess.run(["git", "-C", str(clone), "rev-list", "--count", "HEAD"], capture_output=True, text=True).stdout.strip() == "1"
+    # The candidate commit is genuinely absent here, so the old ``git show CANDIDATE:path`` lookup cannot work.
+    assert subprocess.run(["git", "-C", str(clone), "cat-file", "-e", f"{CANDIDATE}^{{commit}}"], capture_output=True).returncode != 0
+    source = verified_entrypoint_source(clone)
+    assert blob_id(source) == PINNED_BLOBS["disputes/reader_entrypoint.py"]
+
+
+def test_entrypoint_fixture_rejects_a_changed_part_and_never_calls_git(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[3]
+    for path in PINNED_BLOBS:
+        target = tmp_path / SOURCE_ROOT / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((root / SOURCE_ROOT / path).read_bytes())
+    verified_entrypoint_source(tmp_path)
+    changed = tmp_path / SOURCE_ROOT / "disputes/reader_wire.py"
+    changed.write_bytes(changed.read_bytes() + b"# drift\n")
+    with pytest.raises(AssertionError, match="reader_wire"):
+        verified_entrypoint_source(tmp_path)
+    fixture_source = inspect.getsource(verified_entrypoint_source) + inspect.getsource(entrypoint.__wrapped__)
+    assert "subprocess" not in fixture_source and "git show" not in fixture_source
 
 
 @contextmanager
