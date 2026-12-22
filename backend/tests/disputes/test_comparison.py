@@ -8,7 +8,6 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-
 from gpu_marketplace.disputes.comparison import (
     ReceiptFields,
     ReferenceFields,
@@ -49,7 +48,9 @@ SUBJECT = DisputeSubject(
     result_id=UUID("00000000-0000-4000-8000-000000000003"),
 )
 # The job_id of a failed CI run: a valid identity that contains "5e5e".
-COLLIDING_SUBJECT = replace(SUBJECT, job_id=UUID("cd07f27c-5e5e-462f-9345-a0a3a3328cd0"))
+COLLIDING_SUBJECT = replace(
+    SUBJECT, job_id=UUID("cd07f27c-5e5e-462f-9345-a0a3a3328cd0")
+)
 
 
 def receipt(**changes: object) -> ReceiptFields:
@@ -77,7 +78,11 @@ def test_equal_fields_match(outcome: str, failure_reason: str | None) -> None:
 
 def test_a_reference_built_at_submit_matches_the_same_claim() -> None:
     created = create_simulation_reference(
-        job_id=SUBJECT.job_id, listing_id=uuid4(), worker_id=uuid4(), requested_gpu_count=1, duration_seconds=2
+        job_id=SUBJECT.job_id,
+        listing_id=uuid4(),
+        worker_id=uuid4(),
+        requested_gpu_count=1,
+        duration_seconds=2,
     )
     result = compare_fields(
         SUBJECT,
@@ -109,7 +114,9 @@ def test_a_reference_built_at_submit_matches_the_same_claim() -> None:
         ),
     ),
 )
-def test_any_differing_field_is_a_mismatch(claimed: dict[str, object], expected: dict[str, object]) -> None:
+def test_any_differing_field_is_a_mismatch(
+    claimed: dict[str, object], expected: dict[str, object]
+) -> None:
     result = compare_fields(SUBJECT, receipt(**claimed), reference(**expected))
     assert result == Compared(SUBJECT, Comparison.MISMATCH)
 
@@ -122,25 +129,51 @@ def test_any_differing_field_is_a_mismatch(claimed: dict[str, object], expected:
         (receipt(job_id=uuid4()), reference(), Refusal.IDENTITY_MISMATCH),
         (receipt(result_id=uuid4()), reference(), Refusal.IDENTITY_MISMATCH),
         (receipt(), reference(job_id=uuid4()), Refusal.IDENTITY_MISMATCH),
-        (receipt(result_digest="sha256:" + "A1" * 32), reference(), Refusal.EVIDENCE_UNAVAILABLE),
-        (receipt(result_digest=DIGEST + "\n"), reference(), Refusal.EVIDENCE_UNAVAILABLE),
+        (
+            receipt(result_digest="sha256:" + "A1" * 32),
+            reference(),
+            Refusal.EVIDENCE_UNAVAILABLE,
+        ),
+        (
+            receipt(result_digest=DIGEST + "\n"),
+            reference(),
+            Refusal.EVIDENCE_UNAVAILABLE,
+        ),
         (receipt(result_digest=None), reference(), Refusal.EVIDENCE_UNAVAILABLE),
-        (receipt(failure_reason="JOB_FAULT"), reference(), Refusal.EVIDENCE_UNAVAILABLE),
+        (
+            receipt(failure_reason="JOB_FAULT"),
+            reference(),
+            Refusal.EVIDENCE_UNAVAILABLE,
+        ),
         (receipt(outcome="FAILED"), reference(), Refusal.EVIDENCE_UNAVAILABLE),
-        (receipt(), reference(algorithm_version="demo-v1-public2"), Refusal.REFERENCE_UNSUPPORTED),
-        (receipt(), reference(expected_digest=""), Refusal.REFERENCE_UNSUPPORTED),
-        (receipt(), reference(expected_outcome="FAILED"), Refusal.REFERENCE_UNSUPPORTED),
         (
             receipt(),
-            reference(expected_outcome="FAILED", expected_failure_reason="SYSTEM_FAULT"),
+            reference(algorithm_version="demo-v1-public2"),
+            Refusal.REFERENCE_UNSUPPORTED,
+        ),
+        (receipt(), reference(expected_digest=""), Refusal.REFERENCE_UNSUPPORTED),
+        (
+            receipt(),
+            reference(expected_outcome="FAILED"),
+            Refusal.REFERENCE_UNSUPPORTED,
+        ),
+        (
+            receipt(),
+            reference(
+                expected_outcome="FAILED", expected_failure_reason="SYSTEM_FAULT"
+            ),
             Refusal.REFERENCE_UNSUPPORTED,
         ),
     ),
 )
 def test_unusable_input_is_refused_and_never_decided(
-    given_receipt: ReceiptFields | None, given_reference: ReferenceFields | None, reason: Refusal
+    given_receipt: ReceiptFields | None,
+    given_reference: ReferenceFields | None,
+    reason: Refusal,
 ) -> None:
-    assert compare_fields(SUBJECT, given_receipt, given_reference) == Refused(SUBJECT, reason)
+    assert compare_fields(SUBJECT, given_receipt, given_reference) == Refused(
+        SUBJECT, reason
+    )
 
 
 @pytest.mark.parametrize(
@@ -151,12 +184,18 @@ def test_unusable_input_is_refused_and_never_decided(
         ("FAILED", "JOB_FAULT", ReputationCategory.NONE),
     ),
 )
-def test_category_of_an_outcome(outcome: str, failure_reason: str | None, expected: ReputationCategory) -> None:
+def test_category_of_an_outcome(
+    outcome: str, failure_reason: str | None, expected: ReputationCategory
+) -> None:
     assert category(outcome, failure_reason) is expected
 
 
 def test_category_refuses_a_pair_no_receipt_can_carry() -> None:
-    for pair in (("SUCCESS", "JOB_FAULT"), ("FAILED", None), ("FAILED", "SYSTEM_FAULT")):
+    for pair in (
+        ("SUCCESS", "JOB_FAULT"),
+        ("FAILED", None),
+        ("FAILED", "SYSTEM_FAULT"),
+    ):
         with pytest.raises(ValueError):
             category(*pair)
 
@@ -211,7 +250,9 @@ def test_category_errors_carry_no_input() -> None:
         assert error.__context__ is None and error.__cause__ is None
 
 
-def assert_reference_hidden(subject: DisputeSubject, values: tuple[object, ...], log_text: str) -> None:
+def assert_reference_hidden(
+    subject: DisputeSubject, values: tuple[object, ...], log_text: str
+) -> None:
     shown = "".join(repr(value) for value in values)
     # The subject identity may be shown. Only its three exact UUIDs are masked before the search.
     for identity in (subject.dispute_id, subject.job_id, subject.result_id):
@@ -222,7 +263,9 @@ def assert_reference_hidden(subject: DisputeSubject, values: tuple[object, ...],
         assert secret not in log_text
 
 
-def shown_values(subject: DisputeSubject) -> tuple[ReferenceFields, ReceiptFields, Compared | Refused]:
+def shown_values(
+    subject: DisputeSubject,
+) -> tuple[ReferenceFields, ReceiptFields, Compared | Refused]:
     protected = reference(
         job_id=subject.job_id,
         expected_outcome="FAILED",
@@ -233,7 +276,9 @@ def shown_values(subject: DisputeSubject) -> tuple[ReferenceFields, ReceiptField
     return protected, claimed, compare_fields(subject, claimed, protected)
 
 
-def test_reference_values_reach_no_repr_result_or_log(caplog: pytest.LogCaptureFixture) -> None:
+def test_reference_values_reach_no_repr_result_or_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     caplog.set_level(logging.DEBUG)
     assert_reference_hidden(SUBJECT, shown_values(SUBJECT), caplog.text)
 
@@ -252,16 +297,22 @@ def test_sensitive_outcome_fields_are_absent_from_row_repr_and_logs(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     row = replace(row_factory(), **{field_name: secret})
-    logging.getLogger("gpu_marketplace.disputes.comparison").debug("evidence row=%r", row)
+    logging.getLogger("gpu_marketplace.disputes.comparison").debug(
+        "evidence row=%r", row
+    )
     assert secret not in repr(row) + caplog.text
 
 
-def test_a_job_id_that_contains_the_fragment_is_not_a_leak(caplog: pytest.LogCaptureFixture) -> None:
+def test_a_job_id_that_contains_the_fragment_is_not_a_leak(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     caplog.set_level(logging.DEBUG)
     values = shown_values(COLLIDING_SUBJECT)
     assert values[2] == Compared(COLLIDING_SUBJECT, Comparison.MISMATCH)
     assert "5e5e" in repr(values)
-    logging.getLogger("gpu_marketplace.disputes.comparison").debug("job=%s", COLLIDING_SUBJECT.job_id)
+    logging.getLogger("gpu_marketplace.disputes.comparison").debug(
+        "job=%s", COLLIDING_SUBJECT.job_id
+    )
     assert_reference_hidden(COLLIDING_SUBJECT, values, caplog.text)
 
 
@@ -290,17 +341,23 @@ class Leak:
         "reference-outcome",
     ),
 )
-def test_the_redaction_check_detects_a_leak(channel: str, secret: str, caplog: pytest.LogCaptureFixture) -> None:
+def test_the_redaction_check_detects_a_leak(
+    channel: str, secret: str, caplog: pytest.LogCaptureFixture
+) -> None:
     caplog.set_level(logging.DEBUG)
     protected, claimed, result = shown_values(COLLIDING_SUBJECT)
     # Nothing but the injected leak makes the check fail.
-    assert_reference_hidden(COLLIDING_SUBJECT, (protected, claimed, result), caplog.text)
+    assert_reference_hidden(
+        COLLIDING_SUBJECT, (protected, claimed, result), caplog.text
+    )
     values: tuple[object, ...] = (protected, claimed, result)
     if channel == "repr":
         values = (Leak(secret), claimed, result)
     elif channel == "result":
         values = (protected, claimed, (result, Leak(secret)))
     else:
-        logging.getLogger("gpu_marketplace.disputes.comparison").debug("expected=%s", secret)
+        logging.getLogger("gpu_marketplace.disputes.comparison").debug(
+            "expected=%s", secret
+        )
     with pytest.raises(AssertionError):
         assert_reference_hidden(COLLIDING_SUBJECT, values, caplog.text)
