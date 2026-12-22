@@ -107,6 +107,17 @@ def _grant_sql() -> list[str]:
     return statements
 
 
+def _database_connect(connection: Connection, verb: str, direction: str, role: str) -> None:
+    """Fixture-only database CONNECT for a synthetic role.
+
+    Migration 0002 revokes PUBLIC CONNECT and the shared cleanup never restores it, so these test-only roles get their
+    own grant (and revoke it again in ``_drop_roles``). No shipped role, PUBLIC or production ACL is touched.
+    """
+    database = connection.execute(text("SELECT current_database()")).scalar_one()
+    quoted = connection.dialect.identifier_preparer.quote(database)
+    connection.execute(text(f"{verb} CONNECT ON DATABASE {quoted} {direction} {role}"))
+
+
 def _drop_roles(engine: Engine) -> None:
     with engine.begin() as connection:
         connection.execute(
@@ -118,6 +129,7 @@ def _drop_roles(engine: Engine) -> None:
         )
         for role in TEST_ROLES:
             if connection.execute(text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": role}).scalar():
+                _database_connect(connection, "REVOKE", "FROM", role)  # fixture-only grant; explicit, not left to DROP OWNED
                 connection.execute(text(f"DROP OWNED BY {role}"))
                 connection.execute(text(f"DROP ROLE {role}"))
 
@@ -185,6 +197,8 @@ def world(clean_database: Engine, test_database: TestDatabase) -> Iterator[World
         connection.execute(text(f"ALTER ROLE {READER} SET lock_timeout = '2s'"))
         for statement in _grant_sql():
             connection.execute(text(statement))
+        for role in (GROUP, OUTSIDER):  # READER connects through GROUP; the outsider is a separate, unprivileged login
+            _database_connect(connection, "GRANT", "TO", role)
         subject = _insert_case(connection)
     url = make_url(test_database.url)
     reader = create_engine(url.set(username=READER, password=password), connect_args={"application_name": "gpm-pytest"})
