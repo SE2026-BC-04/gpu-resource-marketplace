@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import FrozenInstanceError, fields, replace
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -27,7 +27,15 @@ from gpu_marketplace.jobs.reputation_policy import ReputationCategory
 
 DIGEST = "sha256:" + "a1" * 32
 OTHER_DIGEST = "sha256:" + "b2" * 32
-SUBJECT = DisputeSubject(dispute_id=uuid4(), job_id=uuid4(), result_id=uuid4())
+SENTINEL_DIGEST = "sha256:" + "5e" * 32
+# What must never be shown. "5e5e" catches a truncated sentinel.
+PROTECTED = (SENTINEL_DIGEST, "5e5e", "WORKER_FAULT", "demo-v1-public1", DIGEST)
+# Fixed: a random UUID can contain "5e5e" by chance, and the subject identity is shown in every repr.
+SUBJECT = DisputeSubject(
+    dispute_id=UUID("00000000-0000-4000-8000-000000000001"),
+    job_id=UUID("00000000-0000-4000-8000-000000000002"),
+    result_id=UUID("00000000-0000-4000-8000-000000000003"),
+)
 
 
 def receipt(**changes: object) -> ReceiptFields:
@@ -189,14 +197,50 @@ def test_category_errors_carry_no_input() -> None:
         assert error.__context__ is None and error.__cause__ is None
 
 
+def assert_reference_hidden(values: tuple[object, ...], log_text: str) -> None:
+    shown = "".join(repr(value) for value in values)
+    for secret in PROTECTED:
+        assert secret not in shown
+        assert secret not in log_text
+
+
+def shown_values() -> tuple[ReferenceFields, ReceiptFields, Compared | Refused]:
+    protected = reference(
+        expected_outcome="FAILED", expected_failure_reason="WORKER_FAULT", expected_digest=SENTINEL_DIGEST
+    )
+    claimed = receipt()
+    return protected, claimed, compare_fields(SUBJECT, claimed, protected)
+
+
 def test_reference_values_reach_no_repr_result_or_log(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
-    sentinel = "sha256:" + "5e" * 32
-    protected = reference(expected_outcome="FAILED", expected_failure_reason="WORKER_FAULT", expected_digest=sentinel)
-    claimed = receipt()
-    shown = "".join(
-        repr(value) for value in (protected, claimed, compare_fields(SUBJECT, claimed, protected))
-    )
-    for secret in (sentinel, "5e5e", "WORKER_FAULT", "demo-v1-public1", DIGEST):
-        assert secret not in shown
-        assert secret not in caplog.text
+    # Precondition: the identity, which may be shown, contains nothing the check looks for.
+    assert not any(secret in repr(SUBJECT) for secret in PROTECTED)
+    assert_reference_hidden(shown_values(), caplog.text)
+
+
+class Leak:
+    """A fake that shows a protected value."""
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def __repr__(self) -> str:
+        return f"Leak(expected={self.value!r})"
+
+
+@pytest.mark.parametrize("channel", ("repr", "result", "log"))
+@pytest.mark.parametrize("secret", PROTECTED, ids=("digest", "fragment", "reason", "version", "claimed"))
+def test_the_redaction_check_detects_a_leak(channel: str, secret: str, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    protected, claimed, result = shown_values()
+    assert_reference_hidden((protected, claimed, result), caplog.text)  # nothing else makes it fail
+    values: tuple[object, ...] = (protected, claimed, result)
+    if channel == "repr":
+        values = (Leak(secret), claimed, result)
+    elif channel == "result":
+        values = (protected, claimed, (result, Leak(secret)))
+    else:
+        logging.getLogger("gpu_marketplace.disputes.comparison").debug("expected=%s", secret)
+    with pytest.raises(AssertionError):
+        assert_reference_hidden(values, caplog.text)
