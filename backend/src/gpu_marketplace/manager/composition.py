@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import Awaitable, Callable, Hashable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Protocol, TypeVar
+from typing import TYPE_CHECKING, Protocol, TypeVar
 from uuid import UUID, uuid4
 
 from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
@@ -174,6 +175,9 @@ from gpu_marketplace.manager.supervisor import (
 TransportOutcomeT = TypeVar("TransportOutcomeT")
 logger = logging.getLogger(__name__)
 
+if TYPE_CHECKING:
+    from gpu_marketplace.manager.threaded_unit_of_work import ManagerThreadedUnitOfWork
+
 SCHEDULER_UOW_MAX_ATTEMPTS = 3
 _SAFE_PRECOMMIT_RETRY_SQLSTATES = frozenset(
     {
@@ -218,6 +222,104 @@ class AllocationCapacityDeferred(RuntimeError):
 
 class SchedulerAllocationCommitAttempted(RuntimeError):
     """A provider translated a post-COMMIT result into a generic dependency error."""
+
+
+class _ManagerObservedFaucetUnitOfWork:
+    """Capture only typed completion/cleanup metadata around each admitted UoW."""
+
+    def __init__(self, unit_of_work) -> None:
+        self._unit_of_work = unit_of_work
+        self._local = threading.local()
+
+    def read(self, work, *, report=None):
+        return self._run("read", work, report)
+
+    def write(self, work, *, report=None):
+        return self._run("write", work, report)
+
+    def last_call(self):
+        return getattr(self._local, "last_call", None)
+
+    def _run(self, kind, work, report):
+        from gpu_marketplace.faucet.finish import (
+            FinishCallDisposition,
+            FinishDbCallEvidence,
+        )
+        from gpu_marketplace.manager.threaded_unit_of_work import (
+            ManagerUnitOfWorkNotRun,
+            ManagerUnitOfWorkUnresolved,
+        )
+
+        if report is not None and not callable(report):
+            raise TypeError("report must be callable")
+        operation_id = uuid4()
+        cleanup: dict[str, object] = {}
+
+        def capture(value) -> None:
+            cleanup["report"] = value
+            if report is not None:
+                report(value)
+
+        try:
+            result = getattr(self._unit_of_work, kind)(work, report=capture)
+        except Exception as error:
+            if isinstance(error, ManagerUnitOfWorkNotRun):
+                disposition = FinishCallDisposition.REFUSED
+                outcome_type = type(error).__name__
+            elif isinstance(error, ManagerUnitOfWorkUnresolved):
+                disposition = FinishCallDisposition.UNRESOLVED
+                unresolved = error.outcome if error.outcome is not None else error.error
+                outcome_type = (
+                    type(unresolved).__name__ if unresolved is not None else type(error).__name__
+                )
+            elif cleanup.get("report") is not None:
+                disposition = FinishCallDisposition.SETTLED
+                outcome_type = type(error).__name__
+            else:
+                disposition = FinishCallDisposition.UNRESOLVED
+                outcome_type = type(error).__name__
+            self._local.last_call = FinishDbCallEvidence(
+                operation_id,
+                kind,
+                disposition,
+                cleanup.get("report"),
+                outcome_type,
+            )
+            raise
+        else:
+            self._local.last_call = FinishDbCallEvidence(
+                operation_id,
+                kind,
+                FinishCallDisposition.SETTLED,
+                cleanup.get("report"),
+                type(result).__name__,
+            )
+            return result
+
+
+class _ManagerObservedFaucetStore:
+    """Preserve call metadata while delegating the existing read/finish port."""
+
+    def __init__(self, store, unit_of_work: _ManagerObservedFaucetUnitOfWork) -> None:
+        self._store = store
+        self._unit_of_work = unit_of_work
+        self._local = threading.local()
+
+    def last_uow_call(self):
+        return getattr(self._local, "last_call", None)
+
+    def read_claim_by_id(self, claim_id):
+        try:
+            return self._store.read_claim_by_id(claim_id)
+        finally:
+            self._local.last_call = self._unit_of_work.last_call()
+
+    def finish_claim(self, claim_id, expected_version):
+        try:
+            return self._store.finish_claim(claim_id, expected_version)
+        finally:
+            self._local.last_call = self._unit_of_work.last_call()
+
 
 _PHASE3_GROUP_LANES = {
     Phase3ManagerGroup.RELAYER: Phase3ResourceLane.RELAYER,
@@ -792,7 +894,7 @@ class ManagerOwnedResources:
         group: Phase3ManagerGroup,
         resource_vector: ManagerResourceVector,
         owner_identity: str | tuple[str, str],
-    ) -> "ManagerThreadedUnitOfWork":
+    ) -> ManagerThreadedUnitOfWork:
         """Bind each ``read``/``write`` of a synchronous consumer to its own admission.
 
         Call on the Manager event loop; use the returned object only from a thread
@@ -822,6 +924,96 @@ class ManagerOwnedResources:
             owner_identity=owner_identity,
             loop=asyncio.get_running_loop(),
         )
+
+    async def load_disposable_faucet_manifest_binding(
+        self,
+        *,
+        manifest_file,
+        evidence_file,
+        ledger_file,
+        rpc_url: str,
+        forge_out_dir,
+    ):
+        """Load the current pin from deployment configuration and validate D2 inputs.
+
+        The caller cannot supply a pin DTO, digest, observation, or validator
+        result. The pin-file location is process configuration owned by the
+        deployment and must be absolute; Faucet remains unmounted here.
+        """
+        import os
+        from pathlib import Path
+
+        from gpu_marketplace.chain_relay.manifest_authority import (
+            ManifestAuthorityRefusal,
+            build_disposable_relay_manifest_binding,
+        )
+
+        configured_path = os.environ.get("GPU_MARKETPLACE_FAUCET_CURRENT_MANIFEST_PIN_FILE")
+        if not configured_path or not Path(configured_path).is_absolute():
+            raise ManifestAuthorityRefusal("pin_configuration_missing")
+        return await build_disposable_relay_manifest_binding(
+            current_pin_file=configured_path,
+            manifest_file=manifest_file,
+            evidence_file=evidence_file,
+            ledger_file=ledger_file,
+            rpc_url=rpc_url,
+            forge_out_dir=forge_out_dir,
+        )
+
+    def create_postgres_faucet_finish_sweeper(
+        self,
+        *,
+        unit_of_work: PostgresUnitOfWork,
+        resource_vector: ManagerResourceVector,
+        owner_identity: str | tuple[str, str],
+        config,
+        deployment,
+        clock,
+        alarm,
+        rule,
+        mint_amount: int,
+        operation_key: Hashable,
+    ):
+        """Build a finish sweep whose every UoW has its own RELAYER admission.
+
+        The returned ``run_cycle`` owns the synchronous sweep thread but no
+        Manager DB operation spans discovery, finish, or readback. It is a
+        pre-mount composition seam and is not installed by the production
+        builder in this candidate.
+        """
+        from gpu_marketplace.faucet.finish import ClaimFinisher
+        from gpu_marketplace.faucet.finish_sweep import FinishSweeper
+        from gpu_marketplace.manager.supervisor import Phase3ManagerGroup
+        from gpu_marketplace.repositories.faucet import PostgresFaucetStore
+        from gpu_marketplace.repositories.faucet_discovery import (
+            PostgresReservedClaimDiscovery,
+        )
+
+        threaded = self.create_threaded_unit_of_work(
+            unit_of_work,
+            group=Phase3ManagerGroup.RELAYER,
+            resource_vector=resource_vector,
+            owner_identity=owner_identity,
+        )
+        observed_uow = _ManagerObservedFaucetUnitOfWork(threaded)
+        store = PostgresFaucetStore(observed_uow, rule=rule, mint_amount=mint_amount)
+        observed_store = _ManagerObservedFaucetStore(store, observed_uow)
+        sweeper = FinishSweeper(
+            config=config,
+            deployment=deployment,
+            discovery=PostgresReservedClaimDiscovery(store),
+            finisher=ClaimFinisher(observed_store),
+            clock=clock,
+            alarm=alarm,
+        )
+
+        async def run_cycle():
+            return await self.run_threaded_operation(
+                operation_key,
+                lambda _operation: sweeper.run_cycle(),
+            )
+
+        return sweeper, run_cycle
 
     def create_postgres_chain_index_store(
         self,
@@ -3469,3 +3661,22 @@ def build_engine_bound_manager(
         result.purge_engine = purge_engine
         result.indexer_engine = indexer_engine
     return result
+
+
+def create_relay_finish_tail_cycle(*, relay_resume, run_finish_cycle):
+    """Run the canonical Relay cycle, then one independently owned finish cycle.
+
+    This helper preserves the Option A boundary: the finish tail does not wrap
+    ``Relay.resume`` in a DB operation, and its own synchronous sweep runs via
+    ``ManagerOwnedResources.run_threaded_operation`` with one admission per
+    UoW. Production wiring remains gated until the owner mounts this factory.
+    """
+    if not callable(relay_resume) or not callable(run_finish_cycle):
+        raise TypeError("Relay resume and Manager-owned finish-cycle callables are required")
+
+    async def cycle():
+        relay_result = await relay_resume()
+        finish_report = await run_finish_cycle()
+        return relay_result, finish_report
+
+    return cycle
