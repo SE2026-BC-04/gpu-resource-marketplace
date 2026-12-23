@@ -243,6 +243,15 @@ outside S1..S9. The CI step that masks created secrets and the report sanitiser 
 | G-ACC-1 | OPEN | CI job logs of the exact final candidate not read; this note's audits are local and today only | TV3 |
 | New correction | closed by this note | crosswalk section 2.1 wrongly lists `@types/node` as a runtime dependency; it is a devDependency | TV3 |
 
+### 5.1 Addendum 2026-12-24, on `#338` `cc8051a6` (tree `5bbeaf30`)
+
+This adds evidence and replaces nothing above. No waiver.
+
+| Item | What was run | Result |
+|---|---|---|
+| G-ACC-1, CI job logs of the candidate | patterns S1 to S6 of section 4.1 over the downloaded logs of runs 51314508639 (28 files, 13598 lines) and 51314508532 (2 files, 1240 lines) | S1 to S5: 0 hits. S6: 16 hits, all `postgres` URLs on `127.0.0.1` for the disposable CI database; no value is recorded here. **Closed for these two logs.** Build artifacts, image layers and runs of a later head are not covered |
+| Static-analysis tool lock (48 packages, blob SHA-256 prefix `7db33555a219931d`) | `pip-audit --disable-pip --require-hashes -r contracts/tools/static-analysis/requirements.lock` | no known vulnerabilities on 2026-12-24; advisory data ages. This replaces the NOT_RUN of that row in section 3, not the Slither finding disposition (G-DEP-3) |
+
 ## 6. Row text for the crosswalk (row "Dependency, license, secret disposition")
 
 Replace the row "Dependency, license, secret disposition | section 2 of this document | partial; gaps OPEN | not a test"

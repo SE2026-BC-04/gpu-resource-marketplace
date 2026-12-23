@@ -1,8 +1,102 @@
 # TV3 final acceptance crosswalk (C-TOKEN, C-WALLET, C-FAUCET, C-ESCROW, C-ANCHOR, C-COMPARE, C-PREFLIGHT, C-ACC)
 
-> **Final audit addendum (agent-assisted; audit source snapshot #338 HEAD `b295958f37b1e73a6debe6ac5e324adbb2276129`, tree `be6e3f9bbbec79f329627388e7b5503ba2b292af`).** This is an evidence/status audit, not a human review, owner ACK, or TV1 acceptance. GitHub connector verified account `giakhanh-hub`; a local `gh api user` attempt was blocked by the configured proxy. A subsequent local C-WALLET commit `846b713cf31d6f63650cb8d7d1720f731974a03a` is not pushed and has no CI yet. Live #338 remains open/Draft at `b295958f37b1e73a6debe6ac5e324adbb2276129`. As last observed, Full CI `50856794214` was IN_PROGRESS with backend/PostgreSQL shards 2 and 3 IN_PROGRESS; shard 4 and listed non-DB jobs had succeeded. Supplemental concurrency `50856794279` was SUCCESS. TV1 decision `7921251077`, TV2 `7921248536`, TV5 `7921244933`, reader handoff `7921608102`, and #189 CI correction `7921458324` were read live. #335 had advanced to `27595d747706966a395ab8ea5882baefa3bac53b` with CI `50863271332` IN_PROGRESS; #336/#337/#339/#341 remained at the exact refs recorded in the latest TV5 checkpoint, with their listed Full CI runs successful. CI status is time-sensitive and applies only to each exact HEAD.
+## Closure audit at #338 `cc8051a6` (2026-12-23). Read this first
 
-## 5. Final delivery and legacy acceptance matrix
+TV3 documentation audit under TV1 decision `8000288763`. It is not a human review, an owner ACK or a TV1 acceptance, and
+it changes no source, test, migration, ABI, grant, parameter or activation. Where this section and a later section
+disagree, **this section is current**; the later sections are kept unchanged as the record of their own revisions.
+
+Basis: HEAD `cc8051a6d76add6fffb0a8b8a964d851ec5157dc`, tree `5bbeaf30186e4f498a41f1beb2bbb55b2c2de468`, base `main`
+`6f16290dc5b3a143069f9f3b1548c40f703276d3` (151 ahead, 0 behind), #338 Draft. Full CI `51314508639` SUCCESS tested
+tree `5bbeaf30` (source-context artifact); JUnit of its four PostgreSQL shards: 12,766 cases, 0 failures, 0 errors,
+243 skipped or xfail. Concurrency `51314508532` SUCCESS. CI sets no Anvil variable, so every Anvil native file is
+**NOT_RUN in CI**. "Author native" below is a TV3 or TV5 run on an earlier revision that was not repeated here.
+
+Status words: **PASS** (the named criterion is met with recorded evidence), **PARTIAL**, **HOLD** (an owner decision or
+rule stops it), **BLOCKED** (a named input of another owner is missing), **NOT_RUN**. No row below is accepted by TV1
+except C-ABI (bounded).
+
+### A. Delivery and legacy ID matrix
+
+| Delivery / legacy | Requirement (#189) | Source on `cc8051a6` (main unless "#338") | Test / evidence | Status | Remaining: owner and action |
+|---|---|---|---|---|---|
+| C-ABI / C01A | Frozen ABI, events, roles, manifests, signer and EIP-712 contract | `26240d0b`, frozen path blobs | TV1 accepted frozen interface, `7727294221` | PASS (bounded) | Custody, runtime validation and deployment are outside this acceptance |
+| C-TOKEN / C01B | Pinned toolchain; ComputeToken cap, roles, conservation | `contracts/src/ComputeToken.sol`, `contracts/test/` | Contracts job of `51314508639` | PARTIAL | TV1 approves an actual manifest; TV5 consumes its independent pin |
+| C-TOKEN / C02A | GPURegistry canonical provider identity and events | `contracts/src/GPURegistry.sol`, `providers/` | Contracts job; backend shards | PARTIAL (provider service inert) | TV5 composition; TV2 pins |
+| C-TOKEN / C03B | Unit and negative tests; manifest identity | `common/a_rpc_disposable_manifest.py`, `common/manifest_streams.py` (#338) | D2 and stream tests; Anvil cases author native | PARTIAL: D2 refuses a reused ComputeToken (`7985406859`); no production caller of `manifest_streams` | TV5 composition owner reads the pin; TV4 mapper; TV1 final manifest |
+| C-WALLET / C03A | EOA challenge, link, rebind proof and frontend adapter | `chain_accounts/`, `frontend/src/api/wallet.ts` (#338), `payee_identity.py` (#338) | CI shards and frontend job; browser run with a test wallet NOT_RUN | PARTIAL: router unmounted; `payee_matches_wallet` has no production caller | TV2/TV5 confirm the authoritative binding read; TV5 UI wiring; TV1 activation and parameters |
+| C-FAUCET / C02B | Bounded faucet, cooldown, cap, replay, persistence, separate gas path | `faucet/`, `repositories/faucet.py`, `faucet_discovery.py` (#338; uint256 bound and discovery merged from #341 `d2815e5d`) | CI shards; author native 10 PASS on `846b713c` (Anvil + PG16); `faucet/role_check.py` changed since, not rerun natively | PARTIAL; runtime composition HOLD (unmounted) | TV5 publishes the candidate (ref `tv5/faucet-readback-barrier-651-20261223`, not on #338); TV2/TV3 review; TV3 integrates; TV1 parameters and funding |
+| C-ESCROW / C02C | Funded admission, BIND, reclaim | `contracts/src/JobEscrow.sol`, `chain_relay/bind.py`, `fund.py` (#338) | Contracts job; author native fund and conservation | PARTIAL; admission dependency gate BLOCKED | TV2 exact G3-2 SQL/ACL packet, then TV1 |
+| C-ESCROW / C02D | Late abort, pause-safe exits, governance | contract exits; SETTLE REFUND; `reclaimExpired` | Contracts job; author native two exits | PARTIAL; "late abort" wording (D8) unanswered | TV1 wording; TV5 runtime drain |
+| C-ESCROW / C04B | Settlement on fresh finalized evidence, conservation | `chain_relay/settle.py` (#338), `repositories/settlement.py` | CI shards; author native | PARTIAL: relay and settlement check the target stream only | Multi-stream guard BLOCKED on TV2 read/pin/lock contract and TV5 validated streams |
+| C-ESCROW / C04C | Reorg recovery with complete inventory, no business write in reconciliation | `TV3_FINALIZED_REORG_RECOVERY_DESIGN.md` section 0; `test_orphaned_fund_stream_native.py` | T1/T2 author native; T3-T10 NOT_RUN | BLOCKED: no affected-inventory reader and no typed canonical-finality proof port. TV1 `7921251077` authorizes R-A2 gates 2-4 and the R-B report code where existing privileges suffice; no report code exists yet | TV2 read set and G3-1; TV5 drain; then TV3 |
+| C-ANCHOR / C03C | V1 commitment, immutable binding | `anchoring/commitment_v1.py`, `anchoring/ports.py` (#338, PROPOSED obligation port, fake store only), `chain_relay/publish.py` (#338) | CI shards; anchoring contract suite | PARTIAL | TV2 obligation persistence and ACL; TV1 AD-008 metadata |
+| C-ANCHOR / C03D | Distinct signer and action, replay and failure handling | `ResultAnchor.sol`, relay action identity | Contracts job; author native PUBLISH round trip | PARTIAL | TV5 publisher composition; TV1 signer custody for a release |
+| C-COMPARE / C04A | Protected compare, original receipt immutable, handoff to B-DIS | `disputes/reader_*.py`, `repositories/protected_reader*.py` (#338); F-1 closed on #338 by `7aeeb05e` + `cc8051a6` (TV2 scoped PASS `7989132594`) | synthetic-schema reader and service cases in CI; real-0031 pair cases only on verification ref `5bf9ec3a` (run `51287919318`) | PARTIAL; Reader P1 HOLD. #338 has no 0031 and no lock-time pair recheck (both on #337 `eb4bbef2`) | TV2 resolver, 0031, retry seam; TV3/TV5 exact integration candidate; TV5 process and network composition (Task 3 result: see placeholder) |
+| C-PREFLIGHT / C05A | Foundry unit, fuzz, invariant, static, golden vectors | `contracts/test/`, `contracts/tools/static-analysis/`, CI step `Run CACC-SLITHER-V1` | gate passed on `51314508639`; TV5 matched the 11 disposition rows (`7916709925`, TV5-reported) | PARTIAL (TV1 ledger: BLOCKED on B-ADMIT) | Affected-owner security review; TV1 |
+| C-PREFLIGHT / C05B | Negative roles, replay, pause, safe exits, custody rehearsal, relay validation | `test_relay_signed_tx_negative_matrix.py` (302 of 313 vectors; 11 NOT_RUN), `test_relay_signer_boundary.py`, `test_custody_rotation_anvil_native.py` (all #338) | CI shards for the pure suites; rehearsal author native, simulated multisig and 1 s delay | PARTIAL | TV1 fee parameters (7 vectors); relay owner decides BIND/SETTLE/PUBLISH obligation match (4 vectors); real custody HOLD |
+| C-ACC / C05C | Integrated security on PG, Anvil, S3, Manager, UI; isolation, conservation, reorg, secrets, dependency and license disposition | component tests and `handoffs/phase3/sbom/` | No composed system test. Image evidence is bound to earlier trees (`d31c7dcc`; NV47 trial `9036f7ce`), not to `cc8051a6` | NOT_RUN as a composed system; components PARTIAL | TV5 disposable E2E; TV3 NV47 integration; C7 PARTIAL; D5 HOLD; Critical/High OPEN (Task 2 result: see placeholder) |
+
+### B. TV3 contributions outside the C-* rows
+
+| Item | Source | Status | Remaining |
+|---|---|---|---|
+| Registry freshness shape for D-CATALOG (`7868708595`) | `TV3_D_CATALOG_READINESS_PROJECTION.md`, `chain_index/cycle_budget.py` (PROPOSED, not wired) | PARTIAL | Numbers PENDING_PARAMS (TV1); TV5 wiring |
+| Stream identities, option A (`7936731772`) | `common/manifest_streams.py` | PARTIAL (pure, integrated) | TV4 mapper and TV5 startup consume it |
+| Narrow TV2 unit-of-work seam | `897c540d` merged by `9776b347`; TV2 owned | PARTIAL (no production consumer on #338) | TV5 consumer; `gpm_relay_app` through the bridge on real PostgreSQL not run by TV3 |
+
+### C. Dependencies (direct prerequisites from #189; statuses are TV1's ledger, snapshot 2026-12-17, not changed here)
+
+| Delivery (ledger) | Direct | Reached only indirectly |
+|---|---|---|
+| C-TOKEN (PARTIAL) | C-ABI ACCEPTED | none |
+| C-WALLET (PARTIAL) | B-FIN-SCHEMA PARTIAL; C-ABI ACCEPTED | B-BASE ACCEPTED |
+| C-FAUCET (PARTIAL) | B-FIN-SCHEMA PARTIAL; C-TOKEN PARTIAL | B-BASE, C-ABI ACCEPTED |
+| C-ESCROW (PARTIAL) | C-ANCHOR, C-FAUCET, C-TOKEN PARTIAL; D-PRICE ACCEPTED | B-BASE, C-ABI ACCEPTED; B-FIN-SCHEMA PARTIAL |
+| C-ANCHOR (PARTIAL) | C-ABI ACCEPTED; C-TOKEN PARTIAL | none |
+| C-COMPARE (PARTIAL) | B-DIS-SCHEMA, C-ABI ACCEPTED | B-BASE ACCEPTED |
+| C-PREFLIGHT (BLOCKED) | B-ADMIT BLOCKED; C-ANCHOR, C-ESCROW, C-FAUCET, C-WALLET PARTIAL; D-PRICE ACCEPTED | B-BASE, B-S3, C-ABI ACCEPTED; B-FIN-SCHEMA, B-STORE, C-TOKEN PARTIAL |
+| C-ACC (NOT_RUN) | A-COMP, B-SETTLE, C-PREFLIGHT, E-INTENT BLOCKED; E-JOB PARTIAL | A-BASE, A-IDX, A-OPS, A-RELAY, A-RPC, A-RUN, A-SUP, B-FIN-SCHEMA, B-STORE, C-ANCHOR, C-COMPARE, C-ESCROW, C-FAUCET, C-TOKEN, C-WALLET, D-BASE, D-LIST, D-QUOTE, E-ATTACH, E-BASE PARTIAL; B-ADMIT, B-CLEAN, B-DIS, E-DIS BLOCKED; B-BASE, B-DIS-SCHEMA, B-S3, C-ABI, D-PRICE ACCEPTED |
+
+### D. Stale statements in the sections below
+
+| Where | Stale text | Current fact at `cc8051a6` |
+|---|---|---|
+| Opening addendum | #338 HEAD `b295958f`; `846b713c` unpushed; CI in progress | HEAD `cc8051a6`, pushed; runs above |
+| Sections 0, 1.x, 1.10 | base `ed92cb4b` / `7cc0ce84`; Full CI only on `0047836b` | Superseded by the basis above |
+| 1.0, 1.3, 1.10 (PIN-100, DISC-PORT), 4.1, 4.2 | uint256 bound and discovery adapter "on #337, not in this tree"; strict XFAIL `test_0` | Both on #338 through #341; `test_0` is an ordinary test |
+| 1.1, 1.4, 1.10 (SA-*), 2.5 G-DEP-3 | CI step and TV5 check of Slither dispositions outstanding | Step is in `ci-cd.yml` and passed; TV5 matched the rows (TV5-reported). TV1 acceptance still pending |
+| 1.2 | no pure payee check in `backend/src` | `payee_identity.py` exists; still no consumer |
+| 1.5 | no anchor obligation persistence or port | A PROPOSED port and fake store exist; no table, adapter or grant |
+| 1.6, W59 | 0031 "not on main or here"; F-1 open as `e024` XFAIL; trial `45cbc45d` | 0031 is on #337; F-1 constructor contract closed on #338; `45cbc45d` is a local, unpublished ref |
+| 3.2 R-2, 4.1 | 23 of 313 mutations executed | 302 of 313 through `b9f96b2f` |
+| 4.3 D1, D3 | no TV1 answer | `7915193004` closed custody items 1-8 and 10; item 9 HOLD |
+| 4.3 D2 | manifest decisions open | Also `7936731772` (streams) and `7985406859` (independent pin, reuse deferred). Final manifest still not approved |
+| W61, W62 | manifest dependency relation awaits TV1 | Dependency map approved in direction by `7921251077`; SQL/ACL still G3 HOLD; finality depth still pending |
+| Section 5 matrix, section 6 backlog | states of 2026-12-22 and "all 15 legacy IDs" | Matrix A above; 16 legacy IDs including C01A |
+| W63-W65 | image evidence "current" | Bound to `d31c7dcc`; the frontend lockfile changed since. NV47 base images approved by TV1 are not on #338 |
+
+Refs cited below that exist only in TV3 local worktrees (not reproducible by others): `45cbc45d`, `413784c3`, `db74f578`,
+`de9802a5`, `2c1afe51`.
+
+### E. Results of the parallel closure tasks
+
+- **Faucet candidate (TV5):** HOLD, not integrated, no TV3 ACK. `651290362799` fails 8 PostgreSQL store tests and does not stop the sweep on a refused or failed readback. `017b29aa` (tree `fd34d8ef`) closes the barrier; `test_5c` in `test_faucet_anvil_native.py` passes on `cc8051a6` and fails on `017b29aa`. Fresh reservation verification on the direct Relay path is not re-applied (same as `cc8051a6`); TV1 disposition needed. Owner: TV5, TV1.
+- **Security, NV47/NV48, C7:** NV47 rebuild `5f76bf40` (tree `b4b2208e`) local, not pushed: the sanitized CSV package is not received (TV5). Vulnerability register OPEN (174 named and 8 unnamed rows; 5 Critical, 177 High; no waiver). C7 PARTIAL (O1 NOT_RUN, O2 PARTIAL, O3 NOT_RUN). D5 HOLD.
+- **Reader P1:** OPEN. On a local disposable merge of `cc8051a6` and `eb4bbef2` (tree `7d68140f`, not pushed) PostgreSQL 16.15: real-0031 reader and entrypoint 43 PASS; purge race (3 new cases), purge, resolver, migration and UoW 127 PASS; reader regression 83 PASS. Whole-resolve retry BLOCKED (no production caller); real network or process failure NOT_RUN; privileged owner paths HOLD (TV2). `#338` alone has no resolver lock-time exclusion.
+- **Blockchain and E2E:** on `cc8051a6`, D2 manifest 18 PASS; native chain 30 PASS (relay/indexer 10, reorg 7, orphaned fund 6, fund reorg conservation 4, escrow conservation 3). PARTIAL: no independent pin source on `#338`; no Manager builder for the GPURegistry stream (source reading); no production BIND writer; finality depth PENDING_PARAMS. Composed E2E NOT_RUN. Owner: TV5, TV2, TV4, TV1.
+- **Update 2026-12-24, Faucet:** `00af3379` (tree `ee4476ed`): local PostgreSQL 16.15 and Anvil 686 passed, 0 skipped (Windows pin-mode shim); `8d907e1a` 9 PASS. The `test_5c` rewrite is accepted. HOLD: `Relay.step` sends `MINT_CLAIM` without a reservation verdict; TV1 disposition on landing the finish tail alone is pending; TV2 follow-ups are pre-mount gates. TV3 has posted no ACK on `8d907e1a`.
+- **Update 2026-12-24, Reader P1:** `#337` `84408a07` changes tests and docs only against `eb4bbef2`. On a local merge with `cc8051a6`, the 14 added writer-race, restore and listing cases PASS (6 of them new TV3 cases with the real resolver holding the fence). Gate stays OPEN.
+- **Update 2026-12-24, finalized-reorg report (R-A2 gates 2 and 4, R-B):** local commit `346df34d` adds `chain_index/recovery_report.py`, a pure report over caller-supplied values; 24 unit tests PASS and one Anvil plus PostgreSQL 16.15 test shows the `getEscrow` decoder equal to the indexed rows in all five states. PARTIAL: no affected-inventory reader, no finality source, no fence or privilege contract (TV2), no CLI; T3, T4 and T5 as native drills NOT_RUN.
+- **Update 2026-12-24, stream identity:** `common/manifest_streams.py` matches the approved Option A (TV1 `7936731772`), which keeps one manifest `deploymentId` for GPURegistry, JobEscrow and ResultAnchor; 21 tests PASS; no change. The wording in comment `8007621671` that the module is insufficient for `7921849750` does not account for `7936731772`.
+- **Update 2026-12-24, C-ACC:** CI logs of `cc8051a6` scanned and the 48-package tool lock audited; see `TV3_C_ACC_DEPENDENCY_LICENSE_SECRET.md` section 5.1.
+- **Update 2026-12-24, R-B1 readers:** quarantine refusal is now covered by a test for admission (`test_ba10_*`), settlement decision (`test_bset_n_27_*`), relay send (`test_authorize_send_refuses_each_stop`), explorer (unit test, fake session), the settle backstop 0027 and relay close (the last two added in the local commit after `346df34d`; 9 selected native tests PASS on PostgreSQL 16.15). Still open: the deferred consistency trigger reads without a checkpoint check (G3-2, TV2), the SQL close guard of 0022 has no direct quarantine case, and ComputeToken-only quarantine is not consulted by BIND or SETTLE (G3-2).
+
+---
+
+> **Historical addendum, superseded by the closure audit above (agent-assisted; audit source snapshot #338 HEAD `b295958f37b1e73a6debe6ac5e324adbb2276129`, tree `be6e3f9bbbec79f329627388e7b5503ba2b292af`).** This is an evidence/status audit, not a human review, owner ACK, or TV1 acceptance. GitHub connector verified account `giakhanh-hub`; a local `gh api user` attempt was blocked by the configured proxy. A subsequent local C-WALLET commit `846b713cf31d6f63650cb8d7d1720f731974a03a` is not pushed and has no CI yet. Live #338 remains open/Draft at `b295958f37b1e73a6debe6ac5e324adbb2276129`. As last observed, Full CI `50856794214` was IN_PROGRESS with backend/PostgreSQL shards 2 and 3 IN_PROGRESS; shard 4 and listed non-DB jobs had succeeded. Supplemental concurrency `50856794279` was SUCCESS. TV1 decision `7921251077`, TV2 `7921248536`, TV5 `7921244933`, reader handoff `7921608102`, and #189 CI correction `7921458324` were read live. #335 had advanced to `27595d747706966a395ab8ea5882baefa3bac53b` with CI `50863271332` IN_PROGRESS; #336/#337/#339/#341 remained at the exact refs recorded in the latest TV5 checkpoint, with their listed Full CI runs successful. CI status is time-sensitive and applies only to each exact HEAD.
+
+## 5. Final delivery and legacy acceptance matrix (historical, 2026-12-22; superseded by closure audit table A)
 
 Statuses distinguish landed source from proof. “LANDED” does not imply acceptance. Native evidence cited in earlier sections is author-attributed and must be checked for exact-revision applicability; the 2026-12-22 NV10/NV11 attempts did not produce new successful evidence.
 
@@ -23,7 +117,7 @@ Statuses distinguish landed source from proof. “LANDED” does not imply accep
 | C-PREFLIGHT | C05B | Static/golden/negative-role, custody rehearsal and relay validation receive affected-owner review. | `docs/development/handoffs/phase3/C05B_TEST_MAP.md`, relay validation and contract vectors. | PARTIAL: golden/negative coverage exists; relay dependency validation and custody review incomplete. | Exact final static/golden/rehearsal suite NOT_RUN. | TV2/TV5 ACK and TV1 decision pending. | TV3 validation; TV2 DB; TV5 operations. | Required multi-stream SQL/runtime contract missing. | Complete scoped checks after TV2/TV5 handoffs; do not infer from CI. |
 | C-ACC | C05C | Integrated PG/Anvil/Manager/S3/UI evidence proves replay/reorg/conservation, ACL isolation, SBOM/license and final acceptance. | §§1.10, 4; decision records and all delivery evidence. | PARTIAL: substantial author-native slices exist; integration bundle/acceptance is incomplete. | NV10, T3–T9 and production topology checks NOT_RUN here. Full CI `50877034399` SUCCESS on `846b713c`; exact-image Trivy/Syft evidence for that tree exists (W59.1, W60): SBOM/license PARTIAL, vulnerability triage is not a waiver. Consumer BOUND readback/freshness predicate NOT_RUN (W61). | TV1 final acceptance and owner ACKs pending; agent-assisted evidence only. | TV1 final decision; TV2 SQL/ACL/P2; TV4 freshness; TV5 integration; TV3 evidence. | Consumer readback port and G3-2 SQL/ACL contract missing (W61); T3–T9 not run. Native PG/Anvil tools now available (NV22). | Assemble exact-head evidence and owner ACKs; only TV1 may accept. |
 
-## 6. Final backlog and critical path
+## 6. Final backlog and critical path (historical, 2026-12-22; see closure audit table A)
 
 ### P0 — required before landing / 26 Dec acceptance
 
