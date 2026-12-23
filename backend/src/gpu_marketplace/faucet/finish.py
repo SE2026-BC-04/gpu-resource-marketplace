@@ -504,6 +504,17 @@ class ClaimFinisher:
                 claim.version,
             )
         if claim.state is ClaimStatus.RESERVED:
+            if claim.version < expected_version:
+                raise UnknownFinishOutcome(
+                    self._unknown_evidence(
+                        before.claim_id,
+                        operation_id,
+                        close_call,
+                        readback=readback_call,
+                        readback_disposition=FinishReadbackDisposition.UNRESOLVED,
+                        readback_outcome="claim_state_conflict",
+                    )
+                ) from None  # a claim version cannot regress behind its pre-read
             if claim.version != expected_version:
                 return _ReadbackConclusion(
                     FinishRefusal.STALE_VERSION,

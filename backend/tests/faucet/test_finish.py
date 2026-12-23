@@ -361,6 +361,19 @@ def test_a_reserved_readback_under_another_version_is_stale(bench: Bench) -> Non
     assert bench.finish() is FinishRefusal.STALE_VERSION
 
 
+def test_a_reserved_readback_with_a_regressed_version_stays_unknown(bench: Bench) -> None:
+    _unknown_then(bench, lambda: setattr(bench.store, "row", claim_row(version=2)))
+
+    with pytest.raises(UnknownFinishOutcome) as caught:
+        bench.finish()
+
+    assert caught.value.evidence.outcome == "UNRESOLVED"
+    assert caught.value.evidence.readback is FinishReadbackDisposition.UNRESOLVED
+    assert caught.value.evidence.readback_outcome == "claim_state_conflict"
+    assert len(bench.store.finish_calls) == 1
+    assert bench.store.reads == 2
+
+
 def test_an_unknown_commit_with_a_failing_readback_is_typed_and_closes_once(bench: Bench) -> None:
     # A readback waits on the claim lock; a lock timeout there is unavailable, never a rollback.
     _unknown_then(bench, lambda: setattr(bench.store, "read_failure", RuntimeError("driver detail")))

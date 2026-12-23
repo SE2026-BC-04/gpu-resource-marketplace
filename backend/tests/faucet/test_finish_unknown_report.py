@@ -185,8 +185,8 @@ class _UnknownCommitReadbackStore:
         return ClaimState(
             b"\xd1" * 32 if self.readback == "contradictory_identity" else CLAIM_ID,
             self.row.request_fingerprint,
-            ClaimStatus.MINTED,
-            self.row.version,
+            ClaimStatus.RESERVED if self.readback == "reserved_regression" else ClaimStatus.MINTED,
+            self.row.version - 1 if self.readback == "reserved_regression" else self.row.version,
             self.row.binding_id,
             self.row.recipient,
             self.row.claim_epoch,
@@ -205,8 +205,14 @@ class _UnknownCommitReadbackStore:
         ("missing", "claim_missing"),
         ("contradictory_identity", "claim_mismatch_or_malformed"),
         ("contradictory_state", "claim_state_conflict"),
+        ("reserved_regression", "claim_state_conflict"),
     ],
-    ids=["missing-claim", "contradictory-identity", "impossible-state-version"],
+    ids=[
+        "missing-claim",
+        "contradictory-identity",
+        "impossible-terminal-version",
+        "reserved-version-regression",
+    ],
 )
 def test_sweep_preserves_unknown_for_missing_or_contradictory_immediate_readback(
     readback: str,
