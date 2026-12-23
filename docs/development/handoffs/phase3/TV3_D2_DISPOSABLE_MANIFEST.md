@@ -119,6 +119,13 @@ RFC 8785 form, the digest shape `api/deployment_context.py` already carries.
 A pass means only: this disposable local chain currently matches this manifest. If `forge_out_dir` is not given,
 `compiled_artifact_checked` is `False`; a consumer that needs the compiled-hash check must pass it.
 
+## Limit: a reused ComputeToken is not supported
+
+TV1 #338 comment 7985406859 defers ComputeToken reuse in disposable D2. The producer emits `reused: false` only, and
+`validate_disposable_manifest` takes no `prior_manifests`, so a manifest with a reused token is refused as
+`schema_violation` (`E_PRIOR_MANIFEST_MISSING`) before any chain read; `test_a_rpc_disposable_manifest_reuse.py` pins
+this. The C-ABI rules for conditional reuse with a verified prior manifest are unchanged. D2 does not implement them.
+
 ## For TV5: composing one authority
 
 Take every chain-bound value from the single validated manifest and from nowhere else. Do not accept an independent
