@@ -149,7 +149,7 @@ jobs:
           retention-days: 7
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: 3.12.15
+          python-version: 3.12.16
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: 0.13.4
@@ -240,7 +240,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$TESTED_COMMIT_SHA"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: 3.12.15
+          python-version: 3.12.16
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: 0.13.4
@@ -310,14 +310,14 @@ jobs:
           version: v2.39.4
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: 3.12.15
+          python-version: 3.12.16
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: 0.13.4
           enable-cache: true
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24.22.0
+          node-version: 24.24.0
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Install test dependencies and Chromium
@@ -486,7 +486,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$TESTED_COMMIT_SHA"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: 3.12.15
+          python-version: 3.12.16
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: 0.13.4
@@ -554,7 +554,7 @@ jobs:
           version: v2.39.4
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: 3.12.15
+          python-version: 3.12.16
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: 0.13.4
@@ -648,7 +648,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$TESTED_COMMIT_SHA"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: 3.12.15
+          python-version: 3.12.16
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: 0.13.4
@@ -682,7 +682,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$TESTED_COMMIT_SHA"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24.22.0
+          node-version: 24.24.0
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
@@ -723,7 +723,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$TESTED_COMMIT_SHA"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24.22.0
+          node-version: 24.24.0
           cache: npm
           cache-dependency-path: contracts/package-lock.json
       - name: Install the pinned Foundry release
@@ -839,7 +839,7 @@ jobs:
           version: v2.39.4
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: 3.12.15
+          python-version: 3.12.16
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: 0.13.4
