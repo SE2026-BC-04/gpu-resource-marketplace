@@ -105,6 +105,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -140,6 +141,7 @@ _PIN_SEARCH_PATH_SQL = text("SELECT pg_catalog.set_config('search_path', :path, 
 _SET_MARKER_SQL = text("SELECT set_config('gpm.uow_marker', :marker, true)")
 _MARKER_SQL = text("SELECT current_setting('gpm.uow_marker', true)")
 _READ_ONLY_SQL = text("SELECT set_config('transaction_read_only', 'on', true)")
+_NS_PER_MS = 1_000_000
 
 # With no ``;`` there is one statement, and none starting this way controls a transaction.
 _DATA_STATEMENT = re.compile(r"\s*(select|insert|update|delete|with)\b", re.IGNORECASE)
@@ -293,6 +295,19 @@ class PostgresUnitOfWork:
     ``sessions`` must connect as the native login of ``identity``, never as an owner, and
     ``identity`` is one of ``API_IDENTITY``, ``MANAGER_IDENTITY``, ``PURGE_IDENTITY`` or ``INDEXER_IDENTITY``. Timeouts are required:
     their values belong to the runtime budget, not to this module.
+
+    A call may carry an optional keyword-only ``budget_ms`` (DEC-P3-INDEXER-UOW-BUDGET-01): a positive ``int`` counted
+    from the moment ``read`` or ``write`` is entered, so time spent queued before the call counts. Without it nothing
+    changes. With it, the call is refused with :class:`DependencyUnavailable` before any checkout when less than
+    ``budget_floor_ms`` remains, and the remaining budget is read again after the checkout, where the transaction
+    timeouts are first set, and once more at the handoff to the body, where the timeouts are set again and a call
+    below the floor is refused. ``lock_timeout`` and ``statement_timeout`` are then ``min(configured, remaining)`` at
+    that last read, never larger than configured.
+
+    What a budget does not do: ``SET LOCAL`` bounds each later statement of the body by the remaining time at that
+    instant, it is not a deadline for the whole call. Pool checkout, driver connect, the statements that run before
+    the timeouts are set (isolation, identity) and the COMMIT are not bounded by it, and nothing cancels a body that
+    is already running. A caller that needs a hard stop still owns the worker until the call returns.
     """
 
     def __init__(
@@ -302,6 +317,8 @@ class PostgresUnitOfWork:
         identity: RuntimeIdentity,
         lock_timeout_ms: int,
         statement_timeout_ms: int,
+        budget_floor_ms: int = 1,
+        clock_ns: Callable[[], int] = time.monotonic_ns,
     ) -> None:
         if identity not in _APPROVED_IDENTITIES:
             raise ValueError("identity must be an approved runtime identity")
@@ -310,38 +327,61 @@ class PostgresUnitOfWork:
                 raise ValueError(
                     f"timeouts must be integer milliseconds in [1, {_MAX_TIMEOUT_MS}]"
                 )
+        if type(budget_floor_ms) is not int or not 1 <= budget_floor_ms <= _MAX_TIMEOUT_MS:
+            raise ValueError(f"budget_floor_ms must be integer milliseconds in [1, {_MAX_TIMEOUT_MS}]")
         self._sessions = sessions
         self._identity = identity
         self._timeouts = (
             ("lock_timeout", f"{lock_timeout_ms}ms"),
             ("statement_timeout", f"{statement_timeout_ms}ms"),
         )
+        self._timeouts_ms = (("lock_timeout", lock_timeout_ms), ("statement_timeout", statement_timeout_ms))
+        self._budget_floor_ms = budget_floor_ms
+        self._clock_ns = clock_ns  # injectable so a test can place the deadline exactly
 
-    def read(self, work: Callable[[Transaction], T], *, report: UowCleanupReportSink | None = None) -> T:
+    def read(
+        self,
+        work: Callable[[Transaction], T],
+        *,
+        report: UowCleanupReportSink | None = None,
+        budget_ms: int | None = None,
+    ) -> T:
         """Run ``work`` read-only and return its value after a clean release."""
+        started = self._clock_ns()
         if report is None:
-            return self._read(work, _Ownership())
-        return _reported(report, work, lambda owned: self._read(work, owned))
+            return self._read(work, _Ownership(), budget_ms, started)
+        return _reported(report, work, lambda owned: self._read(work, owned, budget_ms, started))
 
     def write(
-        self, work: Callable[[Transaction], T | Abandon[T]], *, report: UowCleanupReportSink | None = None
+        self,
+        work: Callable[[Transaction], T | Abandon[T]],
+        *,
+        report: UowCleanupReportSink | None = None,
+        budget_ms: int | None = None,
     ) -> WriteResult[T]:
         """Run ``work``, then COMMIT once unless it returned :class:`Abandon`."""
+        started = self._clock_ns()
         if report is None:
-            return self._write(work, _Ownership())
-        return _reported(report, work, lambda owned: self._write(work, owned))
+            return self._write(work, _Ownership(), budget_ms, started)
+        return _reported(report, work, lambda owned: self._write(work, owned, budget_ms, started))
 
-    def _read(self, work: Callable[[Transaction], T], owned: _Ownership) -> T:
-        session, held, value = self._run(work, owned, read_only=True)
+    def _read(
+        self, work: Callable[[Transaction], T], owned: _Ownership, budget_ms: int | None, started: int
+    ) -> T:
+        session, held, value = self._run(work, owned, budget_ms, started, read_only=True)
         if isinstance(value, Abandon):
             raise _release_after(session, held, TypeError("a read has nothing to abandon"))
         _discard(session, held)
         return value
 
     def _write(
-        self, work: Callable[[Transaction], T | Abandon[T]], owned: _Ownership
+        self,
+        work: Callable[[Transaction], T | Abandon[T]],
+        owned: _Ownership,
+        budget_ms: int | None,
+        started: int,
     ) -> WriteResult[T]:
-        session, held, value = self._run(work, owned, read_only=False)
+        session, held, value = self._run(work, owned, budget_ms, started, read_only=False)
         if isinstance(value, Abandon):
             _discard(session, held)
             return Abandoned(value.value)
@@ -354,9 +394,16 @@ class PostgresUnitOfWork:
         return _settled(Committed(value, cleanup), failures)
 
     def _run(
-        self, work: Callable[[Transaction], Any], owned: _Ownership, *, read_only: bool
+        self,
+        work: Callable[[Transaction], Any],
+        owned: _Ownership,
+        budget_ms: int | None,
+        started: int,
+        *,
+        read_only: bool,
     ) -> tuple[Session, _Held, Any]:
         """Begin, verify and run ``work``. On any failure the Session is already released."""
+        deadline = self._deadline(budget_ms, started)  # refused here: nothing is acquired yet
         owned.factory_entered = True
         try:
             session = self._sessions()
@@ -369,7 +416,8 @@ class PostgresUnitOfWork:
             held = owned.held = _check_out(session)
             if owned.reported:
                 _observe_return(held)
-            marker = self._begin(session, held, read_only=read_only)
+            self._remaining_ms(deadline)  # the queue and the checkout may have used it up
+            marker = self._begin(session, held, deadline, read_only=read_only)
             transaction = Transaction(session)
             value = work(transaction)
             transaction._raise_if_failed()
@@ -386,7 +434,27 @@ class PostgresUnitOfWork:
                 transaction._end()
         return session, held, value
 
-    def _begin(self, session: Session, held: _Held, *, read_only: bool) -> str:
+    def _deadline(self, budget_ms: int | None, started: int) -> int | None:
+        """The monotonic instant the budget ends, or ``None`` without one. Refuses before anything is acquired."""
+        if budget_ms is None:
+            return None
+        if type(budget_ms) is not int or budget_ms < 1:
+            raise ValueError("budget_ms must be a positive integer number of milliseconds")
+        deadline = started + budget_ms * _NS_PER_MS
+        self._remaining_ms(deadline)
+        return deadline
+
+    def _remaining_ms(self, deadline: int | None) -> int | None:
+        """Whole milliseconds left, or ``None`` without a budget. Less than the floor refuses the call."""
+        if deadline is None:
+            return None
+        remaining = (deadline - self._clock_ns()) // _NS_PER_MS
+        if remaining < self._budget_floor_ms:
+            logger.error("uow_budget_refused")
+            raise DependencyUnavailable()
+        return remaining
+
+    def _begin(self, session: Session, held: _Held, deadline: int | None, *, read_only: bool) -> str:
         """Verify the transaction and mark it as this unit of work's own."""
         if held.driver.autocommit is not False:
             logger.error("uow_session_misconfigured")
@@ -402,13 +470,21 @@ class PostgresUnitOfWork:
         ):
             logger.error("uow_session_misconfigured")
             raise DependencyUnavailable()
-        for name, value in self._timeouts:
-            session.execute(_SET_LOCAL_SQL, {"name": name, "value": value})
+        self._set_timeouts(session, self._remaining_ms(deadline))
         marker = uuid.uuid4().hex
         session.execute(_SET_MARKER_SQL, {"marker": marker})
         if read_only:
             session.execute(_READ_ONLY_SQL)
+        if deadline is not None:
+            # The marker and read-only statements used time: take the remaining budget again at the handoff to the
+            # body (refusing below the floor) and clamp both timeouts to it, so neither outlives the budget.
+            self._set_timeouts(session, self._remaining_ms(deadline))
         return marker
+
+    def _set_timeouts(self, session: Session, remaining: int | None) -> None:
+        for name, configured in self._timeouts_ms:
+            value = configured if remaining is None else min(configured, remaining)
+            session.execute(_SET_LOCAL_SQL, {"name": name, "value": f"{value}ms"})
 
 
 def attested_connection(
