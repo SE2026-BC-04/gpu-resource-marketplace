@@ -290,3 +290,14 @@ Limits. A match is not a finding of reachability: a CentOS 7 RPM may carry a bac
 not show, a PostgreSQL entry may concern the server while this wheel ships the client library, and a product-wide CVE may
 concern a tool or plugin that is not bundled. NVD entries without a version range and advisories outside NVD are not
 counted. These libraries are not rows of the current register unless a scanner saw them. Triage and disposition: TV1, TV5.
+
+Red Hat security data for RHEL 7 (`access.redhat.com/hydra/rest/securitydata`, read today), for the Critical and High ids
+of the three CentOS 7 RPM libraries, compared with the RPM release the wheel SBOM names:
+
+| RPM in the wheel | Fix present in that release | No RHEL 7 fix or entry returned |
+|---|---|---|
+| `krb5-libs` 1.15.1-55.el7_9 | CVE-2022-42898 | CVE-2017-11462, -15088, CVE-2020-28196, CVE-2021-36222, CVE-2024-37370, -37371 |
+| `cyrus-sasl-lib` 2.1.26-24.el7_9 | CVE-2022-24407 | CVE-2019-19906 |
+| `pcre` 8.32-17.el7 | CVE-2015-2328, -3217, -5073, -8391, CVE-2016-3191 | CVE-2015-2325, CVE-2017-6004, CVE-2019-20838 |
+
+"No fix or entry" is not proof of exposure and not proof of safety; CentOS 7 receives no further public updates.
