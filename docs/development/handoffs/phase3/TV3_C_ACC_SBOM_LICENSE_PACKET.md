@@ -443,4 +443,5 @@ This replaces the `libcrypt` entries above and in `sbom/` that attribute `libcry
   by the image configuration.
 - License (its `LICENSING` file, read today): LGPL-2.1-or-later overall; single files under BSD, 0BSD or public domain.
 - Not proven: exact binary equivalence. No rebuild was run (O3 needs a Linux container host).
-- Not changed: the NOTICES and CycloneDX files under `sbom/`; they need regeneration together with the image (TV5).
+- Updated: the `libcrypt` words in `sbom/NOTICES-backend.md` and its generator. Not changed: the CycloneDX files and the
+  image reconciliations; they need regeneration together with the image (TV5).

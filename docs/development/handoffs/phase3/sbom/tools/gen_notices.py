@@ -139,7 +139,7 @@ else:
             ),
             (
                 "psycopg-binary 3.3.6 (with psycopg 3.3.6)",
-                "own extensions `_psycopg`, `pq` plus 15 bundled shared libraries in `psycopg_binary.libs/`: libpq (PostgreSQL 18.6 per upstream 3.3.6 build recipe), OpenSSL 3.5.8, OpenLDAP 2.6.14 (libldap, liblber), Cyrus SASL 2.1.26, MIT Kerberos 1.15.1 (4 libs), com_err 1.42.9, keyutils 1.5.8, libselinux 2.5, PCRE 8.32, libcrypt (glibc)",
+                "own extensions `_psycopg`, `pq` plus 15 bundled shared libraries in `psycopg_binary.libs/`: libpq (PostgreSQL 18.6 per upstream 3.3.6 build recipe), OpenSSL 3.5.8, OpenLDAP 2.6.14 (libldap, liblber), Cyrus SASL 2.1.26, MIT Kerberos 1.15.1 (4 libs), com_err 1.42.9, keyutils 1.5.8, libselinux 2.5, PCRE 8.32, libcrypt (libxcrypt 4.5.2, LGPL-2.1-or-later)",
                 "LGPL-3.0-only for psycopg and psycopg-binary (`licenses/LICENSE.txt`, full LGPL-3.0 text; it refers to the GNU GPL-3.0 text, https://www.gnu.org/licenses/gpl-3.0.txt, which is not shipped). The 15 bundled libraries have NO license or notice file in the wheel; per-library license and source location: packet section 12",
                 True,
             ),
