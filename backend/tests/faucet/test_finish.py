@@ -343,13 +343,17 @@ def _unknown_then(bench: Bench, change: Callable[[], None]) -> None:
     [(ClaimStatus.RELEASED, 3), (ClaimStatus.MINTED, 3)],
     ids=["released", "minted"],
 )
-def test_a_terminal_readback_without_a_version_step_is_a_conflict(
+def test_a_terminal_readback_without_a_version_step_stays_unknown(
     bench: Bench, state: ClaimStatus, version: int
 ) -> None:
     _unknown_then(bench, lambda: setattr(bench.store, "row", claim_row(state, version)))
-    with pytest.raises(FaucetStoreConflict):
+    with pytest.raises(UnknownFinishOutcome) as caught:
         bench.finish()
+    assert caught.value.evidence.outcome == "UNRESOLVED"
+    assert caught.value.evidence.readback is FinishReadbackDisposition.UNRESOLVED
+    assert caught.value.evidence.readback_outcome == "claim_state_conflict"
     assert len(bench.store.finish_calls) == 1
+    assert bench.store.reads == 2
 
 
 def test_a_reserved_readback_under_another_version_is_stale(bench: Bench) -> None:
@@ -567,7 +571,7 @@ def test_a_terminal_replay_survives_an_unknown_commit(bench: Bench, state: Claim
     ids=["minted", "released"],
 )
 @pytest.mark.parametrize("change", ["other_state", "reserved", "version_up", "version_down", "other_field", "gone"])
-def test_a_readback_that_contradicts_a_terminal_claim_is_a_conflict(
+def test_a_readback_that_contradicts_a_terminal_claim_stays_unknown(
     bench: Bench, state: ClaimStatus, other: ClaimStatus, expected_version: int, change: str
 ) -> None:
     changes: dict[str, Callable[[ClaimState], ClaimState | None]] = {
@@ -579,8 +583,13 @@ def test_a_readback_that_contradicts_a_terminal_claim_is_a_conflict(
         "gone": lambda row: None,
     }
     _unknown_replay(bench, state, changes[change])
-    with pytest.raises(FaucetStoreConflict):
+    with pytest.raises(UnknownFinishOutcome) as caught:
         bench.finish(expected_version)
+    assert caught.value.evidence.outcome == "UNRESOLVED"
+    assert caught.value.evidence.readback is FinishReadbackDisposition.UNRESOLVED
+    assert caught.value.evidence.readback_outcome == (
+        "claim_missing" if change == "gone" else "claim_state_conflict"
+    )
     assert len(bench.store.finish_calls) == 1
     assert bench.store.reads == 2
 

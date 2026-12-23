@@ -4,8 +4,8 @@ import asyncio
 from uuid import uuid4
 
 import pytest
-from gpu_marketplace.chain_accounts.ports import ClaimStatus, FinishResult
-from gpu_marketplace.common.chain_values import DeploymentKey
+from gpu_marketplace.chain_accounts.ports import ClaimState, ClaimStatus, FinishResult
+from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
 from gpu_marketplace.common.uow_cleanup import (
     CleanupDisposition,
     CleanupEvidence,
@@ -14,6 +14,7 @@ from gpu_marketplace.common.uow_cleanup import (
 from gpu_marketplace.faucet import finish as finish_module
 from gpu_marketplace.faucet.discovery import ReservedClaimPage, ReservedClaimRef
 from gpu_marketplace.faucet.finish import (
+    ClaimFinisher,
     FinishAttemptReport,
     FinishCallDisposition,
     FinishDbCallEvidence,
@@ -146,6 +147,108 @@ class _ReconciledFinisher:
 
     def finish(self, claim_id: bytes, expected_version: int):
         raise AssertionError("sweep should preserve reconciliation evidence")
+
+
+class _UnknownCommitReadbackStore:
+    """Exercise the real finisher and sweep while modeling an invalid one-call readback."""
+
+    def __init__(self, readback: str) -> None:
+        self.readback = readback
+        self.reads = 0
+        self.finish_calls = 0
+        self.last_call: FinishDbCallEvidence | None = None
+        self.row = ClaimState(
+            CLAIM_ID,
+            b"\x11" * 32,
+            ClaimStatus.RESERVED,
+            4,
+            uuid4(),
+            b"\x22" * 20,
+            1,
+            1_800_000_500,
+        )
+
+    def last_uow_call(self) -> FinishDbCallEvidence | None:
+        return self.last_call
+
+    def read_claim_by_id(self, claim_id: bytes) -> ClaimState | None:
+        self.reads += 1
+        self.last_call = _call(
+            "read",
+            "ClaimState" if self.reads == 1 else f"{self.readback}_readback",
+            CleanupDisposition.CLEAN,
+        )
+        if self.reads == 1:
+            return self.row
+        if self.readback == "missing":
+            return None
+        return ClaimState(
+            b"\xd1" * 32 if self.readback == "contradictory_identity" else CLAIM_ID,
+            self.row.request_fingerprint,
+            ClaimStatus.MINTED,
+            self.row.version,
+            self.row.binding_id,
+            self.row.recipient,
+            self.row.claim_epoch,
+            self.row.expires_at,
+        )
+
+    def finish_claim(self, claim_id: bytes, expected_version: int) -> FinishResult:
+        self.finish_calls += 1
+        self.last_call = _call("write", "CommitOutcomeUnknown", CleanupDisposition.INVALIDATED)
+        raise CommitOutcomeUnknown
+
+
+@pytest.mark.parametrize(
+    ("readback", "expected_outcome"),
+    [
+        ("missing", "claim_missing"),
+        ("contradictory_identity", "claim_mismatch_or_malformed"),
+        ("contradictory_state", "claim_state_conflict"),
+    ],
+    ids=["missing-claim", "contradictory-identity", "impossible-state-version"],
+)
+def test_sweep_preserves_unknown_for_missing_or_contradictory_immediate_readback(
+    readback: str,
+    expected_outcome: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = _UnknownCommitReadbackStore(readback)
+    finisher = ClaimFinisher(store)
+    sweep = FinishSweeper(
+        config=_config(),
+        deployment=DEPLOYMENT,
+        discovery=_Discovery([_page()]),
+        finisher=finisher,
+        clock=_Clock(),
+        alarm=_Alarm(),
+    )
+
+    report = sweep.run_cycle()
+
+    assert report.stop is StopReason.OWNER_UNRESOLVED
+    assert report.asked == report.failed == report.unknown == 1
+    assert len(report.unknown_outcomes) == 1
+    evidence = report.unknown_outcomes[0]
+    assert evidence.claim_id == CLAIM_ID
+    assert evidence.outcome == "UNRESOLVED"
+    assert evidence.close_outcome_type == "CommitOutcomeUnknown"
+    assert evidence.close_disposition is FinishCallDisposition.SETTLED
+    assert evidence.cleanup is CleanupDisposition.INVALIDATED
+    assert evidence.cleanup_evidence == _clean_report(CleanupDisposition.INVALIDATED).evidence
+    assert evidence.readback is FinishReadbackDisposition.UNRESOLVED
+    assert evidence.readback_outcome == expected_outcome
+    assert evidence.readback_cleanup is CleanupDisposition.CLEAN
+    assert evidence.readback_cleanup_evidence == _clean_report().evidence
+    assert evidence.close_operation_id is not None
+    assert evidence.readback_operation_id is not None
+    assert evidence.close_operation_id != evidence.readback_operation_id
+    assert store.finish_calls == 1
+    assert store.reads == 2  # initial state plus exactly one immediate readback
+    assert len(report.unknown_outcomes) <= _config().max_asks_per_cycle
+    assert CLAIM_ID.hex() not in repr(report)
+    assert CLAIM_ID.hex() not in str(UnknownFinishOutcome(evidence))
+    assert CLAIM_ID.hex() not in caplog.text
 
 
 class _MixedFinisher:

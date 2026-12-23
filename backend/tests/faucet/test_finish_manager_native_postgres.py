@@ -8,7 +8,10 @@ import asyncio
 
 import pytest
 from gpu_marketplace.faucet.eligibility import decide
-from gpu_marketplace.faucet.finish import FinishReadbackDisposition, FinishReconciliationResolution
+from gpu_marketplace.faucet.finish import (
+    FinishReadbackDisposition,
+    FinishReconciliationResolution,
+)
 from gpu_marketplace.faucet.finish_sweep import StopReason, SweepConfig
 from gpu_marketplace.manager.composition import ManagerOwnedResources
 from gpu_marketplace.manager.resource_admission import ManagerResourceVector
@@ -152,13 +155,18 @@ def test_native_relay_login_runs_through_relayer_admission_only(test_database, d
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("unknown_commit", [False, True], ids=["settled", "commit-answer-lost"])
+@pytest.mark.parametrize(
+    ("unknown_commit", "hide_readback"),
+    [(False, False), (True, False), (True, True)],
+    ids=["settled", "commit-answer-lost", "unknown-missing-readback"],
+)
 def test_native_finish_sweep_uses_manager_faucet_grants_and_one_readback(
     database,
     logins,
     relay,
     store,
     unknown_commit: bool,
+    hide_readback: bool,
 ) -> None:
     made = reserved(store, database)
     close_claim_action(relay, database, made, "SUCCEEDED")
@@ -182,7 +190,10 @@ def test_native_finish_sweep_uses_manager_faucet_grants_and_one_readback(
             read_sessions.append(
                 tuple(tx.execute(text("SELECT current_user, current_setting('transaction_isolation')")).one())
             )
-            return work(tx)
+            result = work(tx)
+            if hide_readback and read_calls == 3:
+                return None
+            return result
 
         try:
             return original_read(observed, report=report)
@@ -221,14 +232,25 @@ def test_native_finish_sweep_uses_manager_faucet_grants_and_one_readback(
                 alarm=_Alarm(),
                 rule=decide,
                 mint_amount=LIMITS.amount,
-                operation_key=("native-faucet-test", "manager-finish", unknown_commit),
+                operation_key=("native-faucet-test", "manager-finish", unknown_commit, hide_readback),
             )
             report = await run_cycle()
 
-            assert report.stop is StopReason.COMPLETED, read_failures
-            assert report.minted == 1 and report.failed == 0 and report.unknown == 0
+            if hide_readback:
+                assert report.stop is StopReason.OWNER_UNRESOLVED
+                assert report.minted == 0 and report.failed == 1 and report.unknown == 1
+                assert report.reconciliations == ()
+                assert len(report.unknown_outcomes) == 1
+                unresolved = report.unknown_outcomes[0]
+                assert unresolved.outcome == "UNRESOLVED"
+                assert unresolved.readback is FinishReadbackDisposition.UNRESOLVED
+                assert unresolved.readback_outcome == "claim_missing"
+                assert unresolved.readback_operation_id is not None
+            else:
+                assert report.stop is StopReason.COMPLETED, read_failures
+                assert report.minted == 1 and report.failed == 0 and report.unknown == 0
             assert state_of(database, made.action.action_id) == ("MINTED", 2)
-            if unknown_commit:
+            if unknown_commit and not hide_readback:
                 assert len(report.reconciliations) == 1
                 reconciliation = report.reconciliations[0]
                 assert reconciliation.resolution is FinishReconciliationResolution.COMMITTED

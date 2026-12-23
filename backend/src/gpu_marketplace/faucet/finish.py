@@ -410,6 +410,18 @@ class ClaimFinisher:
                     readback_outcome=readback_call.outcome_type,
                 )
             ) from None
+        except FaucetStoreConflict:
+            readback_call = self._last_call_evidence()
+            raise UnknownFinishOutcome(
+                self._unknown_evidence(
+                    before.claim_id,
+                    operation_id,
+                    close_call,
+                    readback=readback_call,
+                    readback_disposition=FinishReadbackDisposition.UNRESOLVED,
+                    readback_outcome="claim_mismatch_or_malformed",
+                )
+            ) from None
         except FaucetUnavailable:
             readback_call = self._last_call_evidence()
             if readback_call is None:
@@ -463,10 +475,28 @@ class ClaimFinisher:
                 )
             ) from None
         if claim is None:
-            raise FaucetStoreConflict  # a claim that existed cannot have vanished
+            raise UnknownFinishOutcome(
+                self._unknown_evidence(
+                    before.claim_id,
+                    operation_id,
+                    close_call,
+                    readback=readback_call,
+                    readback_disposition=FinishReadbackDisposition.UNRESOLVED,
+                    readback_outcome="claim_missing",
+                )
+            ) from None
         if before.state is not ClaimStatus.RESERVED:
             if claim != before:
-                raise FaucetStoreConflict  # a terminal claim never changes, whatever version the caller read
+                raise UnknownFinishOutcome(
+                    self._unknown_evidence(
+                        before.claim_id,
+                        operation_id,
+                        close_call,
+                        readback=readback_call,
+                        readback_disposition=FinishReadbackDisposition.UNRESOLVED,
+                        readback_outcome="claim_state_conflict",
+                    )
+                ) from None  # a terminal claim never changes, whatever version the caller read
             return _ReadbackConclusion(
                 FinishResult(before.state.value),
                 FinishReconciliationResolution.AUTHORITATIVE_STATE,
@@ -488,7 +518,16 @@ class ClaimFinisher:
                 claim.version,
             )  # the close rolled back
         if claim.version <= expected_version:
-            raise FaucetStoreConflict  # a close raises the version
+            raise UnknownFinishOutcome(
+                self._unknown_evidence(
+                    before.claim_id,
+                    operation_id,
+                    close_call,
+                    readback=readback_call,
+                    readback_disposition=FinishReadbackDisposition.UNRESOLVED,
+                    readback_outcome="claim_state_conflict",
+                )
+            ) from None  # a close raises the version
         return _ReadbackConclusion(
             FinishResult(claim.state.value),
             FinishReconciliationResolution.COMMITTED,
