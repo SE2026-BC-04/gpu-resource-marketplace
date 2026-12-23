@@ -744,3 +744,47 @@ def test_a_verdict_of_another_receipt_version_is_stale(owner: Engine, native) ->
     verdicts.stale_receipt = True
     assert resolver(native, verdicts).resolve(UUID(dispute_id)).state is ResolutionState.RETRY_SCHEDULED
     assert_stale_verdict_wrote_nothing(owner, dispute_id, seeded, before)
+
+
+def test_rows_restored_with_their_old_versions_cannot_reuse_a_verdict_after_the_restore_runbook(
+    owner: Engine, native  # noqa: F811
+) -> None:
+    """B-DIS 0031 restore runbook (D3, packet test 11): a restore keeps the old versions, the re-versioning ends them."""
+    seeded = seed_job(owner)
+    dispute_id = insert_open_dispute(owner, seeded)
+    before = snapshot(owner, seeded)
+    verdicts = mismatch(C.WORKER_FAULT)
+    verdicts.gate = threading.Event()
+    pair = text(
+        "SELECT r.evidence_version, s.evidence_version FROM simulation_references r "
+        "JOIN signed_results s ON s.job_id = r.job_id WHERE r.job_id = :j"
+    )
+
+    def current() -> tuple:
+        with owner.connect() as c:
+            return tuple(c.execute(pair, {"j": seeded.job_id}).one())
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(resolver(native, verdicts).resolve, UUID(dispute_id))
+        assert verdicts.entered.wait(30)
+        captured = current()
+        with owner.begin() as c:  # a restore: triggers are off, so the old versions come back with the rows
+            c.execute(text("SET LOCAL session_replication_role = replica"))
+            for table in ("simulation_references", "signed_results"):
+                c.execute(
+                    text(f"CREATE TEMP TABLE restored_{table} ON COMMIT DROP AS SELECT * FROM {table} WHERE job_id = :j"),
+                    {"j": seeded.job_id},
+                )
+                c.execute(text(f"DELETE FROM {table} WHERE job_id = :j"), {"j": seeded.job_id})
+                c.execute(text(f"INSERT INTO {table} SELECT * FROM restored_{table}"))
+        assert current() == captured  # the restore alone would leave the old verdict valid
+        with owner.begin() as c:  # runbook step 4: lock the Job row, then re-version the reference
+            c.execute(text("SELECT 1 FROM jobs WHERE id = :j FOR UPDATE"), {"j": seeded.job_id})
+            c.execute(text(_REVERSION), {"j": seeded.job_id})
+        restored = current()
+        assert restored[0] != captured[0] and restored[1] == captured[1]
+        verdicts.gate.set()
+        outcome = running.result(30)
+
+    assert outcome == Resolution(ResolutionState.RETRY_SCHEDULED, UUID(dispute_id))
+    assert_stale_verdict_wrote_nothing(owner, dispute_id, seeded, before)

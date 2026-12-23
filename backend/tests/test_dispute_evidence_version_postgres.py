@@ -5,9 +5,9 @@ deployed database. Seeds are written by the owner with triggers skipped (``sessi
 a settlement closure would otherwise be needed; every behaviour test of a guard runs with the triggers on.
 
 The resolver recheck in ``dispute_resolution.py`` is covered by ``test_dispute_resolution_postgres.py``.
-Not covered here (NOT_RUN until their consumers land): the isolated
-reader process, the purge cascade, and a race with the real finalization and admission writers. The fence is exercised with the owner's
-re-versioning and a lock-holding session that stands for the resolver.
+The real finalization, submit and purge writers race the fence in ``test_dispute_evidence_writer_races_postgres.py``, the
+admission writer in ``test_dispute_evidence_admission_race_postgres.py``. Not covered (NOT_RUN until its consumer lands): the
+isolated reader process. Here the fence is exercised with the owner's re-versioning and a lock-holding session.
 """
 
 from __future__ import annotations
