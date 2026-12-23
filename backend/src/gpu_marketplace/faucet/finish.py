@@ -130,6 +130,29 @@ class UnknownFinishOutcome(Exception):
         super().__init__("faucet finish outcome remains unknown")
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class OwnerUnresolvedFinishEvidence:
+    """One claim read whose Manager ownership or outcome delivery did not settle."""
+
+    claim_id: bytes
+    operation_id: UUID
+    call: FinishDbCallEvidence
+
+    def __repr__(self) -> str:
+        return (
+            "OwnerUnresolvedFinishEvidence(claim_id=<redacted>, "
+            f"operation_id={self.operation_id!r}, call={self.call!r})"
+        )
+
+
+class FinishOwnerUnresolved(Exception):
+    """A claim read lost Manager UoW ownership; the caller must stop its cycle."""
+
+    def __init__(self, *, claim_id: bytes, operation_id: UUID, call: FinishDbCallEvidence) -> None:
+        self.evidence = OwnerUnresolvedFinishEvidence(claim_id, operation_id, call)
+        super().__init__("faucet finish Manager UoW ownership remains unresolved")
+
+
 def _call[T](operation: Callable[[], T]) -> T:
     try:
         return operation()
@@ -165,7 +188,7 @@ class ClaimFinisher:
         require_int(expected_version, "expected_version", minimum=1)
         operation_id = uuid4()
 
-        claim = self._read(claim_id)
+        claim = self._read(claim_id, operation_id)
         if claim is None:
             return FinishRefusal.NOT_FOUND
         allowed = set(FinishResult)
@@ -176,8 +199,22 @@ class ClaimFinisher:
             return FinishRefusal.STALE_VERSION
         return self._ask(claim, expected_version, allowed, operation_id)
 
-    def _read(self, claim_id: bytes) -> ClaimState | None:
-        claim = _call(lambda: self._claims.read_claim_by_id(claim_id))
+    def _read(self, claim_id: bytes, operation_id: UUID) -> ClaimState | None:
+        try:
+            claim = self._claims.read_claim_by_id(claim_id)
+        except Exception:  # noqa: BLE001 - no store or driver detail leaves the finisher
+            call = self._last_call_evidence()
+            if (
+                call is not None
+                and call.operation_kind == "read"
+                and call.disposition is FinishCallDisposition.UNRESOLVED
+            ):
+                raise FinishOwnerUnresolved(
+                    claim_id=claim_id,
+                    operation_id=operation_id,
+                    call=call,
+                ) from None
+            raise FaucetUnavailable from None
         return None if claim is None else _checked_claim(claim, claim_id)
 
     def _ask(
@@ -231,7 +268,19 @@ class ClaimFinisher:
     ) -> FinishResult | FinishRefusal:
         """Conclude an unknown COMMIT against the claim read before the call."""
         try:
-            claim = self._read(before.claim_id)
+            claim = self._read(before.claim_id, operation_id)
+        except FinishOwnerUnresolved as error:
+            readback_call = error.evidence.call
+            raise UnknownFinishOutcome(
+                self._unknown_evidence(
+                    before.claim_id,
+                    operation_id,
+                    close_call,
+                    readback=readback_call,
+                    readback_disposition=FinishReadbackDisposition.UNRESOLVED,
+                    readback_outcome=readback_call.outcome_type,
+                )
+            ) from None
         except FaucetUnavailable:
             readback_call = self._last_call_evidence()
             if readback_call is None:
@@ -344,6 +393,7 @@ class ClaimFinisher:
             outcome=(
                 "UNRESOLVED"
                 if close_call is not None and close_call.disposition is FinishCallDisposition.UNRESOLVED
+                or readback_disposition is FinishReadbackDisposition.UNRESOLVED
                 else "COMMIT_UNKNOWN"
             ),
             close_outcome_type="evidence_missing" if close_call is None else close_call.outcome_type,

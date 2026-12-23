@@ -31,7 +31,10 @@ from gpu_marketplace.chain_accounts.ports import FinishResult
 from gpu_marketplace.common.chain_values import DeploymentKey
 from gpu_marketplace.faucet.discovery import ReservedClaimDiscovery, ReservedClaimPage
 from gpu_marketplace.faucet.finish import (
+    FinishOwnerUnresolved,
+    FinishReadbackDisposition,
     FinishRefusal,
+    OwnerUnresolvedFinishEvidence,
     UnknownFinishEvidence,
     UnknownFinishOutcome,
 )
@@ -146,6 +149,7 @@ class SweepReport:
     stop: StopReason
     unknown: int = 0
     unknown_outcomes: tuple[UnknownFinishEvidence, ...] = ()
+    owner_unresolved_calls: tuple[OwnerUnresolvedFinishEvidence, ...] = ()
 
 
 @dataclass
@@ -206,6 +210,7 @@ class FinishSweeper:
             ("asked", "minted", "released", "still_open", "refused", "failed", "unknown", "skipped", "alarms"), 0
         )
         unknown_outcomes: list[UnknownFinishEvidence] = []
+        owner_unresolved_calls: list[OwnerUnresolvedFinishEvidence] = []
         pages = 0
         consecutive_failures = 0
         started = self._clock.monotonic_ms()
@@ -252,14 +257,25 @@ class FinishSweeper:
                     break
                 counts["asked"] += 1
                 unknown_count_before = len(unknown_outcomes)
-                if self._ask(ref.claim_id, ref.version, ref.expires_at, counts, unknown_outcomes):
+                unresolved_count_before = len(owner_unresolved_calls)
+                if self._ask(
+                    ref.claim_id,
+                    ref.version,
+                    ref.expires_at,
+                    counts,
+                    unknown_outcomes,
+                    owner_unresolved_calls,
+                ):
                     consecutive_failures += 1
                 else:
                     consecutive_failures = 0
                 if (
                     len(unknown_outcomes) > unknown_count_before
-                    and unknown_outcomes[-1].outcome == "UNRESOLVED"
-                ):
+                    and (
+                        unknown_outcomes[-1].outcome == "UNRESOLVED"
+                        or unknown_outcomes[-1].readback is FinishReadbackDisposition.UNRESOLVED
+                    )
+                ) or len(owner_unresolved_calls) > unresolved_count_before:
                     interrupted = StopReason.OWNER_UNRESOLVED
                     break
             if interrupted is not None:
@@ -288,6 +304,7 @@ class FinishSweeper:
             stop=stop,
             unknown=counts["unknown"],
             unknown_outcomes=tuple(unknown_outcomes),
+            owner_unresolved_calls=tuple(owner_unresolved_calls),
         )
 
     # ------------------------------------------------------------------ internals
@@ -315,6 +332,7 @@ class FinishSweeper:
         expires_at: int,
         counts: dict[str, int],
         unknown_outcomes: list[UnknownFinishEvidence],
+        owner_unresolved_calls: list[OwnerUnresolvedFinishEvidence],
     ) -> bool:
         """One ``finish``. Returns True when the ask failed."""
         try:
@@ -325,6 +343,10 @@ class FinishSweeper:
             unknown_outcomes.append(error.evidence)
             # Do not reschedule or retain an unknown claim ID. The next cycle
             # starts from authoritative RESERVED discovery and its state guard.
+            return True
+        except FinishOwnerUnresolved as error:
+            counts["failed"] += 1
+            owner_unresolved_calls.append(error.evidence)
             return True
         except Exception:  # noqa: BLE001 - one claim's failure never stops the sweep for the others
             counts["failed"] += 1

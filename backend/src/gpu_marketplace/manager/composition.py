@@ -988,6 +988,10 @@ class ManagerOwnedResources:
         from gpu_marketplace.repositories.faucet_discovery import (
             PostgresReservedClaimDiscovery,
         )
+        from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY
+
+        if unit_of_work._identity is not MANAGER_IDENTITY:
+            raise ValueError("a faucet finish sweep requires the gpm_manager_app database identity")
 
         threaded = self.create_threaded_unit_of_work(
             unit_of_work,

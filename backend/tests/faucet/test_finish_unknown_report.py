@@ -10,6 +10,7 @@ from gpu_marketplace.common.uow_cleanup import (
     CleanupEvidence,
     UowCleanupReport,
 )
+from gpu_marketplace.faucet import finish as finish_module
 from gpu_marketplace.faucet.discovery import ReservedClaimPage, ReservedClaimRef
 from gpu_marketplace.faucet.finish import (
     FinishCallDisposition,
@@ -128,6 +129,27 @@ class _UnknownFinisher:
     def finish(self, claim_id: bytes, expected_version: int):
         self.calls.append((claim_id, expected_version))
         raise self.errors.pop(0)
+
+
+class _MixedFinisher:
+    def __init__(self, errors: list[Exception]) -> None:
+        self.errors = errors
+        self.calls: list[tuple[bytes, int]] = []
+
+    def finish(self, claim_id: bytes, expected_version: int):
+        self.calls.append((claim_id, expected_version))
+        error = self.errors.pop(0)
+        if error is not None:
+            raise error
+        return "STILL_OPEN"
+
+
+class _FallbackOwnerUnresolved(Exception):
+    def __init__(self, *, claim_id: bytes, operation_id, call) -> None:
+        self.evidence = type("Evidence", (), {"claim_id": claim_id, "operation_id": operation_id, "call": call})()
+
+
+_OwnerUnresolved = getattr(finish_module, "FinishOwnerUnresolved", _FallbackOwnerUnresolved)
 
 
 def _config() -> SweepConfig:
@@ -250,6 +272,64 @@ def test_unresolved_cleanup_stops_the_cycle_before_any_more_db_read() -> None:
     assert finisher.calls == [(CLAIM_ID, 4)]
     assert report.unknown_outcomes[0].readback is FinishReadbackDisposition.NOT_RUN
     assert report.unknown_outcomes[0].close_disposition is FinishCallDisposition.UNRESOLVED
+
+
+def test_initial_read_owner_unresolved_stops_before_the_next_claim_in_the_page() -> None:
+    first = _page()
+    other = ReservedClaimRef(b"\xc2" * 32, 5, 1_800_000_500)
+    discovery = _Discovery([ReservedClaimPage(DEPLOYMENT, first.items + (other,), None)])
+    call = FinishDbCallEvidence(
+        uuid4(), "read", FinishCallDisposition.UNRESOLVED, None, "ManagerUnitOfWorkUnresolved"
+    )
+    error = _OwnerUnresolved(
+        claim_id=CLAIM_ID,
+        operation_id=uuid4(),
+        call=call,
+    )
+    finisher = _MixedFinisher([error, None])
+    sweep = FinishSweeper(
+        config=_config(),
+        deployment=DEPLOYMENT,
+        discovery=discovery,
+        finisher=finisher,
+        clock=_Clock(),
+        alarm=_Alarm(),
+    )
+
+    report = sweep.run_cycle()
+
+    assert report.stop is StopReason.OWNER_UNRESOLVED
+    assert report.asked == 1 and report.failed == 1 and report.unknown == 0
+    assert report.owner_unresolved_calls == (error.evidence,)
+    assert report.owner_unresolved_calls[0].claim_id == CLAIM_ID
+    assert finisher.calls == [(CLAIM_ID, 4)]
+    assert discovery.calls == 1
+
+
+def test_unresolved_readback_stops_before_the_next_claim_in_the_page() -> None:
+    first = _page()
+    other = ReservedClaimRef(b"\xc2" * 32, 5, 1_800_000_500)
+    discovery = _Discovery([ReservedClaimPage(DEPLOYMENT, first.items + (other,), None)])
+    error = UnknownFinishOutcome(
+        _unknown(readback=FinishReadbackDisposition.UNRESOLVED, outcome="UNRESOLVED")
+    )
+    finisher = _UnknownFinisher([error])
+    sweep = FinishSweeper(
+        config=_config(),
+        deployment=DEPLOYMENT,
+        discovery=discovery,
+        finisher=finisher,
+        clock=_Clock(),
+        alarm=_Alarm(),
+    )
+
+    report = sweep.run_cycle()
+
+    assert report.stop is StopReason.OWNER_UNRESOLVED
+    assert report.asked == 1 and report.failed == 1 and report.unknown == 1
+    assert report.unknown_outcomes == (error.evidence,)
+    assert finisher.calls == [(CLAIM_ID, 4)]
+    assert discovery.calls == 1
 
 
 def test_finish_tail_runs_after_relay_resume_as_a_separate_cycle() -> None:

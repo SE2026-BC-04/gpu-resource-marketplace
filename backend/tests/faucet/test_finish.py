@@ -411,6 +411,42 @@ def test_refused_or_unresolved_readback_keeps_unknown_provenance(
     assert len(bench.store.finish_calls) == 1
 
 
+def test_initial_read_unresolved_preserves_manager_call_and_never_closes_claim(bench: Bench) -> None:
+    bench.store.read_failure = RuntimeError("private driver detail")
+    bench.store.readback_call_disposition = FinishCallDisposition.UNRESOLVED
+
+    unresolved_type = getattr(finish_module, "FinishOwnerUnresolved", FaucetUnavailable)
+    with pytest.raises(unresolved_type) as caught:
+        bench.finish()
+
+    evidence = caught.value.evidence
+    assert evidence.claim_id == CLAIM_ID
+    assert evidence.call.operation_kind == "read"
+    assert evidence.call.disposition is FinishCallDisposition.UNRESOLVED
+    assert evidence.call.outcome_type == "RuntimeError"
+    assert bench.store.finish_calls == []
+    assert "private driver detail" not in str(caught.value)
+
+
+def test_unresolved_readback_marks_the_whole_unknown_cycle_unresolved(bench: Bench) -> None:
+    def make_readback_unresolved() -> None:
+        bench.store.read_failure = RuntimeError("private readback detail")
+        bench.store.readback_call_disposition = FinishCallDisposition.UNRESOLVED
+
+    bench.store.before_finish = make_readback_unresolved
+    bench.store.decision = FinishResult.MINTED
+    bench.store.unknown_commit = "applied"
+
+    with pytest.raises(UnknownFinishOutcome) as caught:
+        bench.finish()
+
+    assert caught.value.evidence.outcome == "UNRESOLVED"
+    assert caught.value.evidence.readback is FinishReadbackDisposition.UNRESOLVED
+    assert caught.value.evidence.readback_operation_id is not None
+    assert caught.value.evidence.close_operation_id != caught.value.evidence.readback_operation_id
+    assert len(bench.store.finish_calls) == 1
+
+
 def _unknown_replay(bench: Bench, state: ClaimStatus, after: Callable[[ClaimState], ClaimState | None]) -> None:
     """A replay of a terminal claim whose COMMIT answer is lost; ``after`` is what the one readback then sees."""
     bench.store.row = claim_row(state, 4)
