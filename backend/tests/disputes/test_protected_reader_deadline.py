@@ -8,6 +8,7 @@ PENDING_PARAMS).
 
 from __future__ import annotations
 
+import inspect
 import logging
 import pickle
 import threading
@@ -18,11 +19,16 @@ import pytest
 
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refusal, Refused
 from gpu_marketplace.disputes.reader_config import ReaderBudget
-from gpu_marketplace.disputes.resolution_ports import ProtectedVerdict
-from gpu_marketplace.repositories.protected_reader import ACQUISITIONS_PER_VERDICT
+from gpu_marketplace.disputes.resolution_ports import EvidenceVersion, ProtectedVerdict
+from gpu_marketplace.repositories.protected_reader import (
+    ACQUISITIONS_PER_VERDICT,
+    PostgresEvidenceSource,
+    ProtectedReferenceProvider,
+)
 from gpu_marketplace.repositories.protected_reader_deadline import BoundedReferenceProvider
 
 DIGEST = "sha256:" + "c1" * 32
+SINGLE_VERSION = {"receipt_version": False, "allow_single_version_for_tests": True}  # the explicit test-only form
 # TEST-ONLY: required deadline = 2 * (10 + 10 + 30) = 100 ms; response bound = 100 + 100 ms.
 BUDGET = ReaderBudget(
     pool_acquire_ms=10,
@@ -124,7 +130,8 @@ class FakeWorld:
             "SUCCESS",
             None,
             DIGEST,
-            uuid4(),
+            uuid4(),  # the reference version
+            uuid4(),  # the receipt version, read by the pair form only
         )
 
     def __call__(self) -> FakeContext:
@@ -151,7 +158,7 @@ def wait_until(predicate, seconds: float = 2.0) -> bool:
 def test_one_verdict_acquires_exactly_the_documented_number_of_times_and_the_counters_say_so() -> None:
     subject = subject_of()
     world = FakeWorld(subject)
-    provider = BoundedReferenceProvider(world, BUDGET)
+    provider = BoundedReferenceProvider(world, BUDGET, receipt_version=True)
     for index in (1, 2):
         result = provider.verdict(subject)
         assert type(result) is ProtectedVerdict and result.comparison is Comparison.MATCH
@@ -165,10 +172,11 @@ def test_one_verdict_acquires_exactly_the_documented_number_of_times_and_the_cou
 def test_a_hung_statement_is_cancelled_at_the_deadline_and_no_further_connection_is_taken() -> None:
     subject = subject_of()
     world = FakeWorld(subject, "hang-cancellable")
-    provider = BoundedReferenceProvider(world, BUDGET)
-    started = time.monotonic()
+    provider = BoundedReferenceProvider(world, BUDGET, receipt_version=True)
+    # perf_counter: on Windows time.monotonic() moves in 15.6 ms steps and can read a full 100 ms wait as 94 ms
+    started = time.perf_counter()
     result = provider.verdict(subject)
-    elapsed = time.monotonic() - started
+    elapsed = time.perf_counter() - started
     assert result == unavailable(subject)
     assert 0.1 <= elapsed < 0.1 + 0.1 + 0.15  # deadline, then at most cleanup
     assert world.calls == 1  # the confirmation was never acquired
@@ -181,7 +189,7 @@ def test_a_hung_statement_is_cancelled_at_the_deadline_and_no_further_connection
 def test_the_caller_never_waits_past_deadline_plus_cleanup_even_if_the_cancel_does_nothing() -> None:
     subject = subject_of()
     world = FakeWorld(subject, "hang-uncancellable")
-    provider = BoundedReferenceProvider(world, BUDGET)
+    provider = BoundedReferenceProvider(world, BUDGET, receipt_version=True)
     started = time.monotonic()
     assert provider.verdict(subject) == unavailable(subject)
     assert time.monotonic() - started < BUDGET.response_bound_ms / 1000 + 0.15
@@ -202,7 +210,7 @@ def test_a_connect_that_returns_after_the_deadline_is_closed_and_used_for_nothin
     subject = subject_of()
     world = FakeWorld(subject)
     world.connect_delay_s = 0.3
-    provider = BoundedReferenceProvider(world, BUDGET)
+    provider = BoundedReferenceProvider(world, BUDGET, receipt_version=True)
     assert provider.verdict(subject) == unavailable(subject)
     assert wait_until(lambda: world.exits == 1)  # the late connection was released
     assert world.executes == 0  # and nothing was read through it
@@ -213,7 +221,7 @@ def test_the_deadline_wins_over_a_verdict_that_finishes_while_the_cleanup_waits(
     subject = subject_of()
     world = FakeWorld(subject, "slow")
     world.slow_s = 0.15  # past the 100 ms deadline, inside the 100 ms cleanup window
-    provider = BoundedReferenceProvider(world, BUDGET)
+    provider = BoundedReferenceProvider(world, BUDGET, receipt_version=True)
     assert provider.verdict(subject) == unavailable(subject)
     assert provider.stats.deadline_exceeded == 1
 
@@ -221,7 +229,8 @@ def test_the_deadline_wins_over_a_verdict_that_finishes_while_the_cleanup_waits(
 def test_close_cancels_a_running_verdict_and_refuses_new_ones() -> None:
     subject = subject_of()
     world = FakeWorld(subject, "hang-cancellable")
-    provider = BoundedReferenceProvider(world, ReaderBudget(**_budget_values(deadline_ms=5000)))
+    budget = ReaderBudget(**_budget_values(deadline_ms=5000))
+    provider = BoundedReferenceProvider(world, budget, receipt_version=True)
     box: list[object] = []
     thread = threading.Thread(target=lambda: box.append(provider.verdict(subject)))
     started = time.monotonic()
@@ -253,7 +262,7 @@ def _budget_values(**changes: int) -> dict[str, int]:
 def test_nothing_of_a_database_error_is_kept_returned_or_logged(caplog) -> None:
     caplog.set_level(logging.DEBUG)
     subject = subject_of()
-    provider = BoundedReferenceProvider(FakeWorld(subject, "error"), BUDGET)
+    provider = BoundedReferenceProvider(FakeWorld(subject, "error"), BUDGET, receipt_version=True)
     result = provider.verdict(subject)
     assert result == unavailable(subject)
     rendered = f"{result!r}{result}{provider!r}{caplog.text}"
@@ -264,9 +273,112 @@ def test_nothing_of_a_database_error_is_kept_returned_or_logged(caplog) -> None:
 
 def test_the_provider_takes_a_callable_a_budget_and_a_real_bool_only() -> None:
     subject = subject_of()
-    with pytest.raises(TypeError):
-        BoundedReferenceProvider(None, BUDGET)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        BoundedReferenceProvider(FakeWorld(subject), {"deadline_ms": 1})  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="connect is a callable"):
+        BoundedReferenceProvider(None, BUDGET, receipt_version=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="budget is a ReaderBudget"):
+        BoundedReferenceProvider(FakeWorld(subject), {"deadline_ms": 1}, receipt_version=True)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         BoundedReferenceProvider(FakeWorld(subject), BUDGET, receipt_version=1)  # type: ignore[arg-type]
+
+
+# --- F-1: the construction contract of the source and both providers; every refusal happens before any acquisition -----------------
+
+
+def _unbounded(connect, **keywords) -> ProtectedReferenceProvider:
+    return ProtectedReferenceProvider(connect, **keywords)
+
+
+def _bounded(connect, **keywords) -> BoundedReferenceProvider:
+    return BoundedReferenceProvider(connect, BUDGET, **keywords)
+
+
+def _source(connect, **keywords) -> PostgresEvidenceSource:
+    return PostgresEvidenceSource(connect, **keywords)
+
+
+class CountingFactory:
+    """A connection factory that must never be called while a provider is being constructed."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        raise AssertionError("no connection may be acquired")
+
+
+MALFORMED = [0, 1, None, "True", "", 1.0, object()]
+MALFORMED_IDS = ["zero", "one", "none", "text", "empty-text", "float", "object"]
+both_providers = pytest.mark.parametrize("build", [_unbounded, _bounded], ids=["unbounded", "bounded"])
+every_constructor = pytest.mark.parametrize(
+    "build", [_unbounded, _bounded, _source], ids=["unbounded", "bounded", "source"]
+)
+
+
+@pytest.mark.parametrize(
+    "provider_type", [ProtectedReferenceProvider, BoundedReferenceProvider, PostgresEvidenceSource]
+)
+def test_f1_receipt_version_is_keyword_only_without_a_default_and_the_test_flag_defaults_to_false(
+    provider_type,
+) -> None:
+    parameters = inspect.signature(provider_type).parameters
+    required, flag = parameters["receipt_version"], parameters["allow_single_version_for_tests"]
+    assert required.kind is inspect.Parameter.KEYWORD_ONLY and required.default is inspect.Parameter.empty
+    assert flag.kind is inspect.Parameter.KEYWORD_ONLY and flag.default is False
+
+
+@every_constructor
+@pytest.mark.parametrize(
+    "keywords",
+    [{}, {"allow_single_version_for_tests": True}, {"allow_single_version_for_tests": False}],
+    ids=["nothing", "flag-true", "flag-false"],
+)
+def test_f1_a_missing_receipt_version_is_refused_before_any_acquisition(build, keywords) -> None:
+    connect = CountingFactory()
+    with pytest.raises(TypeError, match="receipt_version"):
+        build(connect, **keywords)
+    assert connect.calls == 0
+
+
+@every_constructor
+@pytest.mark.parametrize("keywords", [{}, {"allow_single_version_for_tests": False}], ids=["no-flag", "flag-false"])
+def test_f1_a_single_version_without_the_test_only_flag_is_refused_before_any_acquisition(build, keywords) -> None:
+    connect = CountingFactory()
+    with pytest.raises(ValueError, match="allow_single_version_for_tests"):
+        build(connect, receipt_version=False, **keywords)
+    assert connect.calls == 0
+
+
+@every_constructor
+@pytest.mark.parametrize("wrong", MALFORMED, ids=MALFORMED_IDS)
+def test_f1_a_malformed_receipt_version_is_refused_before_any_acquisition(build, wrong) -> None:
+    connect = CountingFactory()
+    for flag in (False, True):
+        with pytest.raises(TypeError, match="receipt_version is a bool"):
+            build(connect, receipt_version=wrong, allow_single_version_for_tests=flag)
+    assert connect.calls == 0
+
+
+@every_constructor
+@pytest.mark.parametrize("wrong", MALFORMED, ids=MALFORMED_IDS)
+def test_f1_a_malformed_test_only_flag_is_refused_before_any_acquisition(build, wrong) -> None:
+    connect = CountingFactory()
+    for receipt_version in (False, True):  # also when the pair is asked for and the flag would not matter
+        with pytest.raises(TypeError, match="allow_single_version_for_tests is a bool"):
+            build(connect, receipt_version=receipt_version, allow_single_version_for_tests=wrong)
+    assert connect.calls == 0
+
+
+@both_providers
+def test_f1_the_pair_needs_no_flag_and_the_authorized_single_version_never_equals_it(build) -> None:
+    subject = subject_of()
+    world = FakeWorld(subject)
+    reference, receipt = world.row[14:16]
+    pair = build(world, receipt_version=True).verdict(subject)
+    single = build(world, **SINGLE_VERSION).verdict(subject)
+    assert type(pair) is ProtectedVerdict and pair.evidence == EvidenceVersion(reference, receipt)
+    assert type(single) is ProtectedVerdict and single.evidence == EvidenceVersion(reference)
+    assert single.evidence != pair.evidence
+    # the flag only permits the single-version form, it never selects it
+    flagged = build(world, receipt_version=True, allow_single_version_for_tests=True).verdict(subject)
+    assert type(flagged) is ProtectedVerdict and flagged.evidence == pair.evidence

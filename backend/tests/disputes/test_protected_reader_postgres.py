@@ -201,8 +201,11 @@ def world(clean_database: Engine, test_database: TestDatabase) -> Iterator[World
         _drop_roles(owner)
 
 
+SINGLE_VERSION = {"receipt_version": False, "allow_single_version_for_tests": True}  # the explicit test-only form
+
+
 def provider(world: World) -> ProtectedReferenceProvider:
-    return ProtectedReferenceProvider(world.reader.connect)
+    return ProtectedReferenceProvider(world.reader.connect, **SINGLE_VERSION)
 
 
 def outsider_engine(world: World, test_database: TestDatabase) -> Engine:
@@ -504,7 +507,7 @@ def mutate_between(world: World, sql: str) -> ProtectedReferenceProvider:
                 connection.execute(text(sql), {"j": world.subject.job_id})
         return world.reader.connect()
 
-    return ProtectedReferenceProvider(connect)
+    return ProtectedReferenceProvider(connect, **SINGLE_VERSION)
 
 
 @pytest.mark.parametrize(
@@ -566,7 +569,7 @@ def test_an_unreachable_source_is_capability_unavailable_without_its_error(world
         raise OSError(secret_text)
 
     caplog.set_level(logging.DEBUG)
-    result = ProtectedReferenceProvider(broken).verdict(world.subject)
+    result = ProtectedReferenceProvider(broken, **SINGLE_VERSION).verdict(world.subject)
     assert type(result) is Refused and result.reason is Refusal.CAPABILITY_UNAVAILABLE
     assert_nothing_protected(result)
     assert not caplog.records and secret_text not in caplog.text
@@ -738,7 +741,7 @@ def test_without_the_seam_a_receipt_only_change_is_not_seen_which_is_why_the_pai
                 connection.execute(text(sql), {"j": world.subject.job_id})
         return world.reader.connect()
 
-    result = ProtectedReferenceProvider(connect).verdict(world.subject)  # default: the reference version alone
+    result = ProtectedReferenceProvider(connect, **SINGLE_VERSION).verdict(world.subject)  # the reference version alone
     assert type(result) is ProtectedVerdict  # documents the gap of the single-version form; not a recommended mode
 
 
@@ -803,7 +806,8 @@ def test_the_statement_works_for_a_login_whose_search_path_is_pg_catalog_only(pa
         with pytest.raises(DBAPIError):  # control: an unqualified name does not resolve for this login
             connection.execute(text("SELECT count(*) FROM disputes"))
         connection.rollback()
-    result = ProtectedReferenceProvider(pair_world.reader.connect, receipt_version=pair).verdict(pair_world.subject)
+    form = {"receipt_version": True} if pair else SINGLE_VERSION
+    result = ProtectedReferenceProvider(pair_world.reader.connect, **form).verdict(pair_world.subject)
     assert type(result) is ProtectedVerdict and result.comparison is Comparison.MATCH
     reference, receipt = stored_pair(pair_world)
     assert result.evidence == (EvidenceVersion(reference, receipt) if pair else EvidenceVersion(reference))
@@ -832,7 +836,8 @@ def test_an_object_planted_in_another_schema_cannot_shadow_a_table(pair_world: W
         with pair_world.reader.connect() as connection:  # control: an unqualified name WOULD resolve to the plant
             assert connection.execute(text("SELECT status FROM disputes")).scalar() == "RESOLVED"
             connection.rollback()
-        result = ProtectedReferenceProvider(pair_world.reader.connect, receipt_version=pair).verdict(subject)
+        form = {"receipt_version": True} if pair else SINGLE_VERSION
+        result = ProtectedReferenceProvider(pair_world.reader.connect, **form).verdict(subject)
         assert type(result) is ProtectedVerdict and result.comparison is Comparison.MATCH
     finally:
         with pair_world.owner.begin() as connection:
