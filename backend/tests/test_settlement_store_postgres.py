@@ -857,3 +857,13 @@ def test_bset_n_38_closeout_06_a_bind_closed_for_another_deployment_or_intent_is
         connection.execute(text("ALTER TABLE chain_actions ENABLE TRIGGER USER"))
     assert refused(manager_engine, one, 1) == "trg_chain_actions_settle_backstop"
     direct(manager_engine, other, 1)  # the unrelated world is untouched and lawful
+
+
+def test_r_b1_the_backstop_refuses_a_direct_insert_on_a_quarantined_stream(database, manager_engine) -> None:  # noqa: ANN001
+    one = world(database)
+    with database.begin() as connection:
+        connection.execute(text(f"SET LOCAL ROLE {INDEXER}"))
+        hold_stream_fence(connection, one.stream)
+        connection.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'FIXTURE_QUARANTINE', generation = generation + 1"))
+    assert refused(manager_engine, one, 1) == "trg_chain_actions_settle_backstop"
+    assert actions(database) == []
