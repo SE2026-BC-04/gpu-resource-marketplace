@@ -829,6 +829,7 @@ class ManagerOwnedResources:
         unit_of_work: PostgresUnitOfWork,
         stream,
         resource_vector: ManagerResourceVector,
+        _submission_lock: asyncio.Lock | None = None,
     ) -> "_ManagerOwnedChainIndexStore":
         """Bind each synchronous B04B store call to one canonical DB admission.
 
@@ -859,6 +860,7 @@ class ManagerOwnedResources:
             unit_of_work=unit_of_work,
             stream=stream,
             resource_vector=resource_vector,
+            submission_lock=_submission_lock,
         )
 
     def create_postgres_escrow_indexer_runner(
@@ -873,6 +875,7 @@ class ManagerOwnedResources:
         wait_before_retry: Callable[[asyncio.Event], Awaitable[bool]],
         wait_after_cycle: Callable[[asyncio.Event], Awaitable[bool]],
         _shared_rpc_client=None,
+        _db_submission_lock: asyncio.Lock | None = None,
     ) -> GroupRunner:
         """Compose A-RPC, the bounded A-IDX coordinator and B04B under this owner.
 
@@ -943,6 +946,7 @@ class ManagerOwnedResources:
             unit_of_work=unit_of_work,
             stream=indexer_config.stream,
             resource_vector=resource_vector,
+            _submission_lock=_db_submission_lock,
         )
 
         async def run(context) -> None:
@@ -1024,6 +1028,7 @@ class ManagerOwnedResources:
         """Compose four manifest-pinned stream loops under one INDEXER group."""
         from gpu_marketplace.chain_index.domain_events import DomainContract
         from gpu_marketplace.chain_index.indexer import (
+            ChainIndexFault,
             IndexerConfig,
             domain_event_topics_for_cabi,
             event_topics_from_cabi,
@@ -1033,7 +1038,11 @@ class ManagerOwnedResources:
             RpcMethod,
             RpcPolicy,
         )
+        from gpu_marketplace.common.chain_values import (
+            CommitOutcomeUnknown as ChainCommitOutcomeUnknown,
+        )
         from gpu_marketplace.common.manifest_streams import manifest_streams
+        from gpu_marketplace.repositories.provider_registrations import ProviderRefused
 
         if type(rpc_policy) is not RpcPolicy:
             raise TypeError("a bounded A-RPC policy is required")
@@ -1095,6 +1104,7 @@ class ManagerOwnedResources:
 
         async def run(context) -> None:
             rpc = JsonRpcReadClient(rpc_endpoint, rpc_policy)
+            db_submission_lock = asyncio.Lock()
             try:
                 stream_runners = {
                     identity: self.create_postgres_escrow_indexer_runner(
@@ -1107,10 +1117,18 @@ class ManagerOwnedResources:
                         wait_before_retry=wait_before_retry,
                         wait_after_cycle=wait_after_cycle,
                         _shared_rpc_client=rpc,
+                        _db_submission_lock=db_submission_lock,
                     )
                     for identity, config in resolved_stream_configs
                 }
-                await context.run_stream_tasks(stream_runners)
+                await context.run_stream_tasks(
+                    stream_runners,
+                    stream_local_fault_types=(
+                        ChainIndexFault,
+                        ProviderRefused,
+                        ChainCommitOutcomeUnknown,
+                    ),
+                )
             finally:
                 await rpc.aclose()
 
@@ -3152,11 +3170,20 @@ class _OperationBoundReadUnitOfWork:
 class _ManagerOwnedChainIndexStore:
     """Async B04B port adapter; each call is one report-bound INDEXER operation."""
 
-    def __init__(self, *, owner, unit_of_work, stream, resource_vector) -> None:
+    def __init__(
+        self,
+        *,
+        owner,
+        unit_of_work,
+        stream,
+        resource_vector,
+        submission_lock: asyncio.Lock | None = None,
+    ) -> None:
         self._owner = owner
         self._unit_of_work = unit_of_work
         self._stream = stream
         self._resource_vector = resource_vector
+        self._submission_lock = submission_lock
         self._owner_identity = (
             "chain-index",
             f"{stream.chain_id}:{stream.contract.hex()}:{stream.deployment_id.hex()}",
@@ -3187,6 +3214,26 @@ class _ManagerOwnedChainIndexStore:
         )
 
     async def _run_one(self, operation, *, provider=None):
+        if self._submission_lock is None:
+            return await self._run_one_admitted(
+                operation,
+                provider=provider,
+                retain_submission_slot_after_cancel=False,
+            )
+        async with self._submission_lock:
+            return await self._run_one_admitted(
+                operation,
+                provider=provider,
+                retain_submission_slot_after_cancel=True,
+            )
+
+    async def _run_one_admitted(
+        self,
+        operation,
+        *,
+        provider=None,
+        retain_submission_slot_after_cancel: bool,
+    ):
         from gpu_marketplace.repositories.chain_index import PostgresChainIndexStore
 
         store_type = PostgresChainIndexStore if provider is None else provider
@@ -3211,17 +3258,30 @@ class _ManagerOwnedChainIndexStore:
         )
         result = None
         operation_error: BaseException | None = None
+        waiter_cancelled = False
         try:
             result = await handle.wait()
-        except asyncio.CancelledError:
-            # The admission owner retains the accepted worker and will deliver
-            # its exact outcome during drain. The canceled indexer performs no
-            # follow-up RPC or DB operation.
-            raise
+        except asyncio.CancelledError as error:
+            if not retain_submission_slot_after_cancel:
+                # The admission owner retains the accepted worker and delivers
+                # its exact outcome during drain. Direct single-stream adapter
+                # calls do not own a shared N=4 submission lock to retain.
+                raise
+            # Keep the group submission slot until accepted worker cleanup and
+            # exact outcome delivery have both completed.
+            waiter_cancelled = True
+            operation_error = error
         except BaseException as error:
             operation_error = error
 
-        completion = await asyncio.shield(observed)
+        while True:
+            try:
+                completion = await asyncio.shield(observed)
+                break
+            except asyncio.CancelledError:
+                # Repeated cancellation still cannot transfer ownership of
+                # accepted work or release the shared DB slot early.
+                waiter_cancelled = True
         operation_id = completion.operation.operation_id
         snapshot = self._owner._admission.snapshot()
         unresolved_ownership = tuple(
@@ -3240,6 +3300,8 @@ class _ManagerOwnedChainIndexStore:
             raise ManagerResourceOutcomeDeliveryError(
                 unresolved_completions=unresolved_delivery
             ) from None
+        if waiter_cancelled:
+            raise asyncio.CancelledError
         if operation_error is not None:
             raise operation_error
         return result

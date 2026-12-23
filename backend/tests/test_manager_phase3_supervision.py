@@ -51,6 +51,7 @@ from gpu_marketplace.manager.supervisor import (
     ManagerDrainIncompleteError,
     ManagerSupervisor,
     ManagerSupervisorError,
+    FatalManagerConfigurationError,
     Phase3ManagerGroup,
     TransientManagerDependencyError,
 )
@@ -778,7 +779,9 @@ def test_one_indexer_group_tracks_stream_health_independently_and_drains_all_chi
     asyncio.run(scenario())
 
 
-def test_fatal_stream_fault_degrades_only_that_stream_until_shared_stop() -> None:
+def test_explicit_chain_index_fault_degrades_only_that_stream_until_shared_stop() -> None:
+    from gpu_marketplace.chain_index.indexer import ChainIndexFault
+
     async def scenario() -> None:
         stop_event = asyncio.Event()
         stream_faulted = asyncio.Event()
@@ -787,11 +790,84 @@ def test_fatal_stream_fault_degrades_only_that_stream_until_shared_stop() -> Non
 
         async def broken_stream(_context: ManagerGroupContext) -> None:
             stream_faulted.set()
-            raise RuntimeError("stream-local failure")
+            raise ChainIndexFault("FINALIZED_REORG")
 
         async def healthy_stream(context: ManagerGroupContext) -> None:
             context.heartbeat()
             healthy_progress.set()
+            try:
+                await context.stop_event.wait()
+            finally:
+                healthy_stopped.set()
+
+        async def indexer_group(context: ManagerGroupContext) -> None:
+            await context.run_stream_tasks(
+                {
+                    "31337:gpu-registry:deployment-a": broken_stream,
+                    "31337:job-escrow:deployment-a": healthy_stream,
+                },
+                stream_local_fault_types=(ChainIndexFault,),
+            )
+
+        runners = {group: _wait_stop for group in PHASE2_REQUIRED_MANAGER_GROUPS}
+        runners.update(
+            {
+                Phase3ManagerGroup.RELAYER: _wait_stop,
+                Phase3ManagerGroup.INDEXER: indexer_group,
+                Phase3ManagerGroup.STORAGE_MAINTENANCE: _wait_stop,
+            }
+        )
+        supervisor = ManagerSupervisor(
+            runners=runners,
+            stop_event=stop_event,
+            required_groups=ALL_MANAGER_GROUPS,
+        )
+        task = asyncio.create_task(supervisor.run())
+        await asyncio.wait_for(
+            asyncio.gather(stream_faulted.wait(), healthy_progress.wait()), timeout=2
+        )
+
+        snapshots = supervisor.stream_snapshot(Phase3ManagerGroup.INDEXER)
+        assert snapshots["31337:gpu-registry:deployment-a"].lifecycle is GroupLifecycle.DEGRADED
+        assert snapshots["31337:gpu-registry:deployment-a"].diagnostic_type == "ChainIndexFault"
+        assert snapshots["31337:job-escrow:deployment-a"].lifecycle is GroupLifecycle.RUNNING
+        assert supervisor.snapshot()[Phase3ManagerGroup.INDEXER].lifecycle is GroupLifecycle.DEGRADED
+        assert not healthy_stopped.is_set()
+
+        stop_event.set()
+        await asyncio.wait_for(task, timeout=2)
+        assert healthy_stopped.is_set()
+        assert all(
+            item.lifecycle is GroupLifecycle.STOPPED
+            for item in supervisor.stream_snapshot(Phase3ManagerGroup.INDEXER).values()
+        )
+        assert supervisor.drain_outcome is DrainOutcome.CLEAN
+        assert supervisor.cleanup_complete
+        assert supervisor.active_task_count == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "fatal_error",
+    [
+        ManagerResourceOwnershipError(()),
+        FatalManagerConfigurationError("invalid manager configuration"),
+    ],
+)
+def test_unclassified_stream_fault_fails_manager_and_drains_siblings(fatal_error) -> None:
+    async def scenario() -> None:
+        stop_event = asyncio.Event()
+        stream_faulted = asyncio.Event()
+        healthy_started = asyncio.Event()
+        healthy_stopped = asyncio.Event()
+
+        async def broken_stream(_context: ManagerGroupContext) -> None:
+            stream_faulted.set()
+            raise fatal_error
+
+        async def healthy_stream(context: ManagerGroupContext) -> None:
+            healthy_started.set()
             try:
                 await context.stop_event.wait()
             finally:
@@ -818,25 +894,15 @@ def test_fatal_stream_fault_degrades_only_that_stream_until_shared_stop() -> Non
             stop_event=stop_event,
             required_groups=ALL_MANAGER_GROUPS,
         )
-        task = asyncio.create_task(supervisor.run())
-        await asyncio.wait_for(
-            asyncio.gather(stream_faulted.wait(), healthy_progress.wait()), timeout=2
-        )
 
-        snapshots = supervisor.stream_snapshot(Phase3ManagerGroup.INDEXER)
-        assert snapshots["31337:gpu-registry:deployment-a"].lifecycle is GroupLifecycle.DEGRADED
-        assert snapshots["31337:gpu-registry:deployment-a"].diagnostic_type == "RuntimeError"
-        assert snapshots["31337:job-escrow:deployment-a"].lifecycle is GroupLifecycle.RUNNING
-        assert supervisor.snapshot()[Phase3ManagerGroup.INDEXER].lifecycle is GroupLifecycle.DEGRADED
-        assert not healthy_stopped.is_set()
+        with pytest.raises(ManagerSupervisorError) as raised:
+            await asyncio.wait_for(supervisor.run(), timeout=2)
 
-        stop_event.set()
-        await asyncio.wait_for(task, timeout=2)
+        assert raised.value.cause_type == type(fatal_error).__name__
+        assert stream_faulted.is_set()
+        assert healthy_started.is_set()
         assert healthy_stopped.is_set()
-        assert all(
-            item.lifecycle is GroupLifecycle.STOPPED
-            for item in supervisor.stream_snapshot(Phase3ManagerGroup.INDEXER).values()
-        )
+        assert supervisor.failure is not None
         assert supervisor.drain_outcome is DrainOutcome.CLEAN
         assert supervisor.cleanup_complete
         assert supervisor.active_task_count == 0

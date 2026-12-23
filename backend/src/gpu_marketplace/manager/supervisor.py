@@ -204,7 +204,12 @@ class ManagerGroupContext:
                 self.group, self.stream_identity
             )
 
-    async def run_stream_tasks(self, runners: Mapping[str, GroupRunner]) -> None:
+    async def run_stream_tasks(
+        self,
+        runners: Mapping[str, GroupRunner],
+        *,
+        stream_local_fault_types: tuple[type[Exception], ...] = (),
+    ) -> None:
         """Run named child loops under this existing Manager group owner.
 
         Child task references and health remain owned by the same Supervisor;
@@ -212,7 +217,11 @@ class ManagerGroupContext:
         """
         if self.stream_identity is not None:
             raise RuntimeError("a managed stream cannot start nested stream tasks")
-        await self._supervisor.run_stream_tasks(self.group, runners)
+        await self._supervisor.run_stream_tasks(
+            self.group,
+            runners,
+            stream_local_fault_types=stream_local_fault_types,
+        )
 
     def report_stall(self) -> None:
         """Fail fast when an approved observer detects a fatal stall.
@@ -416,12 +425,20 @@ class ManagerSupervisor:
         self,
         group: ManagerRunnerGroup,
         runners: Mapping[str, GroupRunner],
+        *,
+        stream_local_fault_types: tuple[type[Exception], ...] = (),
     ) -> None:
         """Own named child loops inside one existing Manager group task."""
         if group not in self._runners:
             raise ValueError("stream tasks require a configured Manager group")
         if not isinstance(runners, Mapping) or not runners:
             raise ValueError("stream tasks must be a non-empty mapping")
+        if type(stream_local_fault_types) is not tuple or any(
+            not isinstance(error_type, type)
+            or not issubclass(error_type, Exception)
+            for error_type in stream_local_fault_types
+        ):
+            raise TypeError("stream-local fault types must be a tuple of Exception types")
         stream_runners = dict(runners)
         if any(
             type(identity) is not str
@@ -439,14 +456,27 @@ class ManagerSupervisor:
         }
         tasks = {
             identity: asyncio.create_task(
-                self._run_stream(group, identity, runner),
+                self._run_stream(
+                    group,
+                    identity,
+                    runner,
+                    stream_local_fault_types=stream_local_fault_types,
+                ),
                 name=f"manager:{group.value}:stream:{identity}",
             )
             for identity, runner in stream_runners.items()
         }
         self._stream_tasks[group] = tasks
         try:
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+            for result in results:
+                if not isinstance(result, BaseException):
+                    continue
+                if isinstance(result, asyncio.CancelledError) and (
+                    self._shutdown_started or self.stop_event.is_set()
+                ):
+                    continue
+                raise result
             # A stream-local terminal fault leaves that stream degraded while
             # healthy siblings keep running. Keep the INDEXER group task owned
             # until the common Manager stop signal so an exhausted stream does
@@ -467,6 +497,8 @@ class ManagerSupervisor:
         group: ManagerRunnerGroup,
         identity: str,
         runner: GroupRunner,
+        *,
+        stream_local_fault_types: tuple[type[Exception], ...],
     ) -> None:
         state = self._stream_states[group][identity]
         state.lifecycle = GroupLifecycle.RUNNING
@@ -481,13 +513,19 @@ class ManagerSupervisor:
         try:
             await runner(ManagerGroupContext(self, group, identity))
             if not self._shutdown_started and not self.stop_event.is_set():
-                self._record_stream_failure(group, identity, UnexpectedStreamExit())
+                error = UnexpectedStreamExit()
+                self._record_failure(group, error)
+                raise error
         except asyncio.CancelledError as error:
             if not self._shutdown_started and not self.stop_event.is_set():
-                self._record_stream_failure(group, identity, error)
+                self._record_failure(group, error)
             raise
-        except Exception as error:  # noqa: BLE001 -- isolate a stream fault from peer loops
-            self._record_stream_failure(group, identity, error)
+        except Exception as error:
+            if isinstance(error, stream_local_fault_types):
+                self._record_stream_failure(group, identity, error)
+            else:
+                self._record_failure(group, error)
+                raise
         finally:
             if self._shutdown_started or self.stop_event.is_set():
                 state.lifecycle = GroupLifecycle.STOPPED

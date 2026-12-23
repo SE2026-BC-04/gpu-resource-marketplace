@@ -466,6 +466,7 @@ def test_four_stream_indexer_group_binds_manifest_keys_and_gpu_recovery_port(mon
             supervisor = built.build_supervisor(stop_event=asyncio.Event())
             runner = supervisor._runners[Phase3ManagerGroup.INDEXER]
             observed_stream_ids = set()
+            observed_stream_fault_types = ()
 
             class StreamContext:
                 group = Phase3ManagerGroup.INDEXER
@@ -484,8 +485,10 @@ def test_four_stream_indexer_group_binds_manifest_keys_and_gpu_recovery_port(mon
             class GroupContext:
                 group = Phase3ManagerGroup.INDEXER
 
-                async def run_stream_tasks(self, runners):
+                async def run_stream_tasks(self, runners, *, stream_local_fault_types):
+                    nonlocal observed_stream_fault_types
                     observed_stream_ids.update(runners)
+                    observed_stream_fault_types = stream_local_fault_types
                     await asyncio.gather(
                         *(stream_runner(StreamContext()) for stream_runner in runners.values())
                     )
@@ -498,8 +501,15 @@ def test_four_stream_indexer_group_binds_manifest_keys_and_gpu_recovery_port(mon
                 for config in configs.values()
             }
             assert observed_stream_ids == expected_stream_ids
+            assert {error_type.__name__ for error_type in observed_stream_fault_types} == {
+                "ChainIndexFault",
+                "ProviderRefused",
+                "CommitOutcomeUnknown",
+            }
             assert len(constructed) == 4
             assert len({id(item.store) for item in constructed}) == 4
+            assert len({id(item.store._submission_lock) for item in constructed}) == 1
+            assert constructed[0].store._submission_lock is not None
             assert all(item.store._stream == item.config.stream for item in constructed)
             gpu_indexer = next(
                 item

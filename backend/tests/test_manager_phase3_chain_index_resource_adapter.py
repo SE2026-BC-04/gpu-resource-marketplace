@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -183,6 +183,89 @@ async def _run_each_chain_index_call_uses_one_fresh_report_bound_db_operation() 
 
 def test_each_chain_index_call_uses_one_fresh_report_bound_db_operation() -> None:
     asyncio.run(_run_each_chain_index_call_uses_one_fresh_report_bound_db_operation())
+
+
+async def _run_shared_indexer_db_lock_serializes_until_cancelled_work_is_observed() -> None:
+    completions = []
+    owner, admission, executors = _owned_resources(completions.append)
+    unit = _indexer_unit()
+    submission_lock = asyncio.Lock()
+    first_entered = Event()
+    release_first = Event()
+    second_entered = Event()
+    state_lock = Lock()
+    call_count = 0
+    active_calls = 0
+    maximum_active_calls = 0
+
+    def read(_work, *, report=None):
+        nonlocal call_count, active_calls, maximum_active_calls
+        assert report is not None
+        with state_lock:
+            call_count += 1
+            call_number = call_count
+            active_calls += 1
+            maximum_active_calls = max(maximum_active_calls, active_calls)
+        if call_number == 1:
+            first_entered.set()
+            assert release_first.wait(3)
+        else:
+            second_entered.set()
+        report(CLEAN_REPORT)
+        with state_lock:
+            active_calls -= 1
+
+    unit.read = read
+    first_task = None
+    second_task = None
+    try:
+        first_store = owner.create_postgres_chain_index_store(
+            unit_of_work=unit,
+            stream=STREAM,
+            resource_vector=DB_RESOURCES,
+            _submission_lock=submission_lock,
+        )
+        second_store = owner.create_postgres_chain_index_store(
+            unit_of_work=unit,
+            stream=STREAM,
+            resource_vector=DB_RESOURCES,
+            _submission_lock=submission_lock,
+        )
+
+        first_task = asyncio.create_task(first_store.read_checkpoint(STREAM))
+        assert await asyncio.wait_for(asyncio.to_thread(first_entered.wait, 2), timeout=3)
+        second_task = asyncio.create_task(second_store.read_checkpoint(STREAM))
+        await asyncio.sleep(0.02)
+        assert call_count == 1
+
+        first_task.cancel()
+        await asyncio.sleep(0.02)
+        assert not first_task.done()
+        assert not second_entered.is_set()
+
+        release_first.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first_task, timeout=2)
+        assert await asyncio.wait_for(asyncio.to_thread(second_entered.wait, 2), timeout=3)
+        assert await asyncio.wait_for(second_task, timeout=2) is None
+        await admission.wait_for_idle()
+        assert maximum_active_calls == 1
+        assert admission.snapshot().used.database_connections == 0
+        assert admission.snapshot().db_ownership_complete
+        assert admission.snapshot().outcome_delivery_complete
+        assert len(completions) == 2
+    finally:
+        release_first.set()
+        pending = [task for task in (first_task, second_task) if task and not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await _shutdown(admission, executors)
+
+
+def test_shared_indexer_db_lock_serializes_until_cancelled_work_is_observed() -> None:
+    asyncio.run(_run_shared_indexer_db_lock_serializes_until_cancelled_work_is_observed())
 
 
 async def _run_unknown_commit_is_preserved_for_a_separate_readback() -> None:
