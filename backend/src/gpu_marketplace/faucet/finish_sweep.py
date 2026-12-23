@@ -33,8 +33,8 @@ from gpu_marketplace.faucet.discovery import ReservedClaimDiscovery, ReservedCla
 from gpu_marketplace.faucet.finish import (
     FinishAttemptReport,
     FinishOwnerUnresolved,
-    FinishReconciliationEvidence,
     FinishReadbackDisposition,
+    FinishReconciliationEvidence,
     FinishRefusal,
     OwnerUnresolvedFinishEvidence,
     UnknownFinishEvidence,
@@ -133,6 +133,7 @@ class StopReason(StrEnum):
     BUDGET = "BUDGET"
     FAILURES = "FAILURES"
     OWNER_UNRESOLVED = "OWNER_UNRESOLVED"
+    FINISH_RECONCILIATION_UNRESOLVED = "FINISH_RECONCILIATION_UNRESOLVED"
     DISCOVERY_UNAVAILABLE = "DISCOVERY_UNAVAILABLE"
     DISCOVERY_REFUSED = "DISCOVERY_REFUSED"
 
@@ -276,11 +277,11 @@ class FinishSweeper:
                     consecutive_failures = 0
                 if (
                     len(unknown_outcomes) > unknown_count_before
-                    and (
-                        unknown_outcomes[-1].outcome == "UNRESOLVED"
-                        or unknown_outcomes[-1].readback is FinishReadbackDisposition.UNRESOLVED
-                    )
-                ) or len(owner_unresolved_calls) > unresolved_count_before:
+                    and unknown_outcomes[-1].readback is not FinishReadbackDisposition.AUTHORITATIVE
+                ):
+                    interrupted = StopReason.FINISH_RECONCILIATION_UNRESOLVED
+                    break
+                if len(owner_unresolved_calls) > unresolved_count_before:
                     interrupted = StopReason.OWNER_UNRESOLVED
                     break
             if interrupted is not None:

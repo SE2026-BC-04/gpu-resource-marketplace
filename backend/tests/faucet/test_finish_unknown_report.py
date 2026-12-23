@@ -4,6 +4,7 @@ import asyncio
 from uuid import uuid4
 
 import pytest
+
 from gpu_marketplace.chain_accounts.ports import ClaimState, ClaimStatus, FinishResult
 from gpu_marketplace.common.chain_values import CommitOutcomeUnknown, DeploymentKey
 from gpu_marketplace.common.uow_cleanup import (
@@ -232,7 +233,7 @@ def test_sweep_preserves_unknown_for_missing_or_contradictory_immediate_readback
 
     report = sweep.run_cycle()
 
-    assert report.stop is StopReason.OWNER_UNRESOLVED
+    assert report.stop is StopReason.FINISH_RECONCILIATION_UNRESOLVED
     assert report.asked == report.failed == report.unknown == 1
     assert len(report.unknown_outcomes) == 1
     evidence = report.unknown_outcomes[0]
@@ -344,7 +345,7 @@ def test_unknown_cycle_evidence_is_typed_bounded_and_not_queued() -> None:
 
     first = sweep.run_cycle()
     assert first.failed == 1 and first.unknown == 1
-    assert first.stop is StopReason.COMPLETED
+    assert first.stop is StopReason.FINISH_RECONCILIATION_UNRESOLVED
     assert first.unknown_outcomes == (error.evidence,)
     assert first.unknown_outcomes[0].claim_id == CLAIM_ID
     assert first.unknown_outcomes[0].close_outcome_type == "CommitOutcomeUnknown"
@@ -476,7 +477,7 @@ def test_unresolved_cleanup_stops_the_cycle_before_any_more_db_read() -> None:
     )
 
     report = sweep.run_cycle()
-    assert report.stop is StopReason.OWNER_UNRESOLVED
+    assert report.stop is StopReason.FINISH_RECONCILIATION_UNRESOLVED
     assert report.asked == 1 and report.unknown == 1
     assert discovery.calls == 1
     assert finisher.calls == [(CLAIM_ID, 4)]
@@ -516,12 +517,26 @@ def test_initial_read_owner_unresolved_stops_before_the_next_claim_in_the_page()
     assert discovery.calls == 1
 
 
-def test_unresolved_readback_stops_before_the_next_claim_in_the_page() -> None:
+@pytest.mark.parametrize(
+    ("readback", "outcome", "close_cleanup"),
+    [
+        (FinishReadbackDisposition.REFUSED, "COMMIT_UNKNOWN", CleanupDisposition.CLEAN),
+        (FinishReadbackDisposition.FAILED, "COMMIT_UNKNOWN", CleanupDisposition.CLEAN),
+        (FinishReadbackDisposition.UNRESOLVED, "UNRESOLVED", CleanupDisposition.CLEAN),
+        (FinishReadbackDisposition.NOT_RUN, "UNRESOLVED", None),
+    ],
+    ids=["readback-refused", "readback-failed", "readback-unresolved", "close-unresolved-readback-not-run"],
+)
+def test_non_authoritative_readback_stops_before_the_next_claim_in_the_page(
+    readback: FinishReadbackDisposition,
+    outcome: str,
+    close_cleanup: CleanupDisposition | None,
+) -> None:
     first = _page()
     other = ReservedClaimRef(b"\xc2" * 32, 5, 1_800_000_500)
     discovery = _Discovery([ReservedClaimPage(DEPLOYMENT, first.items + (other,), None)])
     error = UnknownFinishOutcome(
-        _unknown(readback=FinishReadbackDisposition.UNRESOLVED, outcome="UNRESOLVED")
+        _unknown(cleanup=close_cleanup, readback=readback, outcome=outcome)
     )
     finisher = _UnknownFinisher([error])
     sweep = FinishSweeper(
@@ -535,9 +550,11 @@ def test_unresolved_readback_stops_before_the_next_claim_in_the_page() -> None:
 
     report = sweep.run_cycle()
 
-    assert report.stop is StopReason.OWNER_UNRESOLVED
+    assert report.stop is StopReason.FINISH_RECONCILIATION_UNRESOLVED
     assert report.asked == 1 and report.failed == 1 and report.unknown == 1
     assert report.unknown_outcomes == (error.evidence,)
+    assert report.unknown_outcomes[0].readback is readback
+    assert report.unknown_outcomes[0].outcome == outcome
     assert finisher.calls == [(CLAIM_ID, 4)]
     assert discovery.calls == 1
 
