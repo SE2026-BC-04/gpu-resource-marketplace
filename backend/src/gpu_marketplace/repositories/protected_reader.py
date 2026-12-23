@@ -80,22 +80,27 @@ ACQUISITIONS_PER_VERDICT = 2
 class PostgresEvidenceSource:
     """``ProtectedEvidenceSource`` over the injected reader connection. Stateless; safe to share between threads.
 
-    ``receipt_version`` (default False) selects the single-version form (the reference version alone). It is
-    COMPATIBILITY/TEST-ONLY: DEC-P3-CCOMPARE-READER-G3-02 makes the pair (reference version, receipt version) the
-    production contract, because a receipt-only change is not seen by the single form (see the drift test of the
-    pair suite). Production builds the source with ``receipt_version=True``, which needs the real
-    ``signed_results.evidence_version`` column and its reader grant (0031, TV2); with the flag off the statement never
-    names the column, so the source also works against a schema that has only the reference version.
+    ``receipt_version`` is required and has no default. ``True`` is the pair (reference version, receipt version), the
+    production contract of DEC-P3-CCOMPARE-READER-G3-02; it needs the real ``signed_results.evidence_version`` column and
+    its reader grant (0031, TV2). ``False`` is the single-version form (the reference version alone). It is
+    COMPATIBILITY/TEST-ONLY, because a receipt-only change is not seen by it (see the drift test of the pair suite), and
+    it needs ``allow_single_version_for_tests=True`` as well. That statement never names the receipt column, so it also
+    works against a schema that has only the reference version.
 
     Every table is schema-qualified (``public.``): the statement does not depend on the login's ``search_path`` and an
     object of the same name in another schema cannot shadow a table.
     """
 
-    def __init__(self, connect: ReaderConnectionFactory, *, receipt_version: bool = False) -> None:
+    def __init__(
+        self,
+        connect: ReaderConnectionFactory,
+        *,
+        receipt_version: bool,
+        allow_single_version_for_tests: bool = False,
+    ) -> None:
         if not callable(connect):
             raise TypeError("connect is a callable returning a context manager of the reader connection")
-        if type(receipt_version) is not bool:
-            raise TypeError("receipt_version is a bool")
+        require_authorized_form(receipt_version, allow_single_version_for_tests)
         self._connect = connect
         self._pair = receipt_version
 
@@ -166,17 +171,43 @@ def _snapshot(row: tuple[object, ...], pair: bool = False) -> EvidenceSnapshot |
     )
 
 
+def require_authorized_form(receipt_version: object, allow_single_version_for_tests: object) -> None:
+    """The construction contract of the source and both providers; it raises before any connection is acquired.
+
+    ``True`` is the pair. ``False`` (a single version) needs the explicit test-only flag. Only a real ``bool`` counts.
+    """
+    if type(receipt_version) is not bool:
+        raise TypeError("receipt_version is a bool")
+    if type(allow_single_version_for_tests) is not bool:
+        raise TypeError("allow_single_version_for_tests is a bool")
+    if not receipt_version and not allow_single_version_for_tests:
+        raise ValueError("a single-version provider is test-only: it needs allow_single_version_for_tests=True")
+
+
 class ProtectedReferenceProvider:
     """``ProtectedVerdictPort`` over the protected reader. Build it only with an injected reader connection factory.
 
-    Production contract: ``receipt_version=True`` (the pair). The default single-version form is compatibility/test-only
-    and its verdicts are not an eligible production adjudication input (DEC-P3-CCOMPARE-READER-G3-02). One verdict calls
-    ``connect`` exactly ``ACQUISITIONS_PER_VERDICT`` times and has NO deadline of its own: the hard deadline belongs to
+    Production contract: ``receipt_version=True`` (the pair), always passed explicitly: the keyword is required and has no
+    default. The single-version form is compatibility/test-only, needs ``allow_single_version_for_tests=True`` as well,
+    and its verdicts are not an eligible production adjudication input (DEC-P3-CCOMPARE-READER-G3-02). Anything else is
+    refused at construction, before any connection is acquired. One verdict calls ``connect`` exactly
+    ``ACQUISITIONS_PER_VERDICT`` times and has NO deadline of its own: the hard deadline belongs to
     ``protected_reader_deadline.BoundedReferenceProvider``.
     """
 
-    def __init__(self, connect: ReaderConnectionFactory, *, receipt_version: bool = False) -> None:
-        self._provider = ProtectedVerdictProvider(PostgresEvidenceSource(connect, receipt_version=receipt_version))
+    def __init__(
+        self,
+        connect: ReaderConnectionFactory,
+        *,
+        receipt_version: bool,
+        allow_single_version_for_tests: bool = False,
+    ) -> None:
+        source = PostgresEvidenceSource(
+            connect,
+            receipt_version=receipt_version,
+            allow_single_version_for_tests=allow_single_version_for_tests,
+        )
+        self._provider = ProtectedVerdictProvider(source)
 
     def verdict(self, subject: DisputeSubject) -> ProtectedVerdict | Refused:
         return self._provider.verdict(subject)

@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import pytest
 
+import gpu_marketplace
 from gpu_marketplace.disputes import reader_entrypoint, reader_wire
 from gpu_marketplace.disputes.comparison_ports import DisputeSubject
 from gpu_marketplace.disputes.reader_config import ConfigRefusal
@@ -115,10 +116,12 @@ async def post(app, subject: DisputeSubject | None = None, secret: str = SECRET)
 class RecordingProvider:
     instances: ClassVar[list[RecordingProvider]] = []
 
-    def __init__(self, connect, budget, *, receipt_version: bool = False) -> None:
+    # the same required keyword as the real provider: an entrypoint that omits it fails here too
+    def __init__(self, connect, budget, *, receipt_version: bool, allow_single_version_for_tests: bool = False) -> None:
         self.connect = connect
         self.budget = budget
         self.receipt_version = receipt_version
+        self.allow_single_version_for_tests = allow_single_version_for_tests
         RecordingProvider.instances.append(self)
 
     def verdict(self, subject):  # pragma: no cover - never reached in these tests
@@ -156,7 +159,25 @@ def test_every_production_path_builds_a_pair_provider(recording, path):
         start_reader_app(loader)
     else:
         main(loader)
-    assert [p.receipt_version for p in recording.instances] == [True]
+    assert [(p.receipt_version, p.allow_single_version_for_tests) for p in recording.instances] == [(True, False)]
+
+
+def test_f1_every_production_caller_of_a_provider_passes_receipt_version_true_and_never_the_test_only_flag():
+    package = Path(gpu_marketplace.__file__).parent
+    callers = []
+    for path in sorted(package.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call):
+                continue
+            name = getattr(node.func, "attr", getattr(node.func, "id", None))
+            if name not in ("ProtectedReferenceProvider", "BoundedReferenceProvider"):
+                continue
+            keywords = {k.arg: k.value for k in node.keywords}  # a ``**mapping`` would appear under the key None
+            assert set(keywords) == {"receipt_version"}, path
+            value = keywords["receipt_version"]
+            assert isinstance(value, ast.Constant) and value.value is True, path
+            callers.append(path.name)
+    assert callers == ["reader_entrypoint.py"]  # the one production caller; a new one must be reviewed here
 
 
 def test_real_provider_reads_the_pair_statement_never_the_single_version_one():

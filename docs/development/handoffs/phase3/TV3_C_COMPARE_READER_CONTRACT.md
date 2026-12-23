@@ -12,7 +12,9 @@ Base: provider code `backend/src/gpu_marketplace/repositories/protected_reader.p
 
 ## 0. Crosswalk with packet 0031 revision 2, section 3.4 (reader columns)
 
-| Table | Packet 3.4 column | Provider SELECT (default form, file:line) | Pair form (`receipt_version=True`) | Verdict |
+`receipt_version` is a required keyword with no default on `PostgresEvidenceSource`, `ProtectedReferenceProvider` and `BoundedReferenceProvider` (TV1 7956196344, 7960238150). `True` is the pair form and the only production form. `False` is test-only and also needs `allow_single_version_for_tests=True`. File and line numbers below are from the original revision.
+
+| Table | Packet 3.4 column | Provider SELECT (single-version form, test-only, file:line) | Pair form (`receipt_version=True`) | Verdict |
 | --- | --- | --- | --- | --- |
 | `simulation_references` | `job_id` | `r.job_id` (`protected_reader.py:47`) | same (`:63`) | matches |
 | | `algorithm_version` | `r.algorithm_version` (`:47`) | same (`:63`) | matches |
@@ -25,7 +27,7 @@ Base: provider code `backend/src/gpu_marketplace/repositories/protected_reader.p
 | | `outcome` | `s.outcome` (`:46`) | same | matches |
 | | `failure_reason` | `s.failure_reason` (`:46`) | same | matches |
 | | `result_digest` | `s.result_digest` (`:46`) | same | matches |
-| | `evidence_version` (D2 b) | not selected (seam off) | `s.evidence_version` (`:64`) | missing by default, matches when the seam is on |
+| | `evidence_version` (D2 b) | not selected in the test-only form | `s.evidence_version` (`:64`) | matches in the pair form, the only production form |
 | `disputes` | `id`, `job_id`, `signed_result_id`, `status` | `d.id, d.job_id, d.signed_result_id, d.status` (`:45`) | `:61` | matches |
 
 - **Extra columns: none.** The provider selects nothing outside the packet list. `seed_value`, `created_at`, `payload_jcs_raw`, `original_envelope_raw`, `signature_raw` and any `disputes` reason/client column are never named; there is no `*` (asserted by `test_the_statement_names_exactly_the_proposed_columns_and_never_the_seed` and `test_the_pair_statement_adds_exactly_the_receipt_version_and_never_the_seed`). No raw receipt bytes are read.

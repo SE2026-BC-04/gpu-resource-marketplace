@@ -27,8 +27,9 @@ An initial Windows launcher pipe hang happened before pytest; its owned process/
 the exact temporary directory removed. The runner now uses DEVNULL and a bounded child-process timeout.
 Receipt replacement/deletion while a Dispute is OPEN is refused by dispute_delete_open; do not bypass that guard
 to manufacture a receipt race. Reference reversion/replacement/deletion are exercised before and between reads.
-F-1 remains: direct ProtectedReferenceProvider(connect) returns a single-version verdict under 0031. No src/contract
-change. Production-intended entrypoint/IPC uses pairs. Real resolver MATCH/replay and missing-reference retry run here.
+F-1 in that run: a provider built without receipt_version returned a single-version verdict. Both providers now require
+the keyword and refuse a single version without the test-only flag; the source pins below are of that revision. Production-
+intended entrypoint/IPC uses pairs. Real resolver MATCH/replay and missing-reference retry run here.
 In that historical run re-versioning after the pair verdict still resolved the Dispute. Its deletion case did not reach
 the resolver: the old transport raised while reading the deleted row, so it showed a transport failure only. The current
 lock-time cases assert that the verdict was delivered. Real finalization/admission writer races remain NOT_RUN.
@@ -67,6 +68,8 @@ from test_protected_reader_0031_native import (  # noqa: F401 - fixtures form th
     SEED_TEXT,
     Native,
     at_head,
+    build_bounded,
+    build_unbounded,
     logins,
     native,
     owner,
@@ -85,16 +88,17 @@ from gpu_marketplace.repositories.dispute_resolution import PostgresDisputeResol
 CANDIDATE = "bcfeb3b8ed646fa16a2e0a24db8008e328f4e809"
 ENTRYPOINT = "backend/src/gpu_marketplace/disputes/reader_entrypoint.py"
 SOURCE_ROOT = "backend/src/gpu_marketplace"
-# Git blob ids of the immutable #338 candidate's entrypoint and every part it imports. They are pinned here so the
-# fixture needs no ``git show`` of the (possibly unfetched) candidate commit: the checked-out file must hash to the
-# same blob id after CRLF -> LF normalisation, which is the same identity check the history lookup performed.
+# Git blob ids of the #338 entrypoint and every part it imports; the two repositories/ parts are pinned at the revision that
+# requires an explicit receipt_version. They are pinned here so the fixture needs no ``git show`` of the (possibly
+# unfetched) candidate commit: the checked-out file must hash to the same blob id after CRLF -> LF normalisation, which is
+# the same identity check the history lookup performed.
 PINNED_BLOBS = {
     "disputes/reader_entrypoint.py": "66418624460a377acfa8b62161f84e292d47f22d",
     "disputes/reader_config.py": "9ffd58e81de66a31b4c849468a8f4aa91b2d1a34",
     "disputes/reader_service.py": "726a5c8aa775e20c8de7f0e3b13e6d72b83bb6a4",
     "disputes/reader_wire.py": "33c5b0cd80cc0a522bc28dbc5258ab5b54c2ff91",
-    "repositories/protected_reader.py": "66c187a59ab0f08208e79879ee319c8fd1f22cfb",
-    "repositories/protected_reader_deadline.py": "4024b5954a2000a09355c5d4527f66a265b5fdd4",
+    "repositories/protected_reader.py": "4f453dbd3b6aa0a277045e2d0ddfef1bacd1f7b7",
+    "repositories/protected_reader_deadline.py": "a219c659d9168d28718fc38ebd9260b349c195d4",
     "disputes/comparison.py": "777b7c03da3dbf28fdf0fc94557fe45bc2cfcbab",
     "disputes/comparison_ports.py": "33ad761aeb10e5e36811628cd34eb68f396575f5",
     "disputes/resolution_ports.py": "fcae353065289aefe1102e1b7ce5e52cf4e4e407",
@@ -501,3 +505,45 @@ def test_r29103_evidence_changed_after_real_pair_verdict_is_discarded_at_lock_ti
             assert after[untouched] == before[untouched], untouched
     finally:
         manager.dispose()
+
+
+@pytest.mark.parametrize("build", [build_unbounded, build_bounded], ids=["unbounded", "bounded"])
+@pytest.mark.parametrize("form", ["single", "pair"])
+def test_f1_the_resolver_excludes_a_single_version_verdict_and_accepts_the_pair_of_the_same_evidence(
+    native, logins, build, form
+):
+    """Nothing changes the evidence here: only the missing receipt version keeps the resolver from deciding."""
+    keywords = {"receipt_version": True}
+    if form == "single":
+        keywords = {"receipt_version": False, "allow_single_version_for_tests": True}
+    provider = build(lambda: reader_connection(native), **keywords)
+    delivered = []
+
+    class RecordingVerdicts:
+        def verdict(self, subject):
+            delivered.append(provider.verdict(subject))
+            return delivered[-1]
+
+    reference, receipt = stored_pair(native)
+    before = snapshot(native.owner, native.seeded)
+    manager = create_engine(logins.url("gpm_manager_app"), connect_args={"application_name": "gpm-pytest"})
+    try:
+        resolver = PostgresDisputeResolution(
+            sessionmaker(manager), RecordingVerdicts(), lock_timeout_ms=5000, statement_timeout_ms=10000
+        )
+        outcome = resolver.resolve(native.subject.dispute_id)
+    finally:
+        manager.dispose()
+    assert [type(item) for item in delivered] == [ProtectedVerdict]  # a real verdict reached the resolver in both forms
+    assert stored_pair(native) == (reference, receipt)
+    after = snapshot(native.owner, native.seeded)
+    if form == "pair":  # control: the same evidence decides when the verdict names the pair
+        assert delivered[0].evidence == EvidenceVersion(reference, receipt)
+        assert outcome.state is ResolutionState.RESOLVED and after["dispute"][0] == "RESOLVED"
+        return
+    assert delivered[0].evidence == EvidenceVersion(reference)
+    assert outcome == Resolution(ResolutionState.RETRY_SCHEDULED, native.subject.dispute_id)
+    status, decision, resolved, next_retry_at, attempts, _reason = after["dispute"]
+    assert (status, decision, resolved, attempts) == ("OPEN", None, False, 1) and next_retry_at is not None
+    for untouched in ("contribution", "aggregate", "receipt"):
+        assert after[untouched] == before[untouched], untouched

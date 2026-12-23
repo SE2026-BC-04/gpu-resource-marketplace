@@ -321,26 +321,58 @@ def test_n01_the_bounded_provider_over_the_real_role_gives_the_same_pair_verdict
 # --- N02: single version under 0031 (G3-02) -----------------------------------------------------------------------------
 
 
-def test_n02_the_single_version_default_reads_through_the_real_acl_but_is_not_the_pair(native: Native) -> None:
-    """FACT under 0031: the default form still reads (the reference columns are granted) and returns a single UUID."""
+def test_n02_the_test_only_single_version_form_reads_through_the_real_acl_but_is_not_the_pair(native: Native) -> None:
+    """FACT under 0031: the reference columns are granted, so the authorized test-only form reads a single UUID."""
     reference, _receipt = stored_pair(native)
-    single = ProtectedReferenceProvider(native.reader.connect).verdict(native.subject)
+    single = ProtectedReferenceProvider(
+        native.reader.connect, receipt_version=False, allow_single_version_for_tests=True
+    ).verdict(native.subject)
     assert type(single) is ProtectedVerdict
     assert single.evidence == EvidenceVersion(reference)
     assert single.evidence != pair_provider(native).verdict(native.subject).evidence  # type: ignore[union-attr]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "FINDING F-1: ProtectedReferenceProvider(connect) with the default receipt_version=False returns a verdict under "
-        "the real 0031 schema instead of refusing; G3-02 says a single version is never an eligible production verdict. "
-        "Eligibility is only a docstring/composition rule, not enforced by the provider. src is not changed here."
-    ),
-)
-def test_n02_the_single_version_default_is_refused_as_a_production_verdict(native: Native) -> None:
-    result = ProtectedReferenceProvider(native.reader.connect).verdict(native.subject)
-    assert type(result) is Refused
+def build_unbounded(connect, **keywords) -> ProtectedReferenceProvider:
+    return ProtectedReferenceProvider(connect, **keywords)
+
+
+def build_bounded(connect, **keywords) -> BoundedReferenceProvider:
+    return BoundedReferenceProvider(connect, BUDGET, **keywords)
+
+
+@pytest.mark.parametrize("build", [build_unbounded, build_bounded], ids=["unbounded", "bounded"])
+def test_n02_f1_only_an_explicit_receipt_version_builds_a_provider_and_its_verdict_is_the_stored_pair(
+    native: Native, build
+) -> None:
+    """F-1 under the real 0031 schema and reader role: every other construction is refused before any acquisition."""
+    acquired: list[int] = []
+
+    def connect():
+        acquired.append(1)
+        return native.reader.connect()
+
+    refused = [
+        ({}, TypeError),  # the omitted keyword of the former strict XFAIL
+        ({"allow_single_version_for_tests": True}, TypeError),
+        ({"receipt_version": False}, ValueError),
+        ({"receipt_version": False, "allow_single_version_for_tests": False}, ValueError),
+        ({"receipt_version": 1}, TypeError),
+        ({"receipt_version": 0, "allow_single_version_for_tests": True}, TypeError),
+        ({"receipt_version": None}, TypeError),
+        ({"receipt_version": False, "allow_single_version_for_tests": 1}, TypeError),
+        ({"receipt_version": True, "allow_single_version_for_tests": None}, TypeError),
+    ]
+    for keywords, error in refused:
+        with pytest.raises(error, match="receipt_version|allow_single_version_for_tests"):
+            build(connect, **keywords)
+    assert acquired == []
+
+    result = build(connect, receipt_version=True).verdict(native.subject)
+    reference, receipt = stored_pair(native)
+    assert type(result) is ProtectedVerdict and result.comparison is Comparison.MATCH
+    assert result.evidence == EvidenceVersion(reference, receipt)
+    assert result.evidence != EvidenceVersion(reference)
+    assert len(acquired) == 2  # the read and its confirmation, both after construction
 
 
 # --- N03: evidence that changes between the comparison and the confirmation, real triggers -------------------------------
