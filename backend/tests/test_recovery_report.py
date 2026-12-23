@@ -148,3 +148,9 @@ def test_get_escrow_return_data_decodes_and_refuses_other_shapes():
     wide_version = good[:192] + b"\x01" + good[193:]
     for data in (None, b"", good[:-1], good + b"\x00" * 32, _abi(state=5), dirty_address, wide_version):
         assert decode_get_escrow(data) is None
+
+
+def test_a_stored_block_above_the_finalized_height_is_not_canonical():
+    document = _document(finalized_height=6, verified_block=BlockRef(6, HASHES[6]))
+    assert document["verifiedBlockAccepted"] is True
+    assert document["canonicalProof"]["status"] == "UNKNOWN"
