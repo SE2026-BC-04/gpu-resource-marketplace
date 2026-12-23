@@ -103,6 +103,10 @@ class UnexpectedGroupExit(RuntimeError):
     """A required loop returned before a Manager stop was requested."""
 
 
+class UnexpectedStreamExit(RuntimeError):
+    """A supervised stream loop returned before a Manager stop was requested."""
+
+
 class ReportedGroupStall(RuntimeError):
     """A configured stall observer reported an unrecoverable stall."""
 
@@ -145,9 +149,15 @@ class RequiredGroupsMissingError(RuntimeError):
 class ManagerGroupContext:
     """Safe lifecycle signals exposed to an injected loop runner."""
 
-    def __init__(self, supervisor: ManagerSupervisor, group: ManagerRunnerGroup) -> None:
+    def __init__(
+        self,
+        supervisor: ManagerSupervisor,
+        group: ManagerRunnerGroup,
+        stream_identity: str | None = None,
+    ) -> None:
         self._supervisor = supervisor
         self.group = group
+        self.stream_identity = stream_identity
 
     @property
     def stop_event(self) -> asyncio.Event:
@@ -165,7 +175,10 @@ class ManagerGroupContext:
 
     def heartbeat(self) -> None:
         """Record useful loop progress, including a completed empty scan."""
-        self._supervisor._record_progress(self.group)
+        if self.stream_identity is None:
+            self._supervisor._record_progress(self.group)
+        else:
+            self._supervisor._record_stream_progress(self.group, self.stream_identity)
 
     def report_transient(self, error: TransientManagerDependencyError) -> None:
         """Mark a caught transient dependency error without ending the loop.
@@ -176,17 +189,43 @@ class ManagerGroupContext:
         """
         if not isinstance(error, TransientManagerDependencyError):
             raise TypeError("report_transient requires TransientManagerDependencyError")
-        self._supervisor._record_transient(self.group, error)
+        if self.stream_identity is None:
+            self._supervisor._record_transient(self.group, error)
+        else:
+            self._supervisor._record_stream_transient(
+                self.group, self.stream_identity, error
+            )
 
     def report_recovered(self) -> None:
-        self._supervisor._record_recovered(self.group)
+        if self.stream_identity is None:
+            self._supervisor._record_recovered(self.group)
+        else:
+            self._supervisor._record_stream_recovered(
+                self.group, self.stream_identity
+            )
+
+    async def run_stream_tasks(self, runners: Mapping[str, GroupRunner]) -> None:
+        """Run named child loops under this existing Manager group owner.
+
+        Child task references and health remain owned by the same Supervisor;
+        this does not create another supervisor or another Manager group.
+        """
+        if self.stream_identity is not None:
+            raise RuntimeError("a managed stream cannot start nested stream tasks")
+        await self._supervisor.run_stream_tasks(self.group, runners)
 
     def report_stall(self) -> None:
         """Fail fast when an approved observer detects a fatal stall.
 
         No monitor or numeric stall threshold is activated by this slice.
         """
-        self._supervisor._record_stall(self.group)
+        if self.stream_identity is None:
+            self._supervisor._record_stall(self.group)
+        else:
+            self._supervisor._record_stream_failure(
+                self.group, self.stream_identity, ReportedGroupStall()
+            )
+            self._supervisor._record_failure(self.group, ReportedGroupStall())
 
 
 class ManagerSupervisor:
@@ -275,6 +314,12 @@ class ManagerSupervisor:
                     state.lifecycle = GroupLifecycle.DEGRADED
                     state.dependency_status = "BLOCKED_BY_DEPENDENCY"
         self._tasks: dict[ManagerRunnerGroup, asyncio.Task[None]] = {}
+        self._stream_states: dict[
+            ManagerRunnerGroup, dict[str, _GroupState]
+        ] = {}
+        self._stream_tasks: dict[
+            ManagerRunnerGroup, dict[str, asyncio.Task[None]]
+        ] = {}
         self._failure: tuple[ManagerRunnerGroup, BaseException] | None = None
         self._failure_event = asyncio.Event()
         self._shutdown_started = False
@@ -299,7 +344,11 @@ class ManagerSupervisor:
 
     @property
     def active_task_count(self) -> int:
-        return sum(not task.done() for task in self._tasks.values())
+        return sum(not task.done() for task in self._tasks.values()) + sum(
+            not task.done()
+            for tasks in self._stream_tasks.values()
+            for task in tasks.values()
+        )
 
     @property
     def configured_groups(self) -> frozenset[ManagerRunnerGroup]:
@@ -342,6 +391,114 @@ class ManagerSupervisor:
                 for group, state in self._states.items()
             }
         )
+
+    def stream_snapshot(
+        self, group: ManagerRunnerGroup
+    ) -> Mapping[str, GroupSnapshot]:
+        """Return independent lifecycle and progress for each named child loop."""
+        if not isinstance(group, (ManagerGroup, Phase3ManagerGroup)):
+            raise TypeError("stream snapshot requires a Manager runner group")
+        return MappingProxyType(
+            {
+                identity: GroupSnapshot(
+                    group=group,
+                    lifecycle=state.lifecycle,
+                    dependency_status=state.dependency_status,
+                    diagnostic_type=state.diagnostic_type,
+                    progress_count=state.progress_count,
+                    last_progress_monotonic=state.last_progress_monotonic,
+                )
+                for identity, state in self._stream_states.get(group, {}).items()
+            }
+        )
+
+    async def run_stream_tasks(
+        self,
+        group: ManagerRunnerGroup,
+        runners: Mapping[str, GroupRunner],
+    ) -> None:
+        """Own named child loops inside one existing Manager group task."""
+        if group not in self._runners:
+            raise ValueError("stream tasks require a configured Manager group")
+        if not isinstance(runners, Mapping) or not runners:
+            raise ValueError("stream tasks must be a non-empty mapping")
+        stream_runners = dict(runners)
+        if any(
+            type(identity) is not str
+            or not identity
+            or not callable(runner)
+            for identity, runner in stream_runners.items()
+        ):
+            raise TypeError("each stream requires a stable identity and callable runner")
+        if group in self._stream_tasks:
+            raise RuntimeError("the Manager group already owns stream tasks")
+
+        self._stream_states[group] = {
+            identity: _GroupState(lifecycle=GroupLifecycle.STARTING)
+            for identity in stream_runners
+        }
+        tasks = {
+            identity: asyncio.create_task(
+                self._run_stream(group, identity, runner),
+                name=f"manager:{group.value}:stream:{identity}",
+            )
+            for identity, runner in stream_runners.items()
+        }
+        self._stream_tasks[group] = tasks
+        try:
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            # A stream-local terminal fault leaves that stream degraded while
+            # healthy siblings keep running. Keep the INDEXER group task owned
+            # until the common Manager stop signal so an exhausted stream does
+            # not turn into an unexpected group exit and stop its peers.
+            if not self._shutdown_started and not self.stop_event.is_set():
+                await self.stop_event.wait()
+        except BaseException:
+            for task in tasks.values():
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            raise
+        finally:
+            self._stream_tasks.pop(group, None)
+
+    async def _run_stream(
+        self,
+        group: ManagerRunnerGroup,
+        identity: str,
+        runner: GroupRunner,
+    ) -> None:
+        state = self._stream_states[group][identity]
+        state.lifecycle = GroupLifecycle.RUNNING
+        logger.info(
+            "manager_stream_running",
+            extra={
+                "manager_group": group.value,
+                "stream_identity": identity,
+                "stream_lifecycle": state.lifecycle.value,
+            },
+        )
+        try:
+            await runner(ManagerGroupContext(self, group, identity))
+            if not self._shutdown_started and not self.stop_event.is_set():
+                self._record_stream_failure(group, identity, UnexpectedStreamExit())
+        except asyncio.CancelledError as error:
+            if not self._shutdown_started and not self.stop_event.is_set():
+                self._record_stream_failure(group, identity, error)
+            raise
+        except Exception as error:  # noqa: BLE001 -- isolate a stream fault from peer loops
+            self._record_stream_failure(group, identity, error)
+        finally:
+            if self._shutdown_started or self.stop_event.is_set():
+                state.lifecycle = GroupLifecycle.STOPPED
+            logger.info(
+                "manager_stream_stopped",
+                extra={
+                    "manager_group": group.value,
+                    "stream_identity": identity,
+                    "stream_lifecycle": state.lifecycle.value,
+                },
+            )
 
     async def run(self) -> None:
         """Start available runners, then stop and await all owned tasks."""
@@ -516,6 +673,8 @@ class ManagerSupervisor:
             task = self._tasks.get(group)
             if task is None or task.done():
                 state.lifecycle = GroupLifecycle.STOPPED
+                for stream_state in self._stream_states.get(group, {}).values():
+                    stream_state.lifecycle = GroupLifecycle.STOPPED
         self._cleanup_complete = True
         if not timed_out:
             self._drain_outcome = DrainOutcome.CLEAN
@@ -564,6 +723,109 @@ class ManagerSupervisor:
         if previous is not None:
             fields["progress_interval_ms"] = max(0.0, (now - previous) * 1000)
         logger.info("manager_group_progress", extra=fields)
+
+    def _record_stream_progress(
+        self, group: ManagerRunnerGroup, identity: str
+    ) -> None:
+        state = self._stream_states[group][identity]
+        if self._can_change_lifecycle(group) and state.lifecycle is GroupLifecycle.STARTING:
+            state.lifecycle = GroupLifecycle.RUNNING
+        now = time.monotonic()
+        previous = state.last_progress_monotonic
+        state.progress_count += 1
+        state.last_progress_monotonic = now
+        self._record_progress(group)
+        fields = {
+            "manager_group": group.value,
+            "stream_identity": identity,
+            "stream_lifecycle": state.lifecycle.value,
+            "progress_count": state.progress_count,
+        }
+        if previous is not None:
+            fields["progress_interval_ms"] = max(0.0, (now - previous) * 1000)
+        logger.info("manager_stream_progress", extra=fields)
+
+    def _record_stream_transient(
+        self,
+        group: ManagerRunnerGroup,
+        identity: str,
+        error: TransientManagerDependencyError,
+    ) -> None:
+        if not isinstance(error, TransientManagerDependencyError):
+            raise TypeError("report_transient requires TransientManagerDependencyError")
+        state = self._stream_states[group][identity]
+        if self._can_change_lifecycle(group):
+            state.lifecycle = GroupLifecycle.DEGRADED
+        state.diagnostic_type = type(error).__name__
+        self._refresh_stream_group_health(group)
+        logger.warning(
+            "manager_stream_degraded",
+            extra={
+                "manager_group": group.value,
+                "stream_identity": identity,
+                "error_type": type(error).__name__,
+                "stream_lifecycle": state.lifecycle.value,
+            },
+        )
+
+    def _record_stream_recovered(
+        self, group: ManagerRunnerGroup, identity: str
+    ) -> None:
+        state = self._stream_states[group][identity]
+        if self._can_change_lifecycle(group):
+            state.lifecycle = GroupLifecycle.RUNNING
+            state.diagnostic_type = None
+        self._refresh_stream_group_health(group)
+        logger.info(
+            "manager_stream_recovered",
+            extra={
+                "manager_group": group.value,
+                "stream_identity": identity,
+                "stream_lifecycle": state.lifecycle.value,
+            },
+        )
+
+    def _record_stream_failure(
+        self, group: ManagerRunnerGroup, identity: str, error: BaseException
+    ) -> None:
+        state = self._stream_states[group][identity]
+        state.lifecycle = GroupLifecycle.DEGRADED
+        state.diagnostic_type = type(error).__name__
+        self._refresh_stream_group_health(group)
+        logger.error(
+            "manager_stream_failed",
+            extra={
+                "manager_group": group.value,
+                "stream_identity": identity,
+                "error_type": type(error).__name__,
+                "stream_lifecycle": state.lifecycle.value,
+            },
+        )
+
+    def _refresh_stream_group_health(self, group: ManagerRunnerGroup) -> None:
+        stream_states = self._stream_states.get(group, {})
+        if not stream_states or not self._can_change_lifecycle(group):
+            return
+        group_state = self._states[group]
+        degraded = next(
+            (
+                state
+                for state in stream_states.values()
+                if state.lifecycle is GroupLifecycle.DEGRADED
+            ),
+            None,
+        )
+        if degraded is not None:
+            group_state.lifecycle = GroupLifecycle.DEGRADED
+            group_state.dependency_status = "STREAM_DEGRADED"
+            group_state.diagnostic_type = degraded.diagnostic_type
+        elif all(
+            state.lifecycle is GroupLifecycle.RUNNING
+            for state in stream_states.values()
+        ):
+            group_state.lifecycle = GroupLifecycle.RUNNING
+            group_state.dependency_status = None
+            group_state.diagnostic_type = None
 
     def _record_transient(self, group: ManagerRunnerGroup, error: BaseException) -> None:
         state = self._states[group]

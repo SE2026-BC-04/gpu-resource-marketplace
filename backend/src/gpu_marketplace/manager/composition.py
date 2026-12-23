@@ -872,6 +872,7 @@ class ManagerOwnedResources:
         max_attempts_per_cycle: int,
         wait_before_retry: Callable[[asyncio.Event], Awaitable[bool]],
         wait_after_cycle: Callable[[asyncio.Event], Awaitable[bool]],
+        _shared_rpc_client=None,
     ) -> GroupRunner:
         """Compose A-RPC, the bounded A-IDX coordinator and B04B under this owner.
 
@@ -885,8 +886,11 @@ class ManagerOwnedResources:
         from gpu_marketplace.chain_index.indexer import (
             BoundedEscrowIndexer,
             IndexerConfig,
+            domain_event_topics_for_cabi,
             event_topics_from_cabi,
         )
+        from gpu_marketplace.chain_index.domain_events import DomainContract
+        from gpu_marketplace.manager.resource_admission import ManagerResourceCapacityError
         from gpu_marketplace.common.a_rpc_readonly import (
             JsonRpcReadClient,
             RpcErrorKind,
@@ -920,7 +924,12 @@ class ManagerOwnedResources:
             raise TypeError("the canonical BoundedEscrowIndexer configuration is required")
         if indexer_config.block_by_number_method is not RpcMethod.BLOCK_BY_NUMBER:
             raise ValueError("indexer must use the read-only BLOCK_BY_NUMBER method")
-        if dict(indexer_config.event_topics) != dict(event_topics_from_cabi()):
+        expected_topics = (
+            event_topics_from_cabi()
+            if indexer_config.domain_contract is None
+            else domain_event_topics_for_cabi(indexer_config.domain_contract)
+        )
+        if dict(indexer_config.event_topics) != dict(expected_topics):
             raise ValueError("indexer event topics must match the frozen C-ABI")
         if type(max_attempts_per_cycle) is not int or max_attempts_per_cycle < 1:
             raise ValueError("max_attempts_per_cycle must be an explicit positive integer")
@@ -934,9 +943,27 @@ class ManagerOwnedResources:
         )
 
         async def run(context) -> None:
-            rpc = JsonRpcReadClient(rpc_endpoint, rpc_policy)
+            owns_rpc = _shared_rpc_client is None
+            rpc = (
+                JsonRpcReadClient(rpc_endpoint, rpc_policy)
+                if owns_rpc
+                else _shared_rpc_client
+            )
             try:
-                indexer = BoundedEscrowIndexer(rpc, store, indexer_config)
+                provider_projection = (
+                    store
+                    if indexer_config.domain_contract is DomainContract.GPU_REGISTRY
+                    else None
+                )
+                if provider_projection is None:
+                    indexer = BoundedEscrowIndexer(rpc, store, indexer_config)
+                else:
+                    indexer = BoundedEscrowIndexer(
+                        rpc,
+                        store,
+                        indexer_config,
+                        provider_projection=provider_projection,
+                    )
 
                 async def cycle() -> None:
                     try:
@@ -944,6 +971,10 @@ class ManagerOwnedResources:
                     except ChainIndexUnavailable:
                         raise TransientManagerDependencyError(
                             "chain index database dependency unavailable"
+                        ) from None
+                    except ManagerResourceCapacityError:
+                        raise TransientManagerDependencyError(
+                            "chain index resource capacity temporarily unavailable"
                         ) from None
                     except RpcFailure as error:
                         if error.retryable or error.kind in {
@@ -963,6 +994,116 @@ class ManagerOwnedResources:
                     wait_after_cycle=wait_after_cycle,
                 )
                 await runner(context)
+            finally:
+                if owns_rpc:
+                    await rpc.aclose()
+
+        return run
+
+    def create_postgres_indexer_stream_group_runner(
+        self,
+        *,
+        unit_of_work: PostgresUnitOfWork,
+        rpc_endpoint: str,
+        rpc_policy,
+        manifest_validation,
+        manifest_sha256: str,
+        indexer_configs: Mapping[str, object],
+        resource_vector: ManagerResourceVector,
+        max_attempts_per_cycle: int,
+        wait_before_retry: Callable[[asyncio.Event], Awaitable[bool]],
+        wait_after_cycle: Callable[[asyncio.Event], Awaitable[bool]],
+    ) -> GroupRunner:
+        """Compose four manifest-pinned stream loops under one INDEXER group."""
+        from gpu_marketplace.chain_index.domain_events import DomainContract
+        from gpu_marketplace.chain_index.indexer import (
+            IndexerConfig,
+            domain_event_topics_for_cabi,
+            event_topics_from_cabi,
+        )
+        from gpu_marketplace.common.a_rpc_readonly import (
+            JsonRpcReadClient,
+            RpcMethod,
+            RpcPolicy,
+        )
+        from gpu_marketplace.common.manifest_streams import manifest_streams
+
+        if type(rpc_policy) is not RpcPolicy:
+            raise TypeError("a bounded A-RPC policy is required")
+        if type(unit_of_work) is not PostgresUnitOfWork:
+            raise TypeError("A-IDX requires the real PostgreSQL unit of work")
+        streams = manifest_streams(
+            manifest_validation, manifest_sha256=manifest_sha256
+        )
+        if streams is None:
+            raise ManagerCompositionError(
+                invalid_dependencies=("validated_manifest_and_external_pin",)
+            )
+        expected = {
+            "compute_token": (streams.compute_token, DomainContract.COMPUTE_TOKEN),
+            "gpu_registry": (streams.gpu_registry, DomainContract.GPU_REGISTRY),
+            "job_escrow": (streams.job_escrow, None),
+            "result_anchor": (streams.result_anchor, DomainContract.RESULT_ANCHOR),
+        }
+        if not isinstance(indexer_configs, Mapping) or set(indexer_configs) != set(expected):
+            raise ManagerCompositionError(
+                invalid_dependencies=("indexer_configs",),
+                missing_dependencies=tuple(sorted(set(expected) - set(indexer_configs)))
+                if isinstance(indexer_configs, Mapping)
+                else tuple(sorted(expected)),
+            )
+
+        resolved_stream_configs: list[tuple[str, IndexerConfig]] = []
+        for name, (stream, domain_contract) in expected.items():
+            config = indexer_configs[name]
+            if type(config) is not IndexerConfig:
+                raise ManagerCompositionError(
+                    invalid_dependencies=(f"indexer_configs.{name}",)
+                )
+            if config.stream != stream or config.domain_contract is not domain_contract:
+                raise ManagerCompositionError(
+                    invalid_dependencies=(f"indexer_configs.{name}.identity",)
+                )
+            if config.block_by_number_method is not RpcMethod.BLOCK_BY_NUMBER:
+                raise ManagerCompositionError(
+                    invalid_dependencies=(f"indexer_configs.{name}.rpc_method",)
+                )
+            expected_topics = (
+                event_topics_from_cabi()
+                if domain_contract is None
+                else domain_event_topics_for_cabi(domain_contract)
+            )
+            if dict(config.event_topics) != dict(expected_topics):
+                raise ManagerCompositionError(
+                    invalid_dependencies=(f"indexer_configs.{name}.event_topics",)
+                )
+            stream_identity = (
+                f"{stream.chain_id}:{stream.contract.hex()}:{stream.deployment_id.hex()}"
+            )
+            if any(identity == stream_identity for identity, _ in resolved_stream_configs):
+                raise ManagerCompositionError(
+                    invalid_dependencies=("duplicate_indexer_stream_identity",)
+                )
+            resolved_stream_configs.append((stream_identity, config))
+
+        async def run(context) -> None:
+            rpc = JsonRpcReadClient(rpc_endpoint, rpc_policy)
+            try:
+                stream_runners = {
+                    identity: self.create_postgres_escrow_indexer_runner(
+                        unit_of_work=unit_of_work,
+                        rpc_endpoint=rpc_endpoint,
+                        rpc_policy=rpc_policy,
+                        indexer_config=config,
+                        resource_vector=resource_vector,
+                        max_attempts_per_cycle=max_attempts_per_cycle,
+                        wait_before_retry=wait_before_retry,
+                        wait_after_cycle=wait_after_cycle,
+                        _shared_rpc_client=rpc,
+                    )
+                    for identity, config in resolved_stream_configs
+                }
+                await context.run_stream_tasks(stream_runners)
             finally:
                 await rpc.aclose()
 
@@ -3367,7 +3508,9 @@ def build_engine_bound_manager(
         expected_indexer_inputs = {
             "rpc_endpoint",
             "rpc_policy",
-            "indexer_config",
+            "manifest_validation",
+            "manifest_sha256",
+            "indexer_configs",
             "resource_vector",
             "max_attempts_per_cycle",
             "wait_before_retry",
@@ -3408,7 +3551,7 @@ def build_engine_bound_manager(
         indexer_values = dict(indexer_runner_inputs)
         resolved_phase3_factories = dict(phase3_runner_factories)
         resolved_phase3_factories[Phase3ManagerGroup.INDEXER] = (
-            lambda resources: resources.create_postgres_escrow_indexer_runner(
+            lambda resources: resources.create_postgres_indexer_stream_group_runner(
                 unit_of_work=indexer_unit,
                 **indexer_values,
             )

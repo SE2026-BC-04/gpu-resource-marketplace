@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import rfc8785
 
 from gpu_marketplace.common.chain_values import DeploymentKey
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
@@ -43,14 +46,64 @@ def _admission() -> tuple[ManagerResourceAdmission, dict]:
 
 
 def _indexer_inputs():
-    from gpu_marketplace.chain_index.indexer import IndexerConfig, event_topics_from_cabi
+    from gpu_marketplace.chain_index.domain_events import DomainContract
+    from gpu_marketplace.chain_index.indexer import (
+        IndexerConfig,
+        domain_event_topics_for_cabi,
+        event_topics_from_cabi,
+    )
+    from gpu_marketplace.common.a_rpc_manifest import (
+        ManifestPurpose,
+        load_and_validate_manifest_json,
+    )
     from gpu_marketplace.common.a_rpc_readonly import RpcMethod, RpcPolicy
+    from gpu_marketplace.common.manifest_streams import manifest_streams
 
     async def wait(_stop_event):
         return False
 
-    stream = DeploymentKey(31337, b"\x22" * 20, b"\xdd" * 32)
-    return stream, {
+    manifest_document = json.loads(
+        (
+            Path(__file__).parent
+            / "fixtures/a02a/manifest_synthetic_anvil_verification.json"
+        ).read_text(encoding="utf-8")
+    )
+    manifest_validation = load_and_validate_manifest_json(
+        json.dumps(manifest_document), purpose=ManifestPurpose.ANVIL_VERIFICATION
+    )
+    manifest_sha256 = hashlib.sha256(rfc8785.dumps(manifest_document)).hexdigest()
+    streams = manifest_streams(
+        manifest_validation, manifest_sha256=manifest_sha256
+    )
+    assert streams is not None
+    stream_specs = {
+        "compute_token": (streams.compute_token, DomainContract.COMPUTE_TOKEN),
+        "gpu_registry": (streams.gpu_registry, DomainContract.GPU_REGISTRY),
+        "job_escrow": (streams.job_escrow, None),
+        "result_anchor": (streams.result_anchor, DomainContract.RESULT_ANCHOR),
+    }
+    indexer_configs = {}
+    for offset, (name, (stream, domain_contract)) in enumerate(stream_specs.items()):
+        event_topics = (
+            event_topics_from_cabi()
+            if domain_contract is None
+            else domain_event_topics_for_cabi(domain_contract)
+        )
+        indexer_configs[name] = IndexerConfig(
+            stream=stream,
+            deploy_block=offset,
+            finality_depth=1,
+            max_block_span=2,
+            max_logs_per_range=2,
+            max_batches_per_cycle=1,
+            event_topics=event_topics,
+            block_by_number_method=RpcMethod.BLOCK_BY_NUMBER,
+            domain_contract=domain_contract,
+        )
+    return {
+        "manifest_validation": manifest_validation,
+        "manifest_sha256": manifest_sha256,
+        "indexer_configs": indexer_configs,
         "rpc_endpoint": "http://127.0.0.1:8545/",
         "rpc_policy": RpcPolicy(
             connect_timeout_seconds=1,
@@ -63,16 +116,6 @@ def _indexer_inputs():
             max_response_bytes=4096,
             max_request_bytes=4096,
             retry_delay_seconds=0,
-        ),
-        "indexer_config": IndexerConfig(
-            stream=stream,
-            deploy_block=0,
-            finality_depth=1,
-            max_block_span=2,
-            max_logs_per_range=2,
-            max_batches_per_cycle=1,
-            event_topics=event_topics_from_cabi(),
-            block_by_number_method=RpcMethod.BLOCK_BY_NUMBER,
         ),
         "resource_vector": ManagerResourceVector(1, 1, 1),
         "max_attempts_per_cycle": 1,
@@ -98,7 +141,7 @@ def _build_inputs(*, include_indexer_engine=True, include_indexer_inputs=True):
         "postgresql+psycopg://gpm_indexer_app:indexer@localhost/phase3"
     )
     admission, executors = _admission()
-    stream, indexer_inputs = _indexer_inputs()
+    indexer_inputs = _indexer_inputs()
 
     async def drain():
         return None
@@ -278,14 +321,14 @@ def test_indexer_builder_binds_real_uow_to_canonical_manager_resources(monkeypat
             async def indexer_runner(_context):
                 return None
 
-            def bind_indexer(*, unit_of_work, **kwargs):
+            def bind_indexer_group(*, unit_of_work, **kwargs):
                 calls.append((unit_of_work, kwargs))
                 return indexer_runner
 
             monkeypatch.setattr(
                 built.resources,
-                "create_postgres_escrow_indexer_runner",
-                bind_indexer,
+                "create_postgres_indexer_stream_group_runner",
+                bind_indexer_group,
             )
             supervisor = built.build_supervisor(stop_event=asyncio.Event())
             assert set(supervisor._runners) == (
@@ -301,10 +344,149 @@ def test_indexer_builder_binds_real_uow_to_canonical_manager_resources(monkeypat
                 ("statement_timeout", f"{inputs['indexer_statement_timeout_ms']}ms"),
             )
             assert runner_inputs["rpc_endpoint"] == "http://127.0.0.1:8545/"
-            assert runner_inputs["indexer_config"].stream == _indexer_inputs()[0]
+            assert set(runner_inputs["indexer_configs"]) == {
+                "compute_token",
+                "gpu_registry",
+                "job_escrow",
+                "result_anchor",
+            }
+            assert runner_inputs["manifest_sha256"] == inputs["indexer_runner_inputs"]["manifest_sha256"]
 
             await built.resource_lifecycle.cleanup_before_start()
             assert built.resource_lifecycle.engine_disposal_is_safe()
+        finally:
+            if built is not None and not built.resource_lifecycle.engine_disposal_is_safe():
+                await built.resource_lifecycle.cleanup_before_start()
+            _dispose_all(engines, executors)
+
+    asyncio.run(scenario())
+
+
+def test_indexer_builder_rejects_stream_identity_outside_the_pinned_manifest():
+    from dataclasses import replace
+    from gpu_marketplace.manager import composition
+
+    async def scenario():
+        inputs, _admission_owner, executors, engines = _build_inputs()
+        built = None
+        try:
+            built = composition.build_engine_bound_manager(**inputs)
+            configs = inputs["indexer_runner_inputs"]["indexer_configs"]
+            configs["gpu_registry"] = replace(
+                configs["gpu_registry"],
+                stream=DeploymentKey(31337, b"\x91" * 20, b"\x92" * 32),
+            )
+            with pytest.raises(
+                composition.ManagerCompositionError,
+                match="indexer_configs.gpu_registry.identity",
+            ):
+                built.build_supervisor(stop_event=asyncio.Event())
+        finally:
+            if built is not None and not built.resource_lifecycle.engine_disposal_is_safe():
+                await built.resource_lifecycle.cleanup_before_start()
+            _dispose_all(engines, executors)
+
+    asyncio.run(scenario())
+
+
+def test_four_stream_indexer_group_binds_manifest_keys_and_gpu_recovery_port(monkeypatch):
+    from gpu_marketplace.chain_index import indexer as indexer_module
+    from gpu_marketplace.chain_index.domain_events import DomainContract
+    from gpu_marketplace.common import a_rpc_readonly
+    from gpu_marketplace.manager import composition
+
+    async def scenario():
+        inputs, _admission_owner, executors, engines = _build_inputs()
+        built = None
+        constructed = []
+        clients = []
+
+        class FakeRpc:
+            def __init__(self):
+                self.closed = False
+
+            async def aclose(self):
+                self.closed = True
+
+        class FakeIndexer:
+            _store_call = staticmethod(lambda *_args, **_kwargs: None)
+
+            def __init__(self, rpc, store, config, *, provider_projection=None):
+                self.rpc = rpc
+                self.store = store
+                self.config = config
+                self.provider_projection = provider_projection
+                constructed.append(self)
+
+            async def run_once(self):
+                return None
+
+        def make_rpc(_endpoint, _policy):
+            client = FakeRpc()
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(a_rpc_readonly, "JsonRpcReadClient", make_rpc)
+        monkeypatch.setattr(indexer_module, "BoundedEscrowIndexer", FakeIndexer)
+
+        async def wait_after_cycle(_stop_event):
+            return True
+
+        inputs["indexer_runner_inputs"]["wait_after_cycle"] = wait_after_cycle
+        try:
+            built = composition.build_engine_bound_manager(**inputs)
+            supervisor = built.build_supervisor(stop_event=asyncio.Event())
+            runner = supervisor._runners[Phase3ManagerGroup.INDEXER]
+            observed_stream_ids = set()
+
+            class StreamContext:
+                group = Phase3ManagerGroup.INDEXER
+                stop_event = asyncio.Event()
+                claims_allowed = True
+
+                def heartbeat(self):
+                    return None
+
+                def report_transient(self, _error):
+                    pytest.fail("the fake Indexer must not report a transient failure")
+
+                def report_recovered(self):
+                    return None
+
+            class GroupContext:
+                group = Phase3ManagerGroup.INDEXER
+
+                async def run_stream_tasks(self, runners):
+                    observed_stream_ids.update(runners)
+                    await asyncio.gather(
+                        *(stream_runner(StreamContext()) for stream_runner in runners.values())
+                    )
+
+            await runner(GroupContext())
+
+            configs = inputs["indexer_runner_inputs"]["indexer_configs"]
+            expected_stream_ids = {
+                f"{config.stream.chain_id}:{config.stream.contract.hex()}:{config.stream.deployment_id.hex()}"
+                for config in configs.values()
+            }
+            assert observed_stream_ids == expected_stream_ids
+            assert len(constructed) == 4
+            assert len({id(item.store) for item in constructed}) == 4
+            assert all(item.store._stream == item.config.stream for item in constructed)
+            gpu_indexer = next(
+                item
+                for item in constructed
+                if item.config.domain_contract is DomainContract.GPU_REGISTRY
+            )
+            assert gpu_indexer.provider_projection is gpu_indexer.store
+            assert all(
+                item.provider_projection is None
+                for item in constructed
+                if item is not gpu_indexer
+            )
+            assert len(clients) == 1
+            assert all(item.rpc is clients[0] for item in constructed)
+            assert clients[0].closed
         finally:
             if built is not None and not built.resource_lifecycle.engine_disposal_is_safe():
                 await built.resource_lifecycle.cleanup_before_start()
