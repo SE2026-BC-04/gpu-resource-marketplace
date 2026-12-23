@@ -749,3 +749,20 @@ def test_the_downgrade_refuses_data_and_then_removes_everything(manager, databas
     left = rows(database, "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'chain\\_%'")
     assert not {"chain_actions", "chain_tx_attempts", "chain_nonce_lanes"} & {name for (name,) in left}
     command.upgrade(alembic_config, REVISION)
+
+
+def test_r_b1_a_quarantined_stream_refuses_a_close_that_the_healthy_stream_accepts(  # noqa: ANN001
+    relay, manager, database: Engine
+) -> None:
+    item = pending(relay, manager)
+    index(database, item.action)
+    good = proof(item.action, event=(w(900), 0))
+    with database.begin() as c:
+        c.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = 'FINALIZED_REORG', generation = 1"))
+    assert relay.close_action(item.action_ref, ClosedState.SUCCEEDED, good, 1) is CloseResult.REFUSED
+    assert rows(database, "SELECT state, version FROM chain_actions") == [("PENDING", 1)]
+    # Control: the same proof closes once the checkpoint is healthy, so the refusal above was the quarantine alone.
+    with database.begin() as c:
+        c.exec_driver_sql("SET LOCAL session_replication_role = replica")  # fixture authority: quarantine is final
+        c.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = NULL"))
+    assert relay.close_action(item.action_ref, ClosedState.SUCCEEDED, good, 1) is CloseResult.CLOSED
