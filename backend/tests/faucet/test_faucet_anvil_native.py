@@ -936,31 +936,15 @@ def test_4b_mint_destination_is_compute_token_not_the_valid_minter_address(harne
     wrong_deployment = DeploymentKey(CHAIN_ID, minter, action.deployment.deployment_id)
     wrong_pending = replace(pending, action=replace(pending.action, deployment=wrong_deployment))
 
-    relay = harness.relay(store)
-    signed_in_memory: list[bytes] = []
     sent: list[bytes] = []
-    original_sign = relay.sign
-
-    def capture_sign(
-        lane: p.LaneKey,
-        signed_action: p.NewAction,
-        nonce: int,
-        previous: p.StoredAttempt | None,
-    ) -> bytes:
-        raw = original_sign(lane, signed_action, nonce, previous)
-        signed_in_memory.append(raw)
-        return raw
 
     def capture_send(raw: bytes) -> bytes:
         sent.append(raw)
         return chain.send_raw(raw)
 
-    relay.sign = capture_sign
-    relay.send = capture_send
+    relay = harness.relay(store, send=capture_send)
+    assert relay.lane.signer == minter and relay.role is p.SignerRole.FAUCET_MINTER
     assert relay.step(wrong_pending, harness.observe(store, wrong_pending)) == "VALIDATION_REFUSED"
-    assert len(signed_in_memory) == 1  # the valid minter signed only in memory
-    wrong_tx = _decode_type2(signed_in_memory[0])
-    assert _sender(wrong_tx) == minter and wrong_tx.target == minter
     assert store.read_attempts(ref) == [] and sent == []
     assert chain.nonce_of(minter) == 0 and not chain.is_minted(claim_id)
     assert chain.balance_of(account.address) == 0 and chain.total_supply() == 0
@@ -968,9 +952,11 @@ def test_4b_mint_destination_is_compute_token_not_the_valid_minter_address(harne
     valid_pending = store.read_pending(ref)
     assert valid_pending is not None
     assert relay.step(valid_pending, harness.observe(store, valid_pending)) == "SUBMITTED"
-    valid_tx = _decode_type2(signed_in_memory[1])
+    saved_attempts = store.read_attempts(ref)
+    assert len(saved_attempts) == 1
+    valid_tx = _decode_type2(saved_attempts[0].signed_tx)
     assert _sender(valid_tx) == minter and valid_tx.target == chain.token.contract
-    assert len(store.read_attempts(ref)) == 1 and len(sent) == 1
+    assert len(sent) == 1
     assert chain.nonce_of(minter) == 1 and chain.is_minted(claim_id)
     assert len(chain.minted_logs(claim_id, int(chain.head()["number"], 16))) == 1
 
