@@ -757,7 +757,7 @@ No test was rerun, no acceptance or ACK state changed, no legal or release accep
 |---|---|
 | Base | #338 `cc8051a6`, tree `5bbeaf30`; `main` `6f16290d` is its ancestor |
 | Candidate branch | `trial/tv3-nv108-recovery-candidate` (ordinary merges only) |
-| Content | pure recovery report, its unit, Anvil and drill tests, two quarantine tests, TV3 documents. No migration, grant, composition, dependency or contract change |
+| Content | pure recovery report, its unit, Anvil and drill tests, two quarantine tests, one provider recovery port test (1 PASS, PostgreSQL 16.15), TV3 documents. No migration, grant, composition, dependency or contract change |
 | Excluded | NV47 `5f76bf40` (waits for the CSV package); reader race tests `0f12439a` (need #337); Faucet `00af3379`, `8d907e1a` (HOLD); D5 |
 | Local evidence | native 156 PASS and 106 PASS, 0 skipped; suite without a database at `996abb24^`: 8627 PASS, 17 FAIL with the same names and messages as `cc8051a6` (Windows host) |
 | Not run | hosted CI on the candidate; browser wallet; composed E2E; Linux container checks (C7 O1, O3) |
@@ -771,3 +771,5 @@ No test was rerun, no acceptance or ACK state changed, no legal or release accep
 | C-ESCROW | PARTIAL; admission gate BLOCKED | G3-2 and read contract (TV2), finality source (TV1), runtime drain (TV5) |
 | C-PREFLIGHT | PARTIAL | fee parameters and custody (TV1), obligation match (relay owner) |
 | C-ACC | NOT_RUN as a composed system | disposable E2E (TV5), NV47 CSV (TV5), license and vulnerability disposition (TV1) |
+
+**Provider recovery port (asked by TV5, `8008878643`).** The Manager-owned chain-index adapter satisfies the port when bound to the GPURegistry key: stream refusal and separate operations were already tested with a stub unit of work; on PostgreSQL, with a test-provisioned `gpm_indexer_rw` login, it refuses an apply before observation, applies once and then no-ops. Not proven: a production login, a live GPURegistry indexer loop.
