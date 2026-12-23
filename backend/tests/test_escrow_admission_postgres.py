@@ -31,6 +31,7 @@ from b_admit_candidate_sql import (
     pin_body,
     registry_pin_body,
 )
+from dispute_pg_support import blocked_on_lock, wait_for
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError
@@ -1048,6 +1049,25 @@ def test_ba05b_an_unchanged_offer_admits(candidate, store, admission, market) ->
     seed_escrow(candidate, terms())
 
     assert admit(admission, market, intent_id).result is AdmitResult.ADMITTED
+
+
+def test_bacc_b02_the_version_recheck_waits_for_a_listing_writer_and_sees_its_change(  # noqa: ANN001
+    candidate, store, admission, market
+) -> None:
+    """B-ACC BACC-10: admission rechecks the offer UNDER the Listing lock, not from a read before a writer committed."""
+    intent_id = funded_intent(store, market)
+    seed_escrow(candidate, terms())
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with candidate.begin() as writer:
+            writer.execute(text("UPDATE gpu_listings SET price_per_gpu_second_base_units = 3"))
+            running = pool.submit(admit, admission, market, intent_id)
+            wait_for(lambda: blocked_on_lock(candidate, API_LOGIN), what="the admission at the Listing lock")
+            assert not running.done()
+        outcome = running.result(30)
+
+    assert outcome.result is AdmitResult.LISTING_CHANGED
+    _unchanged(candidate, intent_id)
 
 
 # --- R292-05: lineage negatives on a disposable fixture (the owner engine forges what no runtime role can write) ---

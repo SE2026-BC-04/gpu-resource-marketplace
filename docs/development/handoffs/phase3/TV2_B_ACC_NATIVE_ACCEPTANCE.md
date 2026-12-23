@@ -60,7 +60,7 @@ Exact-main Full CI [#49508091602](https://github.com/SE2026-BC-04/gpu-resource-m
 | BACC-07 | 0023 pins | B-STORE handoff section 5 (pin names a stored object, digest, `RESTRICT`) | adapter-level only | New: `test_a_pin_is_a_digest_of_a_stored_object_for_a_stored_intent`, `test_one_intent_has_one_pin_and_neither_side_of_a_pin_can_be_deleted` | no |
 | BACC-08 | admission | tracker R03/B02; AGENTS.md lock order and atomic capacity | none | Skip: `test_bacc_r03_b02_concurrent_admission_of_one_intent_creates_exactly_one_queued_job` | **B-ADMIT** (lock order against the intent row is open) |
 | BACC-09 | admission | tracker R02; AGENTS.md FIFO head, capacity | Phase 2 allocation races cover allocation only | Skip: `test_bacc_r02_admission_of_competing_intents_never_exceeds_listing_capacity` | **B-ADMIT** |
-| BACC-10 | listing versions | interface 2.2.1 version contract D2 | none | Skip: `test_bacc_b02_admission_rechecks_listing_and_price_versions_under_the_listing_lock` | **D-LIST** (revision after 0023) and B-ADMIT |
+| BACC-10 | listing versions | interface 2.2.1 version contract D2 | BA-05b | `test_bacc_b02_the_version_recheck_waits_for_a_listing_writer_and_sees_its_change` in `test_escrow_admission_postgres.py` (fixture grant `workers (user_id)`, not production authority) | no |
 | BACC-11 | dispute | tracker R06/R07; AGENTS.md half-open 168h, one correction | schema only (0016) | Skip: `test_bacc_r06_r07_dispute_cutoff_race_and_one_effective_correction` | **B-DIS**, C-COMPARE |
 | BACC-12 | settlement | tracker R05/B06; AGENTS.md one terminal, one release, one transfer | Phase 2 finalization covers terminal and release | Skip: `test_bacc_r05_b06_terminal_obligations_are_atomic_and_nothing_transfers_or_releases_twice` | **B-SETTLE**, C-ANCHOR |
 | BACC-13 | retention | tracker R08; DoD line 65 | purge tests cover 0015 purge only | Skip: `test_bacc_r08_retention_open_hold_and_restore_keep_lifetime_reputation` | **B-CLEAN** (also B-DIS, B-SETTLE, B-STORE acceptance) |
@@ -123,4 +123,4 @@ Finding to test mapping:
 | R288-03 (G3 wording) | Section 6 Q2 and the status line. |
 | R288-04 (head-wide) | BACC-16 for the derivable part; the per-column matrix is Open under Q4. |
 
-Remaining skips and dependencies: BACC-08 to BACC-13 (B-ADMIT, D-LIST, B-DIS, C-COMPARE, B-SETTLE, C-ANCHOR, B-CLEAN), BACC-14 and BACC-15. Source and test landing does not make B-ACC accepted.
+Remaining skips and dependencies: BACC-08, BACC-09, BACC-11 to BACC-13 (B-ADMIT, D-LIST, B-DIS, C-COMPARE, B-SETTLE, C-ANCHOR, B-CLEAN), BACC-14 and BACC-15. Source and test landing does not make B-ACC accepted.

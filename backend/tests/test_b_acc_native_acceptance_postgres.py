@@ -904,17 +904,6 @@ def test_bacc_r02_admission_of_competing_intents_never_exceeds_listing_capacity(
 
 @pytest.mark.skip(
     reason=(
-        "NOT_RUN: partly covered. The Listing and price versions exist and BA-05b (test_escrow_admission_postgres.py) "
-        "proves a changed price or Listing version refuses with LISTING_CHANGED. Not proved: that the recheck happens "
-        "under the Listing lock against a concurrent writer of the Listing"
-    )
-)
-def test_bacc_b02_admission_rechecks_listing_and_price_versions_under_the_listing_lock() -> None:
-    """Source: TV2_B_FIN_SCHEMA_INTERFACE.md section 2.2.1, version contract D2."""
-
-
-@pytest.mark.skip(
-    reason=(
         "NOT_RUN: B-DIS has landed (#291). Covered: simultaneous filings insert one Dispute and simultaneous "
         "resolutions correct once (test_dispute_open_postgres.py, test_dispute_resolution_postgres.py). Not proved: "
         "filing against resolution at the exact 168h cutoff and across a daylight-saving change, and a real "

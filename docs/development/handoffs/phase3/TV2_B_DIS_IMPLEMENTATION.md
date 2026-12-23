@@ -70,14 +70,15 @@ with exactly those grants. It does not prove the grants are accepted, installed 
 | Waits for | What is blocked | Where it is recorded |
 |---|---|---|
 | C-COMPARE (TV3) | the real verdict capability and its oracle isolation; tests use an in-process fake | `test_dispute_pending_dependencies.py::protected_verdict_adapter`, Q3 |
-| G3 of section 5 | the grants; native upgrade, downgrade and negative-role tests of a real revision | `...::granted_schema_at_head` |
 | Manager resolver loop | claiming OPEN Disputes by `next_retry_at`, 15 minute cadence, escalation | `...::adjudication_retry_driver`, Q2 |
 | Public route | `POST /api/v1/jobs/{job_id}/dispute`, validation, error mapping | `...::public_filing_route`, Q5 |
-| B-SETTLE | settlement reading the effective category and Dispute state; obligations after `UPHELD` | `...::settlement_obligation_after_upheld` |
 | B-CLEAN | marker writer and monitor, post-resolution cleanup within 3600 seconds | `...::post_resolution_cleanup_within_3600s`, Q6 |
 | B-ADMIT | nothing in code: no B-DIS statement reads an admission table. Only the migration order below | `...::funded_admission_ordering` |
 
 Every placeholder is a skip (`NOT_RUN`), never a pass.
+
+Two earlier rows are gone: the grants are `0028_dispute_authority` (section 4), and the settlement obligation after
+`UPHELD` is covered by `test_bset_n_06_an_open_dispute_holds_and_its_resolution_releases_with_the_corrected_category`.
 
 ## 3. Open questions
 
