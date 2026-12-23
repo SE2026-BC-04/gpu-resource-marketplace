@@ -81,10 +81,10 @@ Refs cited below that exist only in TV3 local worktrees (not reproducible by oth
 
 ### E. Results of the parallel closure tasks
 
-- **[PLACEHOLDER Task 1, Faucet candidate]**
-- **[PLACEHOLDER Task 2, NV47/NV48, D2/D3, SBOM, license, vulnerability, C7]**
-- **[PLACEHOLDER Task 3, Reader P1]**
-- **[PLACEHOLDER Task 4, blockchain IDs and cross-owner E2E]**
+- **Faucet candidate (TV5):** HOLD, not integrated, no TV3 ACK. `651290362799` fails 8 PostgreSQL store tests and does not stop the sweep on a refused or failed readback. `017b29aa` (tree `fd34d8ef`) closes the barrier; `test_5c` in `test_faucet_anvil_native.py` passes on `cc8051a6` and fails on `017b29aa`. Fresh reservation verification on the direct Relay path is not re-applied (same as `cc8051a6`); TV1 disposition needed. Owner: TV5, TV1.
+- **Security, NV47/NV48, C7:** NV47 rebuild `5f76bf40` (tree `b4b2208e`) local, not pushed: the sanitized CSV package is not received (TV5). Vulnerability register OPEN (174 named and 8 unnamed rows; 5 Critical, 177 High; no waiver). C7 PARTIAL (O1 NOT_RUN, O2 PARTIAL, O3 NOT_RUN). D5 HOLD.
+- **Reader P1:** OPEN. On a local disposable merge of `cc8051a6` and `eb4bbef2` (tree `7d68140f`, not pushed) PostgreSQL 16.15: real-0031 reader and entrypoint 43 PASS; purge race (3 new cases), purge, resolver, migration and UoW 127 PASS; reader regression 83 PASS. Whole-resolve retry BLOCKED (no production caller); real network or process failure NOT_RUN; privileged owner paths HOLD (TV2). `#338` alone has no resolver lock-time exclusion.
+- **Blockchain and E2E:** on `cc8051a6`, D2 manifest 18 PASS; native chain 30 PASS (relay/indexer 10, reorg 7, orphaned fund 6, fund reorg conservation 4, escrow conservation 3). PARTIAL: no independent pin source on `#338`; no Manager builder for the GPURegistry stream (source reading); no production BIND writer; finality depth PENDING_PARAMS. Composed E2E NOT_RUN. Owner: TV5, TV2, TV4, TV1.
 
 ---
 
