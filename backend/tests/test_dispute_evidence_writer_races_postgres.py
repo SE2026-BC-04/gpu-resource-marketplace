@@ -1,8 +1,9 @@
 """The real evidence writers against the per-Job fence of ``0031_dispute_evidence_version`` (B-DIS, packet tests 3 and 9).
 
 A session holding the SHARED fence stands for the resolver at its locked recheck. Each production writer (Manager
-finalization, API submit, Manager purge cascade) must wait for it and commit only after it ends; waiting is read from
-``pg_stat_activity``, never slept on. The admission writer is in ``test_dispute_evidence_admission_race_postgres.py``.
+finalization, API submit, Manager purge cascade) and a direct owner ``DELETE`` or replacement of a disputed reference
+must wait for it and commit only after it ends; waiting is read from ``pg_stat_activity``, never slept on. The admission
+writer is in ``test_dispute_evidence_admission_race_postgres.py``.
 Only the disposable cluster that passes ``db_safety.py`` is used; otherwise these tests are NOT_RUN.
 """
 
@@ -13,6 +14,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
+import pytest
 from db_safety import TestDatabase
 from sqlalchemy import event, text
 from sqlalchemy.engine import Engine, make_url
@@ -128,3 +130,41 @@ def test_the_real_purge_cascade_removes_evidence_only_after_the_fence_is_release
 
     assert outcome == PurgeOutcome.purged()
     assert graph_rows(owner, job_id) == dict.fromkeys(GRAPH_TABLES, 0)
+
+
+_DELETION = "DELETE FROM simulation_references WHERE job_id = :j"
+_REPLACEMENT = (
+    "WITH gone AS (DELETE FROM simulation_references WHERE job_id = :j RETURNING *) "
+    "INSERT INTO simulation_references (job_id, seed_value, algorithm_version, expected_outcome, expected_digest) "
+    "SELECT job_id, seed_value, algorithm_version, expected_outcome, expected_digest FROM gone"
+)
+
+
+@pytest.mark.parametrize(
+    ("statement", "rows_after"), [(_DELETION, 0), (_REPLACEMENT, 1)], ids=["deletion", "replacement"]
+)
+def test_an_owner_delete_of_a_disputed_reference_waits_for_the_fence(
+    owner: Engine, statement: str, rows_after: int  # noqa: F811
+) -> None:
+    """Packet test 3, order (b), for the owner statements that remove the row; re-versioning is EV07."""
+    job_id, _ = seed(owner, status="OPEN", marker=False)
+
+    def versions() -> list[object]:
+        with owner.connect() as connection:
+            return list(
+                connection.execute(
+                    text("SELECT evidence_version FROM simulation_references WHERE job_id = :j"), {"j": str(job_id)}
+                ).scalars()
+            )
+
+    def writer() -> None:
+        with owner.begin() as connection:
+            connection.execute(text(statement), {"j": str(job_id)})
+
+    before = versions()
+
+    run_behind_the_fence(owner, job_id, owner.url.username or "", writer, lambda: versions() == before)
+
+    after = versions()
+    assert len(after) == rows_after
+    assert set(after).isdisjoint(before)
