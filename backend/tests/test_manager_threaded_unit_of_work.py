@@ -23,6 +23,7 @@ from gpu_marketplace.repositories.dispute_resolution import PostgresDisputeResol
 from gpu_marketplace.repositories.unit_of_work import (
     INDEXER_IDENTITY,
     MANAGER_IDENTITY,
+    RELAY_IDENTITY,
     Committed,
     CommitUnknown,
     DependencyUnavailable,
@@ -381,6 +382,18 @@ def test_the_factory_refuses_another_identity_or_vector() -> None:
             _bridge(owner, _unit(INDEXER_IDENTITY))
         with pytest.raises(ValueError, match="one executor"):
             _bridge(owner, _unit(), resource_vector=ManagerResourceVector(1, 2, 1))
+
+    _scenario(body)
+
+
+def test_the_relay_identity_is_accepted_on_the_relayer_lane_only() -> None:
+    async def body(owner, _admission, completions):
+        sinks = []
+        bridge = _bridge(owner, _fake(_unit(RELAY_IDENTITY), sinks, write=Committed("done")))
+        assert await _in_operation(owner, lambda: bridge.write(lambda _tx: None)) == Committed("done")
+        assert len(sinks) == 1 and len(completions) == 1
+        with pytest.raises(ValueError, match="RELAYER"):
+            _bridge(owner, _unit(RELAY_IDENTITY), group=Phase3ManagerGroup.INDEXER)
 
     _scenario(body)
 

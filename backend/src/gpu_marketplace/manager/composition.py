@@ -799,14 +799,17 @@ class ManagerOwnedResources:
         that is neither that loop nor a lane executor.
         """
         from gpu_marketplace.manager.threaded_unit_of_work import ManagerThreadedUnitOfWork
-        from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY
+        from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, RELAY_IDENTITY
 
         if _phase3_lane(group) not in self._admission.lanes:
             raise ManagerCompositionError(missing_dependencies=(group.value + " resource lane",))
         if type(unit_of_work) is not PostgresUnitOfWork:
             raise TypeError("a threaded unit of work requires the real PostgreSQL unit of work")
-        if unit_of_work._identity is not MANAGER_IDENTITY:
-            raise ValueError("a threaded unit of work requires the gpm_manager_app database identity")
+        relay = unit_of_work._identity is RELAY_IDENTITY and group is Phase3ManagerGroup.RELAYER
+        if unit_of_work._identity is not MANAGER_IDENTITY and not relay:
+            raise ValueError(
+                "a threaded unit of work requires the gpm_manager_app identity, or gpm_relay_app on the RELAYER lane"
+            )
         if type(resource_vector) is not ManagerResourceVector:
             raise TypeError("a threaded unit of work requires explicit Manager resource capacity")
         if resource_vector != ManagerResourceVector(1, 1, 1):

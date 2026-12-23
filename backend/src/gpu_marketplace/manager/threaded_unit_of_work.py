@@ -8,6 +8,8 @@ reservation across IPC or chain I/O.
 ``ManagerThreadedUnitOfWork`` offers the ``read``/``write`` shape of ``PostgresUnitOfWork``. Each call hops to the
 Manager event loop, is admitted on the configured Phase 3 lane with its own report sink, runs on that lane's executor
 and blocks the calling thread until the owner has settled it. Nothing is reserved between two calls.
+Admission does not change the database login: the unit of work keeps its own identity, ``gpm_manager_app``, or
+``gpm_relay_app`` on the ``RELAYER`` lane.
 
 The logical operation around those calls is owned by ``ManagerOwnedResources.run_threaded_operation(key, body)``:
 
