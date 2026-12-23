@@ -902,6 +902,9 @@ class ManagerOwnedResources:
             create_phase3_cycle_group_runner,
         )
         from gpu_marketplace.repositories.chain_index import ChainIndexUnavailable
+        from gpu_marketplace.repositories.provider_registrations import (
+            ProviderStoreUnavailable,
+        )
         from gpu_marketplace.manager.supervisor import TransientManagerDependencyError
 
         if not callable(getattr(BoundedEscrowIndexer, "_store_call", None)):
@@ -975,6 +978,10 @@ class ManagerOwnedResources:
                     except ManagerResourceCapacityError:
                         raise TransientManagerDependencyError(
                             "chain index resource capacity temporarily unavailable"
+                        ) from None
+                    except ProviderStoreUnavailable:
+                        raise TransientManagerDependencyError(
+                            "provider projection dependency unavailable"
                         ) from None
                     except RpcFailure as error:
                         if error.retryable or error.kind in {

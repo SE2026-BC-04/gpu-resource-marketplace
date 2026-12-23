@@ -19,11 +19,39 @@ from gpu_marketplace.manager.resource_admission import (
     ManagerResourceVector,
     Phase3ResourceLane,
 )
-from gpu_marketplace.manager.supervisor import ManagerGroup, Phase3ManagerGroup
+from gpu_marketplace.manager.supervisor import (
+    ALL_MANAGER_GROUPS,
+    PHASE2_REQUIRED_MANAGER_GROUPS,
+    PHASE3_MANAGER_GROUPS,
+    DrainOutcome,
+    ManagerGroup,
+    ManagerSupervisor,
+    Phase3ManagerGroup,
+)
 
 
 async def _async_runner(_context) -> None:
     return None
+
+
+async def _wait_for_manager_stop(context) -> None:
+    await context.stop_event.wait()
+
+
+def _supervisor_with_indexer_only(built, stop_event):
+    configured = built.build_supervisor(stop_event=stop_event)
+    runners = {group: _wait_for_manager_stop for group in PHASE2_REQUIRED_MANAGER_GROUPS}
+    runners.update(
+        {group: _wait_for_manager_stop for group in PHASE3_MANAGER_GROUPS}
+    )
+    runners[Phase3ManagerGroup.INDEXER] = configured._runners[
+        Phase3ManagerGroup.INDEXER
+    ]
+    return ManagerSupervisor(
+        runners=runners,
+        stop_event=stop_event,
+        required_groups=ALL_MANAGER_GROUPS,
+    )
 
 
 def _admission() -> tuple[ManagerResourceAdmission, dict]:
@@ -487,6 +515,313 @@ def test_four_stream_indexer_group_binds_manifest_keys_and_gpu_recovery_port(mon
             assert len(clients) == 1
             assert all(item.rpc is clients[0] for item in constructed)
             assert clients[0].closed
+        finally:
+            if built is not None and not built.resource_lifecycle.engine_disposal_is_safe():
+                await built.resource_lifecycle.cleanup_before_start()
+            _dispose_all(engines, executors)
+
+    asyncio.run(scenario())
+
+
+def test_four_stream_group_quarantines_independent_reorgs_without_starving_peers(monkeypatch):
+    from gpu_marketplace.chain_index import indexer as indexer_module
+    from gpu_marketplace.chain_index.ports import Checkpoint, QuarantineResult
+    from gpu_marketplace.common import a_rpc_readonly
+    from gpu_marketplace.manager import composition
+
+    async def scenario():
+        inputs, _admission_owner, executors, engines = _build_inputs()
+        built = None
+        clients = []
+        stores = {}
+        run_counts = {}
+        wait_count = 0
+        stop_event = asyncio.Event()
+
+        class FakeRpc:
+            def __init__(self):
+                self.closed = False
+
+            async def aclose(self):
+                self.closed = True
+
+            async def get_chain_id(self):
+                return 31337
+
+            async def request(self, _method, params):
+                tag = params[0]
+                number = 3 if tag == "latest" else int(tag, 16)
+                block_hash = number.to_bytes(32, "big")
+                return {
+                    "number": hex(number),
+                    "hash": "0x" + block_hash.hex(),
+                    "parentHash": "0x" + max(0, number - 1).to_bytes(32, "big").hex(),
+                    "timestamp": hex(1000 + number),
+                }
+
+            async def get_logs(self, _filter):
+                return []
+
+        class StreamRpc:
+            def __init__(self, parent, *, faults):
+                self.parent = parent
+                self.faults = faults
+
+            async def get_chain_id(self):
+                return await self.parent.get_chain_id()
+
+            async def request(self, method, params):
+                tag = params[0]
+                number = 3 if tag == "latest" else int(tag, 16)
+                block = await self.parent.request(method, params)
+                if self.faults and number == 2:
+                    return {**block, "hash": "0x" + (b"\x99" * 32).hex()}
+                return block
+
+            async def get_logs(self, _filter):
+                return await self.parent.get_logs(_filter)
+
+        class MemoryStore:
+            def __init__(self, stream):
+                self._stream = stream
+                self.checkpoint = Checkpoint(
+                    stream, 2, (2).to_bytes(32, "big"), 4, None
+                )
+                self.quarantine_calls = []
+                self.observations = []
+
+            def read_checkpoint(self, stream):
+                assert stream == self._stream
+                return self.checkpoint
+
+            def quarantine(self, stream, generation, reason):
+                assert stream == self._stream
+                self.quarantine_calls.append((generation, reason))
+                if generation != self.checkpoint.generation:
+                    return QuarantineResult.STALE_CHECKPOINT
+                self.checkpoint = Checkpoint(
+                    stream,
+                    self.checkpoint.block_number,
+                    self.checkpoint.block_hash,
+                    generation + 1,
+                    reason,
+                )
+                return QuarantineResult.QUARANTINED
+
+            async def observe(self, stream, *, block_number, block_hash, generation):
+                assert stream == self._stream
+                self.observations.append((block_number, block_hash, generation))
+
+            async def reconcile_pending(self, stream):
+                assert stream == self._stream
+                return 0
+
+        class StreamScopedIndexer(indexer_module.BoundedEscrowIndexer):
+            def __init__(self, rpc, store, config, *, provider_projection=None):
+                faults = config.stream in fault_streams
+                self_stream_rpc = StreamRpc(rpc, faults=faults)
+                run_counts[config.stream] = 0
+                super().__init__(
+                    self_stream_rpc,
+                    store,
+                    config,
+                    provider_projection=provider_projection,
+                )
+
+            async def run_once(self):
+                run_counts[self._cfg.stream] += 1
+                return await super().run_once()
+
+        def make_rpc(_endpoint, _policy):
+            client = FakeRpc()
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(a_rpc_readonly, "JsonRpcReadClient", make_rpc)
+        monkeypatch.setattr(indexer_module, "BoundedEscrowIndexer", StreamScopedIndexer)
+
+        async def wait_before_retry(_stop_event):
+            return False
+
+        async def wait_after_cycle(current_stop_event):
+            nonlocal wait_count
+            wait_count += 1
+            if wait_count == 2:
+                current_stop_event.set()
+            await current_stop_event.wait()
+            return True
+
+        inputs["indexer_runner_inputs"]["wait_before_retry"] = wait_before_retry
+        inputs["indexer_runner_inputs"]["wait_after_cycle"] = wait_after_cycle
+        try:
+            built = composition.build_engine_bound_manager(**inputs)
+            configs = inputs["indexer_runner_inputs"]["indexer_configs"]
+            fault_streams = {
+                configs["compute_token"].stream,
+                configs["job_escrow"].stream,
+            }
+            stores.update(
+                {config.stream: MemoryStore(config.stream) for config in configs.values()}
+            )
+            monkeypatch.setattr(
+                built.resources,
+                "create_postgres_chain_index_store",
+                lambda *, stream, **_kwargs: stores[stream],
+            )
+
+            supervisor = _supervisor_with_indexer_only(built, stop_event)
+            await asyncio.wait_for(supervisor.run(), timeout=2)
+
+            assert set(run_counts) == {config.stream for config in configs.values()}
+            assert set(run_counts.values()) == {1}
+            assert stores[configs["compute_token"].stream].quarantine_calls == [
+                (4, "FINALIZED_REORG")
+            ]
+            assert stores[configs["job_escrow"].stream].quarantine_calls == [
+                (4, "FINALIZED_REORG")
+            ]
+            assert stores[configs["gpu_registry"].stream].checkpoint.quarantine_reason is None
+            assert stores[configs["gpu_registry"].stream].observations == [
+                (2, (2).to_bytes(32, "big"), 4)
+            ]
+            assert stores[configs["result_anchor"].stream].checkpoint.quarantine_reason is None
+            snapshots = supervisor.stream_snapshot(Phase3ManagerGroup.INDEXER)
+            assert snapshots[
+                f"{configs['compute_token'].stream.chain_id}:{configs['compute_token'].stream.contract.hex()}:{configs['compute_token'].stream.deployment_id.hex()}"
+            ].diagnostic_type == "ChainIndexFault"
+            assert snapshots[
+                f"{configs['job_escrow'].stream.chain_id}:{configs['job_escrow'].stream.contract.hex()}:{configs['job_escrow'].stream.deployment_id.hex()}"
+            ].diagnostic_type == "ChainIndexFault"
+            assert snapshots[
+                f"{configs['gpu_registry'].stream.chain_id}:{configs['gpu_registry'].stream.contract.hex()}:{configs['gpu_registry'].stream.deployment_id.hex()}"
+            ].diagnostic_type is None
+            assert snapshots[
+                f"{configs['result_anchor'].stream.chain_id}:{configs['result_anchor'].stream.contract.hex()}:{configs['result_anchor'].stream.deployment_id.hex()}"
+            ].diagnostic_type is None
+            assert supervisor.failure is None
+            assert len(clients) == 1 and clients[0].closed
+            assert supervisor.drain_outcome is DrainOutcome.CLEAN
+            assert supervisor.active_task_count == 0
+        finally:
+            if built is not None and not built.resource_lifecycle.engine_disposal_is_safe():
+                await built.resource_lifecycle.cleanup_before_start()
+            _dispose_all(engines, executors)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("provider_failure", "expected_gpu_calls", "expected_retry_waits"),
+    [
+        ("store_unavailable", 2, 1),
+        ("commit_unknown", 1, 0),
+        ("guard_refused", 1, 0),
+    ],
+)
+def test_gpu_provider_failure_classification_is_stream_local_and_fail_closed(
+    monkeypatch, provider_failure, expected_gpu_calls, expected_retry_waits
+):
+    from gpu_marketplace.chain_index import indexer as indexer_module
+    from gpu_marketplace.chain_index.domain_events import DomainContract
+    from gpu_marketplace.common import a_rpc_readonly
+    from gpu_marketplace.common.chain_values import CommitOutcomeUnknown
+    from gpu_marketplace.manager import composition
+    from gpu_marketplace.repositories.provider_registrations import (
+        ProviderRefused,
+        ProviderStoreUnavailable,
+    )
+
+    async def scenario():
+        inputs, _admission_owner, executors, engines = _build_inputs()
+        built = None
+        clients = []
+        run_counts = {}
+        retry_waits = 0
+        successful_cycles = 0
+        stop_event = asyncio.Event()
+
+        class FakeRpc:
+            def __init__(self):
+                self.closed = False
+
+            async def aclose(self):
+                self.closed = True
+
+        class FakeIndexer:
+            _store_call = staticmethod(lambda *_args, **_kwargs: None)
+
+            def __init__(self, _rpc, _store, config, *, provider_projection=None):
+                self.config = config
+                self.provider_projection = provider_projection
+                run_counts[config.stream] = 0
+
+            async def run_once(self):
+                run_counts[self.config.stream] += 1
+                if (
+                    self.config.domain_contract is DomainContract.GPU_REGISTRY
+                    and run_counts[self.config.stream] == 1
+                ):
+                    if provider_failure == "store_unavailable":
+                        raise ProviderStoreUnavailable()
+                    if provider_failure == "commit_unknown":
+                        raise CommitOutcomeUnknown()
+                    raise ProviderRefused("TEST_GUARD")
+
+        def make_rpc(_endpoint, _policy):
+            client = FakeRpc()
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(a_rpc_readonly, "JsonRpcReadClient", make_rpc)
+        monkeypatch.setattr(indexer_module, "BoundedEscrowIndexer", FakeIndexer)
+
+        async def wait_before_retry(_stop_event):
+            nonlocal retry_waits
+            retry_waits += 1
+            return False
+
+        async def wait_after_cycle(current_stop_event):
+            nonlocal successful_cycles
+            successful_cycles += 1
+            expected_success_cycles = 4 if provider_failure == "store_unavailable" else 3
+            if successful_cycles == expected_success_cycles:
+                current_stop_event.set()
+            await current_stop_event.wait()
+            return True
+
+        inputs["indexer_runner_inputs"]["max_attempts_per_cycle"] = 2
+        inputs["indexer_runner_inputs"]["wait_before_retry"] = wait_before_retry
+        inputs["indexer_runner_inputs"]["wait_after_cycle"] = wait_after_cycle
+        try:
+            built = composition.build_engine_bound_manager(**inputs)
+            supervisor = _supervisor_with_indexer_only(built, stop_event)
+            await asyncio.wait_for(supervisor.run(), timeout=2)
+
+            configs = inputs["indexer_runner_inputs"]["indexer_configs"]
+            gpu_stream = configs["gpu_registry"].stream
+            assert run_counts[gpu_stream] == expected_gpu_calls
+            assert retry_waits == expected_retry_waits
+            assert successful_cycles == (4 if expected_gpu_calls == 2 else 3)
+            assert all(
+                count == 1
+                for stream, count in run_counts.items()
+                if stream != gpu_stream
+            )
+            snapshots = supervisor.stream_snapshot(Phase3ManagerGroup.INDEXER)
+            gpu_identity = f"{gpu_stream.chain_id}:{gpu_stream.contract.hex()}:{gpu_stream.deployment_id.hex()}"
+            if provider_failure == "store_unavailable":
+                assert snapshots[gpu_identity].diagnostic_type is None
+            else:
+                expected_error = (
+                    "CommitOutcomeUnknown"
+                    if provider_failure == "commit_unknown"
+                    else "ProviderRefused"
+                )
+                assert snapshots[gpu_identity].diagnostic_type == expected_error
+            assert supervisor.failure is None
+            assert len(clients) == 1 and clients[0].closed
+            assert supervisor.drain_outcome is DrainOutcome.CLEAN
+            assert supervisor.active_task_count == 0
         finally:
             if built is not None and not built.resource_lifecycle.engine_disposal_is_safe():
                 await built.resource_lifecycle.cleanup_before_start()
