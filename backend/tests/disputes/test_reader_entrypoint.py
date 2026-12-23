@@ -164,12 +164,14 @@ def test_every_production_path_builds_a_pair_provider(recording, path):
 
 def test_f1_every_production_caller_of_a_provider_passes_receipt_version_true_and_never_the_test_only_flag():
     package = Path(gpu_marketplace.__file__).parent
-    callers = []
+    callers, sources = [], []
     for path in sorted(package.rglob("*.py")):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if not isinstance(node, ast.Call):
                 continue
             name = getattr(node.func, "attr", getattr(node.func, "id", None))
+            if name == "PostgresEvidenceSource":  # it takes the same two keywords, so a direct caller is checked too
+                sources.append((path.name, sorted(f"{k.arg}={ast.unparse(k.value)}" for k in node.keywords)))
             if name not in ("ProtectedReferenceProvider", "BoundedReferenceProvider"):
                 continue
             keywords = {k.arg: k.value for k in node.keywords}  # a ``**mapping`` would appear under the key None
@@ -178,6 +180,16 @@ def test_f1_every_production_caller_of_a_provider_passes_receipt_version_true_an
             assert isinstance(value, ast.Constant) and value.value is True, path
             callers.append(path.name)
     assert callers == ["reader_entrypoint.py"]  # the one production caller; a new one must be reviewed here
+    assert sources == [  # only the two providers build a source, and only by forwarding what they were given
+        (
+            "protected_reader.py",
+            ["allow_single_version_for_tests=allow_single_version_for_tests", "receipt_version=receipt_version"],
+        ),
+        (
+            "protected_reader_deadline.py",
+            ["allow_single_version_for_tests=self._single_version_allowed", "receipt_version=self._pair"],
+        ),
+    ]
 
 
 def test_real_provider_reads_the_pair_statement_never_the_single_version_one():
