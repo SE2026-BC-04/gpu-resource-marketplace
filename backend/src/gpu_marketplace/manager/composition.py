@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Hashable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Protocol, TypeVar
@@ -529,6 +529,8 @@ class AdmissionManagerComposition:
         async def drain_outcome_owners() -> None:
             failures: list[BaseException] = []
             for drain in (
+                # First: a running operation may still admit units of work and hand outcomes to the owners below.
+                self.resources.drain_threaded_operations,
                 self.resources.finalization_outcome_owner.drain,
                 self.resources.scheduler.drain,
                 self.resources.drain_outbox_repairs,
@@ -679,8 +681,11 @@ class ManagerOwnedResources:
         self, admission, on_outcome, candidate_seconds, deadline_seconds,
         phase2_readiness_operation: ManagerPhase2ReadinessOperation,
     ):
+        from gpu_marketplace.manager.threaded_unit_of_work import ManagerThreadedOperations
+
         self._admission = admission
         self._on_outcome = on_outcome
+        self._threaded_operations = ManagerThreadedOperations()
         self.outbox_repair_owner = None
         self.job_purge_owner = None
         self.finalization_outcome_owner = ManagerFinalizationOutcomeOwner(
@@ -708,6 +713,18 @@ class ManagerOwnedResources:
             candidate_observation_seconds=candidate_seconds,
             deadline_observation_seconds=deadline_seconds,
         )
+
+    async def run_threaded_operation(self, key: Hashable, body: Callable):
+        """Own one synchronous multi-UoW operation from its first step to the end of its thread.
+
+        ``body(operation)`` runs on a worker thread; its threaded units of work are admitted only there. One
+        operation per ``key`` at a time. Cancellation refuses every later step and is raised after the thread ends.
+        """
+        return await self._threaded_operations.run(key, body)
+
+    async def drain_threaded_operations(self):
+        """Refuse new logical operations and wait for the threads of the running ones."""
+        await self._threaded_operations.drain()
 
     async def drain_outbox_repairs(self):
         if self.outbox_repair_owner is not None:
@@ -766,6 +783,44 @@ class ManagerOwnedResources:
             *args,
             on_outcome=deliver,
             owner_identity=owner_identity,
+        )
+
+    def create_threaded_unit_of_work(
+        self,
+        unit_of_work: PostgresUnitOfWork,
+        *,
+        group: Phase3ManagerGroup,
+        resource_vector: ManagerResourceVector,
+        owner_identity: str | tuple[str, str],
+    ) -> "ManagerThreadedUnitOfWork":
+        """Bind each ``read``/``write`` of a synchronous consumer to its own admission.
+
+        Call on the Manager event loop; use the returned object only from a thread
+        that is neither that loop nor a lane executor.
+        """
+        from gpu_marketplace.manager.threaded_unit_of_work import ManagerThreadedUnitOfWork
+        from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY, RELAY_IDENTITY
+
+        if _phase3_lane(group) not in self._admission.lanes:
+            raise ManagerCompositionError(missing_dependencies=(group.value + " resource lane",))
+        if type(unit_of_work) is not PostgresUnitOfWork:
+            raise TypeError("a threaded unit of work requires the real PostgreSQL unit of work")
+        relay = unit_of_work._identity is RELAY_IDENTITY and group is Phase3ManagerGroup.RELAYER
+        if unit_of_work._identity is not MANAGER_IDENTITY and not relay:
+            raise ValueError(
+                "a threaded unit of work requires the gpm_manager_app identity, or gpm_relay_app on the RELAYER lane"
+            )
+        if type(resource_vector) is not ManagerResourceVector:
+            raise TypeError("a threaded unit of work requires explicit Manager resource capacity")
+        if resource_vector != ManagerResourceVector(1, 1, 1):
+            raise ValueError("each UoW must reserve one executor, DB, and outstanding slot")
+        return ManagerThreadedUnitOfWork(
+            owner=self,
+            unit_of_work=unit_of_work,
+            group=group,
+            resource_vector=resource_vector,
+            owner_identity=owner_identity,
+            loop=asyncio.get_running_loop(),
         )
 
     def create_postgres_chain_index_store(
