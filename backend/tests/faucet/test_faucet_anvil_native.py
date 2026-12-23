@@ -96,6 +96,7 @@ from gpu_marketplace.faucet.service import (
     ClaimOutcomeStatus,
     FaucetConfig,
     FaucetService,
+    mint_claim_action,
 )
 from gpu_marketplace.repositories.chain_relay import PostgresRelayStore
 from gpu_marketplace.repositories.faucet import PostgresFaucetStore
@@ -934,7 +935,16 @@ def test_4b_mint_destination_is_compute_token_not_the_valid_minter_address(harne
     pending = store.read_pending(ref)
     assert pending is not None
     wrong_deployment = DeploymentKey(CHAIN_ID, minter, action.deployment.deployment_id)
-    wrong_pending = replace(pending, action=replace(pending.action, deployment=wrong_deployment))
+    calldata = action.calldata
+    wrong_action = mint_claim_action(
+        wrong_deployment,
+        action.action_id,
+        account.address,
+        int.from_bytes(calldata[4 + 32 + 32 : 4 + 32 + 64], "big"),
+        int.from_bytes(calldata[4 + 32 + 64 : 4 + 32 + 96], "big"),
+        action.obligation_id,
+    )
+    wrong_pending = replace(pending, action=wrong_action)
 
     sent: list[bytes] = []
 
