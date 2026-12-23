@@ -431,3 +431,16 @@ The three committed lock-derived CycloneDX 1.5 JSON files pass the official Draf
 | G-SBOM-7 | OPEN: three draft NOTICES regenerated consistently, with attribution preserved; image license-file survival NOT_RUN | TV5 verifies each image's license/notice files and third-party obligations |
 
 O1 replacement/relink trial and O3 rebuild are **NOT_RUN**: this host has no Docker executable or Linux image builder. O2 is an input/source location list, not a complete delivered corresponding-source package. The lockfile, an installed Windows environment and a linux/amd64 image are three distinct inventories; no equality is claimed. G-LGPL-1 and G-REL-1 remain OPEN for TV1 and the responsible legal reviewer. This follow-up does not change TV5 C1-C12, authorize a release, or make a compliance conclusion.
+
+## Correction 2026-12-24: `libcrypt` in the wheel is libxcrypt, not glibc
+
+This replaces the `libcrypt` entries above and in `sbom/` that attribute `libcrypt-bc2db45e.so.1` to the CentOS 7 glibc.
+
+- File: `libcrypt-bc2db45e.so.1`, 221657 bytes, byte-identical in the 3.3.6 and 3.3.10 wheels.
+- Evidence (author analysis of 2026-12-22, not repeated): its sections match `/usr/local/lib/libcrypt.so.1` of the wheel
+  build image, where the recipe `install-libxcrypt.sh` installs libxcrypt 4.5.2.
+- Source: `libxcrypt-4.5.2.tar.xz`, SHA-256 `71513a31c01a428bccd5367a32fd95f115d6dac50fb5b60c779d5c7942aec071`, the hash pinned
+  by the image configuration.
+- License (its `LICENSING` file, read today): LGPL-2.1-or-later overall; single files under BSD, 0BSD or public domain.
+- Not proven: exact binary equivalence. No rebuild was run (O3 needs a Linux container host).
+- Not changed: the NOTICES and CycloneDX files under `sbom/`; they need regeneration together with the image (TV5).

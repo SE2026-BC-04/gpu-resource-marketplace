@@ -263,3 +263,30 @@ with:
 
 Gate wording to keep: this note is agent-assisted evidence. It does not approve any license, waive any finding or
 accept the delivery.
+
+### 5.2 Addendum 2026-12-24, local candidate on `cc8051a6`
+
+Author checks. They do not accept a license, waive a finding or close the vulnerability register.
+
+| Item | Evidence | Result |
+|---|---|---|
+| Slither gate, replaces the statements in sections 3 and 5 that it is not a CI step and has 11 unresolved findings | `cacc-slither-v1-linux` artifact of run 51314508639 (`cc8051a6`), report SHA-256 `0cb213a0177f222e4338a84e3bcf1730cfeb96938e3fcfe415ffa5830ba8346c`; Slither 0.11.6, 102 detectors | gate passed, no unresolved High or Medium; 1 High and 10 Medium exist and are covered by the TV1-approved rows of `dispositions.json` |
+| `eth-account==0.14.0`, the `--with` closure of G-DEP-1 | resolved today for Linux, Python 3.13: 23 hashed packages (lock SHA-256 `072548bfed942acaba777cf3eb6c537bfa9d22813d68899b87a6e96505cba8e9`), `pip-audit` | no known vulnerabilities. A fresh resolution is not proof of what a past CI run installed |
+| Secret scan of history, part of G-SEC-1 | patterns S1 to S6 of section 4.1 over the added lines of every commit in `origin/main..996abb24` | S1 to S5: 0. S6: 4 lines, all a reserved `.test` host |
+| Repository settings, part of G-SEC-1 | read through the API | the repository is **public**; secret scanning and push protection are **disabled**. Owner: TV1 |
+| Libraries bundled in the `psycopg-binary` 3.3.6 wheel | NVD CVE API, all CVEs of each product, filtered by the affected version ranges; see the table below | version match only |
+
+| Bundled library | Version | CVE ranges that match (Critical and High named) |
+|---|---|---|
+| OpenSSL | 3.5.8 | 13; High: CVE-2026-54873, -72897, -84782, -84784 |
+| PostgreSQL (libpq) | 18.6 | 9; High: CVE-2026-14661, -116304, -116306, -116309, -116317, -116319, -116328, -116335 |
+| MIT Kerberos | 1.15.1 (CentOS 7 RPM) | 11; Critical: CVE-2024-37371, CVE-2017-15088, CVE-2017-11462; High: CVE-2024-37370, CVE-2022-42898, CVE-2021-36222, CVE-2020-28196 |
+| Cyrus SASL | 2.1.26 (CentOS 7 RPM) | 2; High: CVE-2022-24407, CVE-2019-19906 |
+| PCRE | 8.32 (CentOS 7 RPM) | 11; Critical: CVE-2016-3191, CVE-2015-8391, CVE-2015-5073; High: CVE-2019-20838, CVE-2017-6004, CVE-2015-3217, CVE-2015-2328, CVE-2015-2325 |
+| e2fsprogs com_err | 1.42.9 | 2, both Medium |
+| OpenLDAP, keyutils, libselinux, libxcrypt | 2.6.14, 1.5.8, 2.5, 4.5.2 | none matched |
+
+Limits. A match is not a finding of reachability: a CentOS 7 RPM may carry a backported fix that the upstream range does
+not show, a PostgreSQL entry may concern the server while this wheel ships the client library, and a product-wide CVE may
+concern a tool or plugin that is not bundled. NVD entries without a version range and advisories outside NVD are not
+counted. These libraries are not rows of the current register unless a scanner saw them. Triage and disposition: TV1, TV5.
