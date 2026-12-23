@@ -955,7 +955,7 @@ def test_4b_mint_destination_is_compute_token_not_the_valid_minter_address(harne
     relay = harness.relay(store, send=capture_send)
     assert relay.lane.signer == minter and relay.role is p.SignerRole.FAUCET_MINTER
     assert relay.step(wrong_pending, harness.observe(store, wrong_pending)) == "VALIDATION_REFUSED"
-    assert store.read_attempts(ref) == [] and sent == []
+    assert store.read_attempts(ref) == () and sent == []
     assert chain.nonce_of(minter) == 0 and not chain.is_minted(claim_id)
     assert chain.balance_of(account.address) == 0 and chain.total_supply() == 0
 
