@@ -14,12 +14,16 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 import rfc8785
 
 from gpu_marketplace.chain_index.finality_source import FinalityObservation
 from gpu_marketplace.common.a_rpc_manifest import ManifestValidationResult
 from gpu_marketplace.common.manifest_streams import manifest_streams
+
+if TYPE_CHECKING:  # the report stays pure: it takes the values, not the database reader
+    from gpu_marketplace.repositories.recovery_inventory import RecoveryInventory
 
 REPORT_VERSION = 2
 # Contract enum order of ``JobEscrow.EscrowState``; ``chain_escrows.state`` stores the same numbers.
@@ -150,18 +154,50 @@ def _classify(stored: EscrowValue, reading: ChainReading | None, at: BlockRef | 
     return row | {"chain": chain, "differs": differs, "verdict": verdict.value}
 
 
+_INVENTORY_LIMITS = (
+    "Projection up to the checkpoint block only: not a complete on-chain inventory and not a conservation proof.",
+    "No escrow intent, job, settlement obligation, dispute, wallet or provider registration is included.",
+    "Actions and attempts are not frozen by the stream fence: they are as observed at the read.",
+)
+
+
+def _plain(value: object) -> object:
+    """JSON form of a stored value. Integers beyond the exact JSON range become decimal strings."""
+    if value is None or isinstance(value, bool | str):
+        return value
+    if isinstance(value, int):
+        return value if -(1 << 53) < value < 1 << 53 else str(value)
+    if isinstance(value, bytes):
+        return "0x" + value.hex()
+    return str(value)  # UUID and exact NUMERIC
+
+
+def _inventory_section(inventory: RecoveryInventory) -> dict[str, object]:
+    def table(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+        return [{column: _plain(value) for column, value in row.items()} for row in rows]
+
+    return {
+        "inventoryScope": "PROJECTION_UP_TO_CHECKPOINT",
+        "limits": list(_INVENTORY_LIMITS),
+        "checkpoint": table((inventory.checkpoint,))[0],
+        "events": table(inventory.events),
+        "actions": table(inventory.actions),
+    }
+
+
 def build_recovery_report(
     validation: ManifestValidationResult | None,
     *,
     manifest_sha256: str,
     quarantine_reason: str,
     generation: int,
-    verified_block: BlockRef,
+    verified_block: BlockRef | None,
     finality: FinalityObservation,
     stored_blocks: Sequence[BlockRef],
     canonical_hashes: Mapping[int, bytes | None],
     stored_escrows: Mapping[bytes, EscrowValue],
     chain_readings: Mapping[bytes, ChainReading],
+    inventory: RecoveryInventory | None = None,
 ) -> RecoveryReport | None:
     """Return canonical report bytes, or ``None`` when the manifest identity is not proven.
 
@@ -191,7 +227,8 @@ def build_recovery_report(
     proof, first_divergent = _canonical_proof(stored_blocks, canonical_hashes, finalized_height)
     at = verified_block
     if (
-        finalized_height is None
+        at is None
+        or finalized_height is None
         or at.number > finalized_height
         or canonical_hashes.get(at.number) != at.block_hash
     ):
@@ -212,7 +249,9 @@ def build_recovery_report(
         "quarantine": {"reason": quarantine_reason, "generation": generation},
         "finality": {"source": finality.source.value, "simulated": finality.simulated, "reason": finality_reason},
         "finalizedHeight": finalized_height,
-        "verifiedBlock": {"number": verified_block.number, "hash": "0x" + verified_block.block_hash.hex()},
+        "verifiedBlock": None
+        if verified_block is None
+        else {"number": verified_block.number, "hash": "0x" + verified_block.block_hash.hex()},
         "verifiedBlockAccepted": at is not None,
         "canonicalProof": {
             "status": proof.value,
@@ -226,5 +265,9 @@ def build_recovery_report(
         "summary": {verdict.value: sum(row["verdict"] == verdict.value for row in escrows) for verdict in Verdict},
         "escrows": escrows,
     }
+    if inventory is not None:
+        if inventory.stream != stream:
+            raise ValueError("the inventory belongs to another stream")
+        document |= _inventory_section(inventory)
     encoded = rfc8785.dumps(document)
     return RecoveryReport(encoded, hashlib.sha256(encoded).hexdigest())
