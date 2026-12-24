@@ -91,6 +91,7 @@ LOGIN_GROUP = {
     NAMES.purge_login: NAMES.purge_group,
     NAMES.indexer_login: NAMES.indexer_group,
     NAMES.relay_login: NAMES.relay_group,
+    NAMES.evidence_login: NAMES.evidence_reader,
 }
 # Groups that earlier migrations grant to, so they must exist at this revision; the rest are created inside the
 # rolled-back probe transaction when the disposable cluster does not hold them.
@@ -877,41 +878,27 @@ def test_one_intent_has_one_pin_and_neither_side_of_a_pin_can_be_deleted(migrate
 
 # --- acceptance that needs a module which has not landed: NOT_RUN, never PASS ---------
 
-B_ADMIT = (
-    "NOT_RUN: depends on B-ADMIT, which has not landed (admission transaction and its lock order against the "
-    "intent row are open: TV2_B_FIN_SCHEMA_INTERFACE.md section 2.2.1)"
+# BACC-08 runs as test_bacc_r03_b02_competing_admissions_of_two_intents_make_one_job_each (test_escrow_admission_postgres.py)
+# and BACC-11 as test_bacc_r06_r07_a_filing_and_the_resolution_race_across_the_cutoff_and_correct_once
+# (test_dispute_resolution_postgres.py), so neither has a placeholder here any more.
+
+
+@pytest.mark.skip(
+    reason=(
+        "NOT_RUN: admission allocates nothing (BA-14), so capacity is enforced and raced in the allocation path "
+        "(test_listing_allocation_races_postgres.py) on Phase 2 Jobs; the same race over admitted, funded Jobs needs the "
+        "integrated candidate, because admission is inert until its G4 activation"
+    )
 )
-
-
-@pytest.mark.skip(reason=B_ADMIT)
-def test_bacc_r03_b02_concurrent_admission_of_one_intent_creates_exactly_one_queued_job() -> None:
-    """Sources: B-ACC groups R03 and B02 (tracker); AGENTS.md lock order Listing then Job, FIFO by enqueue_seq."""
-
-
-@pytest.mark.skip(reason=B_ADMIT)
 def test_bacc_r02_admission_of_competing_intents_never_exceeds_listing_capacity() -> None:
     """Sources: B-ACC group R02; AGENTS.md atomic capacity and true FIFO head (never SKIP LOCKED on the Job head)."""
 
 
 @pytest.mark.skip(
     reason=(
-        "NOT_RUN: depends on D-LIST (Listing version/price columns, revision after 0023) and B-ADMIT; "
-        "gpu_listings has no listing_version or price_version yet, so no recheck can be tested"
+        "NOT_RUN: the settlement decision (0027) has landed; the terminal writers of TV5 do not yet write the durable "
+        "obligation facts and C-ANCHOR (anchor obligation and salt, gpm_anchor_rw) has not landed"
     )
-)
-def test_bacc_b02_admission_rechecks_listing_and_price_versions_under_the_listing_lock() -> None:
-    """Source: TV2_B_FIN_SCHEMA_INTERFACE.md section 2.2.1, version contract D2."""
-
-
-@pytest.mark.skip(
-    reason="NOT_RUN: depends on B-DIS (dispute filing and correction logic) and C-COMPARE; only B-DIS-SCHEMA has landed"
-)
-def test_bacc_r06_r07_dispute_cutoff_race_and_one_effective_correction() -> None:
-    """Sources: B-ACC groups R06 and R07; AGENTS.md half-open 168h window, correction and reputation exactly once."""
-
-
-@pytest.mark.skip(
-    reason="NOT_RUN: depends on B-SETTLE (terminal and obligation transaction) and C-ANCHOR; neither has landed"
 )
 def test_bacc_r05_b06_terminal_obligations_are_atomic_and_nothing_transfers_or_releases_twice() -> None:
     """Sources: B-ACC groups R05 and B06; AGENTS.md one terminal transition, one GPU release, one transfer."""

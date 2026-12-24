@@ -32,6 +32,19 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
+_worker_thread = threading.local()
+
+
+def _mark_worker_thread() -> None:
+    _worker_thread.bounded = True
+
+
+def on_bounded_executor_thread() -> bool:
+    """Whether the calling thread is a worker of some :class:`BoundedExecutor`."""
+
+    return getattr(_worker_thread, "bounded", False)
+
+
 class BoundedExecutorError(RuntimeError):
     """Base class for controlled executor admission and lifecycle failures."""
 
@@ -229,6 +242,7 @@ class BoundedExecutor:
         self._thread_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=max_workers,
             thread_name_prefix=thread_name_prefix,
+            initializer=_mark_worker_thread,
         )
         self._lifecycle = ExecutorLifecycle.ACCEPTING
         self._loop: asyncio.AbstractEventLoop | None = None

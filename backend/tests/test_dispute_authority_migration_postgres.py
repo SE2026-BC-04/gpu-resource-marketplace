@@ -106,9 +106,9 @@ def at_parent(owner: Engine, logins: Logins, alembic_config: Config) -> Engine: 
 def test_the_revision_is_the_single_head_on_the_accepted_parent(script) -> None:  # noqa: ANN001, F811
     module = script.get_revision(REVISION).module
 
-    assert script.get_heads() == ["0030_c_faucet_store"]
+    assert script.get_heads() == ["0031_dispute_evidence_version"]
     assert script.get_revision(REVISION).down_revision == PARENT
-    assert module.APPROVED_HEADS == (REVISION, "0029_provider_quarantine_guard", "0030_c_faucet_store")
+    assert module.APPROVED_HEADS == (REVISION, "0029_provider_quarantine_guard", "0030_c_faucet_store", "0031_dispute_evidence_version")
     assert readiness.AUTHORITY_REVISION == REVISION
 
 

@@ -22,14 +22,21 @@ class EvidenceVersion:
 
     Equality and hash only: no ordering, no accessor, and ``repr`` names the type and nothing else. It is attested by
     the protected source and never created, derived or defaulted by the code that carries it.
+
+    ``receipt`` is the optional second identity of the pair (reference version, receipt version) of DEC-P3-BDIS-0031-
+    DESIGN-01 D2 option (b). Absent, the version is the reference version alone (the single-UUID form). A version with
+    a receipt and one without never compare equal, so the two forms cannot be mixed up.
     """
 
-    __slots__ = ("_value",)
+    __slots__ = ("_receipt", "_value")
 
-    def __init__(self, value: UUID) -> None:
+    def __init__(self, value: UUID, receipt: UUID | None = None) -> None:
         if type(value) is not UUID:
             raise TypeError("EvidenceVersion wraps a UUID")
+        if receipt is not None and type(receipt) is not UUID:
+            raise TypeError("the receipt version of an EvidenceVersion is a UUID")
         object.__setattr__(self, "_value", value)
+        object.__setattr__(self, "_receipt", receipt)
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError("EvidenceVersion is immutable")
@@ -40,16 +47,18 @@ class EvidenceVersion:
     def __eq__(self, other: object) -> bool:
         if type(other) is not EvidenceVersion:
             return NotImplemented
-        return self._value == other._value
+        return self._value == other._value and self._receipt == other._receipt
 
     def __hash__(self) -> int:
-        return hash((EvidenceVersion, self._value))
+        return hash((EvidenceVersion, self._value, self._receipt))
 
     def __repr__(self) -> str:
         return "EvidenceVersion()"
 
-    def __reduce__(self) -> tuple[type[EvidenceVersion], tuple[UUID]]:
-        return (EvidenceVersion, (self._value,))
+    def __reduce__(self) -> tuple[type[EvidenceVersion], tuple[UUID] | tuple[UUID, UUID]]:
+        if self._receipt is None:
+            return (EvidenceVersion, (self._value,))
+        return (EvidenceVersion, (self._value, self._receipt))
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +96,7 @@ class ResolutionState(StrEnum):
     RESOLVED = "RESOLVED"
     ALREADY_RESOLVED = "ALREADY_RESOLVED"  # a replay: committed no-op
     DEFERRED_HELD = "DEFERRED_HELD"  # Worker security hold (D02): OPEN stays OPEN, nothing written
+    DEFERRED_NOT_READY = "DEFERRED_NOT_READY"  # schema, guard or privilege drift: OPEN stays OPEN, nothing written
     RETRY_SCHEDULED = "RETRY_SCHEDULED"  # the verdict was refused: OPEN stays OPEN, next retry in 15 minutes
     NOT_DUE = "NOT_DUE"  # next_retry_at is still in the future: nothing is asked or written
     NOT_FOUND = "NOT_FOUND"

@@ -3,6 +3,19 @@
 **Status: slice 1 and slice 2 of B-ACC, revision 2 after TV1 review R288 (HOLD), written but not verified.** No test in this slice has run locally. CI on the exact PR head is the only test run. B-ACC stays `NOT_RUN` in the tracker until all of its landing prerequisites exist; this document does not change a checkbox, a gate or a status.
 **Owner:** TV2. **Base:** `main@112a42ab4c17378986af63592a11f6910ec798ce`. **Change class:** L1* (tests and documentation only; no migration, grant or role change).
 
+**Update on #337 (2026-12-24).** The base above and section 2 describe the first slice. Current state of the cases that were skips:
+
+| ID | State | Where |
+|---|---|---|
+| BACC-08 | test written, no skip left | `test_bacc_r03_b02_competing_admissions_of_two_intents_make_one_job_each` in `test_escrow_admission_postgres.py`: two intents of one Listing, each admitted twice at once. The `workers (user_id)` grant and the installed pins are test fixtures, not production authority |
+| BACC-09 | skip | admission allocates nothing; the capacity race over funded Jobs needs the integrated candidate and the G4 activation |
+| BACC-10 | test exists | section 4 |
+| BACC-11 | test written, no skip left | `test_bacc_r06_r07_a_filing_and_the_resolution_race_across_the_cutoff_and_correct_once` in `test_dispute_resolution_postgres.py`. The verdict there is a stand-in; the protected reader process is TV3's |
+| BACC-12 | skip | anchor obligation tables: `TV2_ANCHOR_FEE_G3_PROPOSAL.md` part A |
+| BACC-13 | partly covered, still a skip | `test_retention_policy_postgres.py`, `test_retention_markers_postgres.py`; storage cleanup and the DB and object restore are missing |
+
+A test counts only through the CI run on the exact head. B-ACC is not accepted.
+
 ## 1. What B-ACC is, and where it is defined
 
 There is no standalone B-ACC specification file. The definition is spread over these places on `main` and in the tracker:
@@ -58,10 +71,10 @@ Exact-main Full CI [#49508091602](https://github.com/SE2026-BC-04/gpu-resource-m
 | BACC-05 | 0023 | interface 2.2.1 (unique `(client_id, request_key)`, unique `job_id`, unique escrow id once quoted, state and decision rules) | metadata names only | New: request, key, quote-together, escrow, signature, decision tests | no |
 | BACC-06 | 0023 | interface 2.2.1 ("immutable", "set once", "A decided row never changes") | adapter-level only | New: `test_the_request_never_changes`, `test_the_quote_is_written_once_and_the_signature_once`, `test_a_decided_row_is_frozen` | no |
 | BACC-07 | 0023 pins | B-STORE handoff section 5 (pin names a stored object, digest, `RESTRICT`) | adapter-level only | New: `test_a_pin_is_a_digest_of_a_stored_object_for_a_stored_intent`, `test_one_intent_has_one_pin_and_neither_side_of_a_pin_can_be_deleted` | no |
-| BACC-08 | admission | tracker R03/B02; AGENTS.md lock order and atomic capacity | none | Skip: `test_bacc_r03_b02_concurrent_admission_of_one_intent_creates_exactly_one_queued_job` | **B-ADMIT** (lock order against the intent row is open) |
+| BACC-08 | admission | tracker R03/B02; AGENTS.md lock order and atomic capacity | none | See the update above | landed (#292) |
 | BACC-09 | admission | tracker R02; AGENTS.md FIFO head, capacity | Phase 2 allocation races cover allocation only | Skip: `test_bacc_r02_admission_of_competing_intents_never_exceeds_listing_capacity` | **B-ADMIT** |
-| BACC-10 | listing versions | interface 2.2.1 version contract D2 | none | Skip: `test_bacc_b02_admission_rechecks_listing_and_price_versions_under_the_listing_lock` | **D-LIST** (revision after 0023) and B-ADMIT |
-| BACC-11 | dispute | tracker R06/R07; AGENTS.md half-open 168h, one correction | schema only (0016) | Skip: `test_bacc_r06_r07_dispute_cutoff_race_and_one_effective_correction` | **B-DIS**, C-COMPARE |
+| BACC-10 | listing versions | interface 2.2.1 version contract D2 | BA-05b | `test_bacc_b02_the_version_recheck_waits_for_a_listing_writer_and_sees_its_change` in `test_escrow_admission_postgres.py` (fixture grant `workers (user_id)`, not production authority) | no |
+| BACC-11 | dispute | tracker R06/R07; AGENTS.md half-open 168h, one correction | schema only (0016) | See the update above | C-COMPARE for the real reader |
 | BACC-12 | settlement | tracker R05/B06; AGENTS.md one terminal, one release, one transfer | Phase 2 finalization covers terminal and release | Skip: `test_bacc_r05_b06_terminal_obligations_are_atomic_and_nothing_transfers_or_releases_twice` | **B-SETTLE**, C-ANCHOR |
 | BACC-13 | retention | tracker R08; DoD line 65 | purge tests cover 0015 purge only | Skip: `test_bacc_r08_retention_open_hold_and_restore_keep_lifetime_reputation` | **B-CLEAN** (also B-DIS, B-SETTLE, B-STORE acceptance) |
 | BACC-16 | all public tables | FIN-02 oracle; 0002/0015 posture; TV1 Q4/Q5 | per-revision tests only | New: `test_fin02_at_head_no_role_holds_truncate_trigger_references_or_an_unlisted_delete_and_public_holds_nothing` | no (per-column head matrix still open, Q4) |
@@ -123,4 +136,4 @@ Finding to test mapping:
 | R288-03 (G3 wording) | Section 6 Q2 and the status line. |
 | R288-04 (head-wide) | BACC-16 for the derivable part; the per-column matrix is Open under Q4. |
 
-Remaining skips and dependencies: BACC-08 to BACC-13 (B-ADMIT, D-LIST, B-DIS, C-COMPARE, B-SETTLE, C-ANCHOR, B-CLEAN), BACC-14 and BACC-15. Source and test landing does not make B-ACC accepted.
+Remaining skips and dependencies: BACC-08, BACC-09, BACC-11 to BACC-13 (B-ADMIT, D-LIST, B-DIS, C-COMPARE, B-SETTLE, C-ANCHOR, B-CLEAN), BACC-14 and BACC-15. Source and test landing does not make B-ACC accepted.

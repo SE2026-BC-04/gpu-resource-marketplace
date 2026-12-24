@@ -7,8 +7,8 @@ password, an attribute or a membership. Changing a password is a separate, expli
 
 The Worker key provisioning identity is a ``NOLOGIN`` group that holds the grants and one reserved login name. The
 bootstrap creates only the group: a login for it is a real operator credential, created under a separate deployment
-authorization. A login that exists is verified like any other. The retention purge and chain Indexer identities follow
-the same rule: the ``NOLOGIN`` group is created here, its reserved login never.
+authorization. A login that exists is verified like any other. The retention purge, chain Indexer and protected
+evidence reader identities follow the same rule: the ``NOLOGIN`` group is created here, its reserved login never.
 """
 
 import argparse
@@ -59,6 +59,8 @@ class RoleNames:
     relay_group: str = "gpm_relay_rw"
     relay_login: str = "gpm_relay_app"
     admission_owner: str = "gpm_admission_owner"
+    evidence_reader: str = "gpm_evidence_reader"
+    evidence_login: str = "gpm_evidence_app"
 
     def __post_init__(self) -> None:
         for name in (
@@ -69,6 +71,7 @@ class RoleNames:
             self.indexer_group, self.indexer_login,
             self.relay_group, self.relay_login,
             self.admission_owner,
+            self.evidence_reader, self.evidence_login,
         ):
             if not ROLE_NAME_PATTERN.fullmatch(name):
                 raise ValueError("role name must match ^[a-z][a-z0-9_]{0,62}$")
@@ -176,6 +179,10 @@ def _definitions(names: RoleNames) -> tuple[tuple[str, bool, set[str], set[str] 
         (names.relay_group, False, set(), {names.relay_login}),
         (names.relay_login, True, {names.relay_group}, set()),
         (names.admission_owner, False, set(), set()),
+        # The protected evidence reader (0031): the one reserved login is the only permitted member, and the group may be
+        # empty. Migration 0031 is stricter: its upgrade and its downgrade refuse any member.
+        (names.evidence_reader, False, set(), {names.evidence_login}),
+        (names.evidence_login, True, {names.evidence_reader}, set()),
     )
 
 
@@ -216,8 +223,8 @@ def bootstrap_roles(
 ) -> None:
     """Create missing roles, verify existing ones, optionally rotate login passwords.
 
-    The provisioning login, the purge login, the Indexer and Relayer logins and every recovery login are never created and no password of theirs is
-    changed here.
+    The provisioning, purge, Indexer, Relayer and evidence reader logins and every recovery login are never created and
+    no password of theirs is changed here.
     The three recovery roles are created as ``NOLOGIN`` groups without members.
 
     Raises ``RoleDriftError`` before changing anything when an existing role differs from the approved
@@ -232,7 +239,7 @@ def bootstrap_roles(
         secret = secrets.get(name)
         if _role_row(connection, name) is None:
             if login and secret is None:
-                continue  # the provisioning and purge logins: no credential is chosen here
+                continue  # a reserved login (provisioning, purge, evidence reader, ...): no credential is chosen here
             if login:
                 _execute_format(
                     connection,

@@ -3,6 +3,12 @@
 **Delivery:** B-CLEAN (`B03B`, `B06A`), owner TV2, L2. **Status:** draft, written and not verified until CI passes on the exact head. No migration, no grant, no route, no activation.
 **DDL/ACL:** PROPOSED only (section 5), needs a scoped G3 decision before any migration.
 
+**Update on #337 (2026-12-24).** `0028_dispute_authority` granted the Manager `SELECT (resolved_at)` on `disputes`, so sections 5.1 and 10 are done and need no G3.
+The marker writer and monitor now exist: `backend/src/gpu_marketplace/repositories/retention_markers.py`, tests in `test_retention_markers_postgres.py`. It
+raises the marker once, records WARNING and CRITICAL once each, closes the marker of a resolved Dispute and reports a contradiction without
+changing it. It uses existing grants only. **Not wired:** no Manager loop calls it; the sweep cadence and budget are TV1's
+(`PENDING_PARAMS`). Still blocked: storage cleanup, the DB and object restore, funded cleanup, audit and Inbox cleanup (section 11).
+
 ## 1. Sources read
 
 | Topic | Source |

@@ -95,8 +95,9 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         "0028_dispute_authority",
         "0029_provider_quarantine_guard",
         "0030_c_faucet_store",
+        "0031_dispute_evidence_version",
     )
-    assert script.get_heads() == ["0030_c_faucet_store"]
+    assert script.get_heads() == ["0031_dispute_evidence_version"]
     graph = readiness.load_rollout_graph(script)
     assert graph is not None
     dispute = script.get_revision("0016_dispute_schema").module.RUNTIME_GRANTS
@@ -115,6 +116,7 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
     authority = script.get_revision("0028_dispute_authority").module.RUNTIME_GRANTS
     quarantine = script.get_revision("0029_provider_quarantine_guard").module.RUNTIME_GRANTS
     faucet = script.get_revision("0030_c_faucet_store").module.RUNTIME_GRANTS
+    evidence = script.get_revision("0031_dispute_evidence_version").module.RUNTIME_GRANTS
     assert graph.descendants == {
         "0016_dispute_schema": dispute,
         "0017_admin_aggregate_grants": dispute + admin,
@@ -147,6 +149,8 @@ def test_the_probe_keeps_the_phase2_pin_and_accepts_only_the_approved_descendant
         + listing + provider + admission + settlement + authority + quarantine,
         "0030_c_faucet_store": dispute + admin + receipt + storage + chain_index + wallet + relay + intent
         + listing + provider + admission + settlement + authority + quarantine + faucet,
+        "0031_dispute_evidence_version": dispute + admin + receipt + storage + chain_index + wallet + relay + intent
+        + listing + provider + admission + settlement + authority + quarantine + faucet + evidence,
     }
     assert script.get_revision("0016_dispute_schema").down_revision == PHASE2_ROLLOUT_REVISION
 
@@ -235,7 +239,7 @@ def test_the_provider_registration_fingerprints_match_the_reviewed_migration() -
     ):
         assert re.search(rf"\${tag}\$(.*?)\${tag}\$", statement, re.DOTALL).group(1) == bodies[name]
     assert {guard[2] for guard in readiness.PROVIDER_GUARDS} == set(bodies)
-    assert provider.APPROVED_HEADS == ("0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard", "0030_c_faucet_store")
+    assert provider.APPROVED_HEADS == ("0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard", "0030_c_faucet_store", "0031_dispute_evidence_version")
 
 
 def test_the_dispute_authority_fingerprints_match_the_reviewed_migration() -> None:
@@ -275,7 +279,7 @@ def test_the_quarantine_guard_fingerprint_is_the_0025_body_with_the_one_added_co
     assert body.replace("\n                    AND a.quarantine_reason IS NULL", "") == provider.PROVIDER_BODY
     assert quarantine.RUNTIME_GRANTS == (("gpm_manager_rw", "SELECT", "chain_actions", ("quarantine_reason",)),)
     assert quarantine.down_revision == "0028_dispute_authority"
-    assert quarantine.APPROVED_HEADS == ("0029_provider_quarantine_guard", "0030_c_faucet_store")
+    assert quarantine.APPROVED_HEADS == ("0029_provider_quarantine_guard", "0030_c_faucet_store", "0031_dispute_evidence_version")
 
 
 def test_the_pinned_recovery_function_fingerprints_match_the_reviewed_migration() -> None:
@@ -498,7 +502,7 @@ def test_the_settlement_fingerprints_match_the_reviewed_migration() -> None:
     body = re.search(r"\$settle\$(.*?)\$settle\$", migration.FUNCTION_SQL, re.DOTALL).group(1)
     assert readiness.SETTLEMENT_BACKSTOP_FINGERPRINT == hashlib.sha256(body.encode("utf-8")).hexdigest()
     assert migration.down_revision == "0026_b_admit_admission"
-    assert migration.APPROVED_HEADS == (migration.revision, "0028_dispute_authority", "0029_provider_quarantine_guard", "0030_c_faucet_store")
+    assert migration.APPROVED_HEADS == (migration.revision, "0028_dispute_authority", "0029_provider_quarantine_guard", "0030_c_faucet_store", "0031_dispute_evidence_version")
     assert (readiness.SETTLEMENT_FUNCTION_NAME, readiness.SETTLEMENT_TRIGGER_NAME, readiness.SETTLEMENT_POLICY_NAME) == (
         migration.FUNCTION, migration.TRIGGER, migration.POLICY,
     )
@@ -517,3 +521,20 @@ def test_the_faucet_guard_fingerprints_match_the_reviewed_migration() -> None:
     for name, body in bodies.items():
         assert readiness.FAUCET_FINGERPRINTS[name] == hashlib.sha256(body.encode("utf-8")).hexdigest(), name
     assert {guard[2] for guard in readiness.FAUCET_GUARDS} == set(bodies)
+
+
+def test_the_evidence_guard_fingerprints_match_the_reviewed_migration() -> None:
+    migration = repository_script().get_revision("0031_dispute_evidence_version").module
+    bodies = {
+        "fn_simulation_references_evidence_guard": re.search(r"\$evref\$(.*?)\$evref\$", migration.FUNCTION_SQL[0], re.DOTALL).group(1),
+        "fn_signed_results_evidence_guard": re.search(r"\$evres\$(.*?)\$evres\$", migration.FUNCTION_SQL[1], re.DOTALL).group(1),
+    }
+
+    assert set(readiness.EVIDENCE_FINGERPRINTS) == set(bodies) == set(migration.FUNCTIONS)
+    for name, body in bodies.items():
+        assert readiness.EVIDENCE_FINGERPRINTS[name] == hashlib.sha256(body.encode("utf-8")).hexdigest(), name
+    assert {guard[2] for guard in readiness.EVIDENCE_GUARDS} == set(bodies)
+    assert {(guard[0], guard[1]) for guard in readiness.EVIDENCE_GUARDS} == set(migration.TRIGGERS)
+    assert readiness.EVIDENCE_REVISION == migration.revision
+    assert migration.APPROVED_HEADS == (migration.revision,)
+    assert readiness.APPROVED_DESCENDANT_REVISIONS[-1] == migration.revision

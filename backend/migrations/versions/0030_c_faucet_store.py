@@ -23,7 +23,7 @@ PROVIDER = "0025_provider_registrations"
 INDEXER = "0020_chain_index_schema"
 WALLET = "0021_wallet_binding_schema"
 LOCK_TIMEOUT = "10s"
-APPROVED_HEADS = (revision,)
+APPROVED_HEADS = (revision, "0031_dispute_evidence_version")
 API_GROUP = "gpm_api_rw"
 MANAGER_GROUP = "gpm_manager_rw"
 
