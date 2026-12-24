@@ -18,6 +18,7 @@ from test_rollout_readiness_postgres import Logins, logins, owner, probe, script
 
 REVISION = "0030_c_faucet_store"
 PARENT = "0029_provider_quarantine_guard"
+HEAD = "0031_dispute_evidence_version"
 
 
 @pytest.fixture
@@ -42,11 +43,11 @@ def test_revision_is_a_single_head_with_the_exact_0029_parent(script) -> None:  
     migration = script.get_revision(REVISION).module
     parent = script.get_revision(PARENT).module
 
-    assert script.get_heads() == [REVISION]
+    assert script.get_heads() == [HEAD]
     assert script.get_revision(REVISION).down_revision == PARENT
-    assert migration.APPROVED_HEADS == (REVISION,)
-    assert parent.APPROVED_HEADS == (PARENT, REVISION)
-    assert rollout_readiness.APPROVED_DESCENDANT_REVISIONS[-1] == REVISION
+    assert migration.APPROVED_HEADS == (REVISION, HEAD)
+    assert parent.APPROVED_HEADS == (PARENT, REVISION, HEAD)
+    assert rollout_readiness.APPROVED_DESCENDANT_REVISIONS[-2:] == (REVISION, HEAD)
 
 
 def test_upgrade_and_empty_downgrade_preserve_the_inherited_quarantine_grant(

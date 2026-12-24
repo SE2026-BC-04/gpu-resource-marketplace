@@ -18,10 +18,16 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 
-from dispute_pg_support import MANAGER_LOGIN, insert_open_dispute, seed_job
+from dispute_pg_support import MANAGER_LOGIN, insert_open_dispute
 from gpu_marketplace.disputes.policy import correction_delta
 from gpu_marketplace.jobs.reputation_policy import ReputationCategory as C
-from test_dispute_resolution_postgres import mismatch, resolver, snapshot  # noqa: F401
+from test_dispute_resolution_postgres import (  # noqa: F401 - the autouse fixture attests the evidence versions
+    _attested_from_the_database,
+    mismatch,
+    resolver,
+    seed_job,
+    snapshot,
+)
 from test_outbox_delivery_postgres import native  # noqa: F401 - fixture
 
 

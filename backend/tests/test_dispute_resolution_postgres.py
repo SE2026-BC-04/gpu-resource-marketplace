@@ -7,10 +7,12 @@ installs. Waiting is on observed lock state, never a sleep.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from dataclasses import dataclass, field
+from typing import ClassVar
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,23 +22,29 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from dispute_pg_support import (
+    API_LOGIN,
     MANAGER_LOGIN,
     Disputable,
     blocked_on_lock,
     hold_worker,
     insert_open_dispute,
     revoke_authority_grants,
-    seed_job,
+    seed_job as _seed_job,
     wait_for,
+    window_closed,
 )
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refusal, Refused
 from gpu_marketplace.disputes.comparison import COMPARISON_RULE_REVISION
 from gpu_marketplace.disputes.resolution_ports import EvidenceVersion, ProtectedVerdict, Resolution, ResolutionState
 from gpu_marketplace.jobs.reputation_policy import ReputationCategory as C
-from gpu_marketplace.disputes.policy import next_retry_due
+from gpu_marketplace.disputes.filing_ports import Filed, FilingRefused, FilingRequest
+from gpu_marketplace.disputes.policy import DISPUTE_WINDOW, FilingRefusal, next_retry_due
 from gpu_marketplace.jobs.cancel_ports import CommitOutcomeUnknown
+from gpu_marketplace.repositories.dispute_filing import PostgresDisputeFiling
 from gpu_marketplace.repositories.dispute_resolution import PostgresDisputeResolution
 from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
+from test_manager_phase3_chain_index_resource_adapter import _owned_resources, _shutdown
+from test_manager_threaded_unit_of_work import _bridge
 from test_outbox_delivery_postgres import native  # noqa: F401 - fixture
 
 
@@ -49,20 +57,36 @@ class FakeVerdicts:
     gate: threading.Event | None = None
     calls: int = 0
     other_subject: bool = False  # answer about a subject that was not asked for
+    rule_revision: str = COMPARISON_RULE_REVISION
+    stale_receipt: bool = False  # name a receipt version that is not the persisted one
+    source: ClassVar[Engine | None] = None  # the owner engine the evidence versions are attested from
+
+    def _attest(self, subject: DisputeSubject) -> EvidenceVersion:
+        assert self.source is not None
+        with self.source.connect() as c:
+            row = c.execute(
+                text(
+                    "SELECT r.evidence_version AS reference, s.evidence_version AS receipt FROM signed_results s "
+                    "JOIN simulation_references r ON r.job_id = s.job_id WHERE s.result_id = :r"
+                ),
+                {"r": subject.result_id},
+            ).one_or_none()
+        if row is None:
+            return EvidenceVersion(uuid4(), uuid4())
+        return EvidenceVersion(row.reference, uuid4() if self.stale_receipt else row.receipt)
 
     def verdict(self, subject: DisputeSubject) -> ProtectedVerdict | Refused:
         self.calls += 1
         if self.other_subject:
             subject = DisputeSubject(uuid4(), uuid4(), uuid4())
+        evidence = self._attest(subject)  # taken before the gate: a test changes the evidence while it is held
         self.entered.set()
         if self.gate is not None:
             assert self.gate.wait(30), "the test never released the verdict"
         if self.refuse is not None:
             return Refused(subject, self.refuse)
         assert self.comparison is not None
-        return ProtectedVerdict(
-            subject, self.comparison, self.expected, EvidenceVersion(uuid4()), COMPARISON_RULE_REVISION
-        )
+        return ProtectedVerdict(subject, self.comparison, self.expected, evidence, self.rule_revision)
 
 
 def mismatch(expected: C) -> FakeVerdicts:
@@ -77,10 +101,80 @@ def owner(migrated_database_with_teardown: Engine) -> Engine:
     return migrated_database_with_teardown
 
 
+@pytest.fixture(autouse=True)
+def _attested_from_the_database(owner: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(FakeVerdicts, "source", owner)
+
+
+def seed_job(engine: Engine, **options) -> Disputable:  # type: ignore[no-untyped-def]
+    """The shared seed plus the simulation reference of a Job with a receipt, so it has an evidence pair."""
+    seeded = _seed_job(engine, **options)
+    if seeded.result_id is not None:
+        with engine.begin() as c:
+            c.execute(
+                text(
+                    "INSERT INTO simulation_references (job_id, seed_value, algorithm_version, expected_outcome, "
+                    "expected_digest) VALUES (:j, 7, 'v1', 'SUCCESS', :d)"
+                ),
+                {"j": seeded.job_id, "d": "sha256:" + "0" * 64},
+            )
+    return seeded
+
+
+def assume_ready(_report) -> None:  # type: ignore[no-untyped-def]
+    """Stands in for the readiness inspection; the real one is in ``test_dispute_evidence_readiness_postgres.py``."""
+
+
 def resolver(native, verdicts: FakeVerdicts) -> PostgresDisputeResolution:  # noqa: F811
     return PostgresDisputeResolution(
-        native(MANAGER_LOGIN), verdicts, lock_timeout_ms=10_000, statement_timeout_ms=15_000
+        native(MANAGER_LOGIN), verdicts, lock_timeout_ms=10_000, statement_timeout_ms=15_000, readiness=assume_ready
     )
+
+
+def resolve_as_manager(native, verdicts: FakeVerdicts, dispute_id: UUID, sessions=None) -> Resolution:  # noqa: F811
+    """The real resolver over per-UoW Manager admission, as one owned logical operation."""
+
+    async def run() -> Resolution:
+        resources, admission, executors = _owned_resources(lambda _completion: None)
+        try:
+            resolution = PostgresDisputeResolution(
+                sessions or native(MANAGER_LOGIN),
+                verdicts,
+                lock_timeout_ms=10_000,
+                statement_timeout_ms=15_000,
+                readiness=assume_ready,
+                wrap_unit_of_work=lambda unit: _bridge(resources, unit),
+            )
+            return await resources.run_threaded_operation(
+                ("dispute", dispute_id), lambda _operation: resolution.resolve(dispute_id)
+            )
+        finally:
+            await _shutdown(admission, executors)
+
+    return asyncio.run(run())
+
+
+def test_match_resolves_through_per_uow_manager_admission(owner: Engine, native) -> None:  # noqa: F811
+    seeded = seed_job(owner)
+    dispute_id = UUID(insert_open_dispute(owner, seeded, marker=True))
+    assert resolve_as_manager(native, MATCH_REJECTING(), dispute_id) == Resolution(
+        ResolutionState.RESOLVED, dispute_id, decision="REJECTED"
+    )
+
+
+@pytest.mark.parametrize("durable", [True, False], ids=["committed", "lost"])
+def test_an_unknown_commit_through_admission_is_reconciled_by_a_new_resolve(
+    owner: Engine, native, durable: bool  # noqa: F811
+) -> None:
+    seeded = seed_job(owner)
+    dispute_id = UUID(insert_open_dispute(owner, seeded, marker=True))
+    with pytest.raises(CommitOutcomeUnknown):
+        resolve_as_manager(
+            native, MATCH_REJECTING(), dispute_id, _losing_the_ack(native(MANAGER_LOGIN), durable=durable)
+        )
+    again = resolve_as_manager(native, MATCH_REJECTING(), dispute_id)  # reads first: never a blind second write
+    assert again.state is (ResolutionState.ALREADY_RESOLVED if durable else ResolutionState.RESOLVED)
+    assert again.decision == "REJECTED"
 
 
 def snapshot(owner: Engine, seeded: Disputable) -> dict[str, object]:
@@ -221,6 +315,25 @@ def test_refused_verdict_leaves_open_and_schedules_the_retry(owner: Engine, nati
     )
 
 
+def test_a_verdict_of_another_rule_revision_is_a_refusal_and_corrects_nothing(owner: Engine, native) -> None:  # noqa: F811
+    seeded = seed_job(owner)
+    dispute_id = insert_open_dispute(owner, seeded)
+    before = snapshot(owner, seeded)
+    verdicts = FakeVerdicts(Comparison.MISMATCH, C.WORKER_FAULT, rule_revision="c04a-2")
+    adapter = resolver(native, verdicts)
+
+    assert adapter.resolve(UUID(dispute_id)) == Resolution(ResolutionState.RETRY_SCHEDULED, UUID(dispute_id))
+
+    state = retry_state(owner, dispute_id)
+    assert (state.status, state.resolution_attempts, state.in_window) == ("OPEN", 1, True)
+    after = snapshot(owner, seeded)
+    assert (after["contribution"], after["aggregate"], after["receipt"]) == (
+        before["contribution"],
+        before["aggregate"],
+        before["receipt"],
+    )
+
+
 def test_retry_schedule_equals_the_pure_grid_and_does_not_slide(owner: Engine, native) -> None:  # noqa: F811
     """R291-02 alignment with PR #287: the next due instant is the previous due instant plus whole 900 second steps."""
     seeded = seed_job(owner)
@@ -260,6 +373,7 @@ def test_an_unknown_commit_of_the_retry_schedule_is_reconciled_without_a_second_
         FakeVerdicts(refuse=Refusal.REFERENCE_UNAVAILABLE),
         lock_timeout_ms=10_000,
         statement_timeout_ms=15_000,
+        readiness=assume_ready,
     )
     with pytest.raises(CommitOutcomeUnknown):
         losing.resolve(UUID(dispute_id))
@@ -555,7 +669,7 @@ def test_an_unavailable_provider_creates_no_resolution_or_correction(owner: Engi
     before = snapshot(owner, seeded)
     with pytest.raises(RuntimeError):
         PostgresDisputeResolution(
-            native(MANAGER_LOGIN), Down(), lock_timeout_ms=10_000, statement_timeout_ms=15_000
+            native(MANAGER_LOGIN), Down(), lock_timeout_ms=10_000, statement_timeout_ms=15_000, readiness=assume_ready
         ).resolve(UUID(dispute_id))
     assert snapshot(owner, seeded) == before
 
@@ -570,3 +684,163 @@ def test_without_the_dispute_grants_the_resolver_fails_closed(
     with pytest.raises(DependencyUnavailable):
         adapter.resolve(UUID(dispute_id))
     assert snapshot(migrated_database_with_teardown, seeded)["dispute"][:2] == ("OPEN", None)  # type: ignore[index]
+
+
+_REVERSION = "UPDATE simulation_references SET job_id = job_id WHERE job_id = :j"
+_DELETION = "DELETE FROM simulation_references WHERE job_id = :j"
+_REPLACEMENT = (
+    "WITH gone AS (DELETE FROM simulation_references WHERE job_id = :j RETURNING *) "
+    "INSERT INTO simulation_references (job_id, seed_value, algorithm_version, expected_outcome, expected_digest) "
+    "SELECT job_id, seed_value, algorithm_version, expected_outcome, expected_digest FROM gone"
+)
+
+
+def assert_stale_verdict_wrote_nothing(owner: Engine, dispute_id: str, seeded: Disputable, before: dict) -> None:
+    after = snapshot(owner, seeded)
+    assert after["dispute"][:3] == ("OPEN", None, False)  # type: ignore[index]
+    assert (after["contribution"], after["aggregate"], after["receipt"]) == (
+        before["contribution"],
+        before["aggregate"],
+        before["receipt"],
+    )
+    scheduled = retry_state(owner, dispute_id)
+    assert (scheduled.resolution_attempts, scheduled.next_retry_at is not None) == (1, True)
+
+
+@pytest.mark.parametrize("comparison", ["match", "mismatch"])
+@pytest.mark.parametrize("change", [_REVERSION, _DELETION, _REPLACEMENT], ids=["reversion", "deletion", "replacement"])
+def test_evidence_changed_after_the_verdict_and_before_the_locks_discards_the_verdict(
+    owner: Engine, native, change: str, comparison: str  # noqa: F811
+) -> None:
+    seeded = seed_job(owner)
+    dispute_id = insert_open_dispute(owner, seeded)
+    before = snapshot(owner, seeded)
+    verdicts = FakeVerdicts(Comparison.MATCH) if comparison == "match" else mismatch(C.WORKER_FAULT)
+    verdicts.gate = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(resolver(native, verdicts).resolve, UUID(dispute_id))
+        assert verdicts.entered.wait(30)
+        with owner.begin() as c:
+            c.execute(text(change), {"j": seeded.job_id})
+        verdicts.gate.set()
+        outcome = running.result(30)
+    assert outcome == Resolution(ResolutionState.RETRY_SCHEDULED, UUID(dispute_id))
+    assert_stale_verdict_wrote_nothing(owner, dispute_id, seeded, before)
+
+
+@pytest.mark.parametrize("change", [_REVERSION, _DELETION], ids=["reversion", "deletion"])
+def test_the_resolver_waits_for_an_uncommitted_evidence_writer_and_then_sees_its_change(
+    owner: Engine, native, change: str  # noqa: F811
+) -> None:
+    seeded = seed_job(owner)
+    dispute_id = insert_open_dispute(owner, seeded)
+    before = snapshot(owner, seeded)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with owner.begin() as writer:
+            writer.execute(text(change), {"j": seeded.job_id})  # the row trigger holds the fence to the COMMIT
+            running = pool.submit(resolver(native, mismatch(C.WORKER_FAULT)).resolve, UUID(dispute_id))
+            wait_for(lambda: blocked_on_lock(owner, MANAGER_LOGIN, "advisory"), what="the resolver at the fence")
+            assert not running.done()
+        outcome = running.result(30)
+    assert outcome == Resolution(ResolutionState.RETRY_SCHEDULED, UUID(dispute_id))
+    assert_stale_verdict_wrote_nothing(owner, dispute_id, seeded, before)
+
+
+def test_a_verdict_of_another_receipt_version_is_stale(owner: Engine, native) -> None:  # noqa: F811
+    seeded = seed_job(owner)
+    dispute_id = insert_open_dispute(owner, seeded)
+    before = snapshot(owner, seeded)
+    verdicts = mismatch(C.WORKER_FAULT)
+    verdicts.stale_receipt = True
+    assert resolver(native, verdicts).resolve(UUID(dispute_id)).state is ResolutionState.RETRY_SCHEDULED
+    assert_stale_verdict_wrote_nothing(owner, dispute_id, seeded, before)
+
+
+def test_rows_restored_with_their_old_versions_cannot_reuse_a_verdict_after_the_restore_runbook(
+    owner: Engine, native  # noqa: F811
+) -> None:
+    """B-DIS 0031 restore runbook (D3, packet test 11): a restore keeps the old versions, the re-versioning ends them."""
+    seeded = seed_job(owner)
+    dispute_id = insert_open_dispute(owner, seeded)
+    before = snapshot(owner, seeded)
+    verdicts = mismatch(C.WORKER_FAULT)
+    verdicts.gate = threading.Event()
+    pair = text(
+        "SELECT r.evidence_version, s.evidence_version FROM simulation_references r "
+        "JOIN signed_results s ON s.job_id = r.job_id WHERE r.job_id = :j"
+    )
+
+    def current() -> tuple:
+        with owner.connect() as c:
+            return tuple(c.execute(pair, {"j": seeded.job_id}).one())
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(resolver(native, verdicts).resolve, UUID(dispute_id))
+        assert verdicts.entered.wait(30)
+        captured = current()
+        with owner.begin() as c:  # a restore: triggers are off, so the old versions come back with the rows
+            c.execute(text("SET LOCAL session_replication_role = replica"))
+            for table in ("simulation_references", "signed_results"):
+                c.execute(
+                    text(f"CREATE TEMP TABLE restored_{table} ON COMMIT DROP AS SELECT * FROM {table} WHERE job_id = :j"),
+                    {"j": seeded.job_id},
+                )
+                c.execute(text(f"DELETE FROM {table} WHERE job_id = :j"), {"j": seeded.job_id})
+                c.execute(text(f"INSERT INTO {table} SELECT * FROM restored_{table}"))
+        assert current() == captured  # the restore alone would leave the old verdict valid
+        with owner.begin() as c:  # runbook step 4: lock the Job row, then re-version the reference
+            c.execute(text("SELECT 1 FROM jobs WHERE id = :j FOR UPDATE"), {"j": seeded.job_id})
+            c.execute(text(_REVERSION), {"j": seeded.job_id})
+        restored = current()
+        assert restored[0] != captured[0] and restored[1] == captured[1]
+        verdicts.gate.set()
+        outcome = running.result(30)
+
+    assert outcome == Resolution(ResolutionState.RETRY_SCHEDULED, UUID(dispute_id))
+    assert_stale_verdict_wrote_nothing(owner, dispute_id, seeded, before)
+
+
+def test_bacc_r06_r07_a_filing_and_the_resolution_race_across_the_cutoff_and_correct_once(
+    owner: Engine, native  # noqa: F811
+) -> None:
+    """B-ACC R06/R07: a lawful Dispute, then its resolution and a second filing wait on one Job lock while 168h pass."""
+    seeded = seed_job(owner, terminal_age=DISPUTE_WINDOW - timedelta(seconds=6))
+    filing = PostgresDisputeFiling(native(API_LOGIN), lock_timeout_ms=10_000, statement_timeout_ms=15_000)
+    request = FilingRequest(requester_id=UUID(seeded.client_id), job_id=UUID(seeded.job_id), reason="wrong outcome")
+    opened = filing.file(request)
+    assert isinstance(opened, Filed)
+    adapter = resolver(native, mismatch(C.WORKER_FAULT))
+
+    holder = owner.connect()
+    try:
+        holder.exec_driver_sql("BEGIN")
+        holder.execute(text("SELECT id FROM jobs WHERE id = :j FOR UPDATE"), {"j": seeded.job_id})
+        with ThreadPoolExecutor(2) as pool:
+            resolving = pool.submit(adapter.resolve, opened.dispute_id)
+            wait_for(lambda: blocked_on_lock(owner, MANAGER_LOGIN), what="the resolution to wait")
+            again = pool.submit(filing.file, request)
+            wait_for(lambda: blocked_on_lock(owner, API_LOGIN), what="the second filing to wait")
+            wait_for(lambda: window_closed(owner, seeded.job_id), what="the window to close")
+            holder.rollback()
+            resolved, second = resolving.result(30), again.result(30)
+    finally:
+        holder.close()
+
+    # Filed inside the window, resolved after it: the cutoff bounds filing, never adjudication.
+    assert (resolved.state, resolved.decision, resolved.correction_applied) == (ResolutionState.RESOLVED, "UPHELD", True)
+    assert second in (FilingRefused(FilingRefusal.ALREADY_FILED), FilingRefused(FilingRefusal.WINDOW_CLOSED))
+    assert adapter.resolve(opened.dispute_id).state is ResolutionState.ALREADY_RESOLVED
+    with owner.connect() as c:
+        row = c.execute(
+            text(
+                "SELECT (SELECT count(*) FROM disputes WHERE job_id = :j) AS disputes, effective_category,"
+                " correction_version, corrected_by_dispute_id FROM job_reputation_contributions WHERE job_id = :j"
+            ),
+            {"j": seeded.job_id},
+        ).one()
+        totals = c.execute(
+            text("SELECT successful_jobs, worker_fault_jobs FROM worker_reputation_aggregates WHERE worker_id = :w"),
+            {"w": seeded.worker_id},
+        ).one()
+    assert tuple(row) == (1, "WORKER_FAULT", 1, opened.dispute_id)
+    assert tuple(totals) == (0, 1)

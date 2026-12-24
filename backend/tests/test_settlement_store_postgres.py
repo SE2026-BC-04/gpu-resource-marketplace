@@ -14,6 +14,7 @@ import hashlib
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from itertools import count
 from uuid import UUID, uuid4
@@ -39,8 +40,10 @@ from gpu_marketplace.settlement.ports import (
     SettleOutcome,
     SettlementStoreUnavailable,
 )
-from phase2_pg_support import seed_phase1
+from dispute_pg_support import blocked_on_lock, wait_for
+from phase2_pg_support import Phase1Seed, insert_attempt, insert_inbox, insert_signed, seed_phase1
 from test_admin_aggregate_grants_postgres import API_LOGIN
+from test_schema_constraints import new_id as new_uuid
 from test_rollout_readiness_postgres import MANAGER_LOGIN, Logins, logins, owner  # noqa: F401
 
 PARENT = "0026_b_admit_admission"
@@ -128,6 +131,55 @@ def h(number: int) -> bytes:
 class World:
     def __init__(self, intent_id: UUID, worker_id: UUID | None, job_id: UUID | None, stream: DeploymentKey, escrow: bytes):
         self.intent_id, self.worker_id, self.job_id, self.stream, self.escrow = intent_id, worker_id, job_id, stream, escrow
+        self.seed: Phase1Seed | None = None  # the Phase 1 rows of an admitted world
+        self.result_id: str | None = None  # the accepted receipt, when the world has one
+        self.dispute_id: UUID | None = None  # the Dispute row, when the world has one
+
+
+def add_receipt(connection: Connection, seed: Phase1Seed) -> str:
+    """DISPOSABLE FIXTURE: an accepted receipt of the Job. Triggers are skipped for the seed only, because an accepted
+    receipt needs a settlement closure that this seed does not model (the same stand-in ``dispute_pg_support`` uses)."""
+    connection.execute(text("SET LOCAL session_replication_role = replica"))
+    attempt = insert_attempt(connection, seed.job_id)
+    result = new_uuid()
+    insert_inbox(connection, seed.job_id, attempt, result=result)
+    insert_signed(connection, seed, attempt, result=result)
+    return result
+
+
+def insert_dispute(connection: Connection, one: World, *, state: str = "OPEN", decision: str | None = None) -> UUID:
+    """DISPOSABLE FIXTURE: the Dispute row TX-OPEN-DISPUTE would write. The 0028 guards are skipped here because the
+    seeded Job is outside its filing window; the lock order of the real adapters is exercised by the race tests."""
+    connection.execute(text("SET LOCAL session_replication_role = replica"))
+    seed = one.seed
+    return connection.execute(
+        text(
+            "INSERT INTO disputes (job_id, signed_result_id, client_id, reason, status, decision, resolved_at)"
+            " VALUES (:j, :r, :c, 'wrong', :s, :d, CASE WHEN CAST(:resolved AS boolean) THEN clock_timestamp() END)"
+            " RETURNING id"
+        ),
+        {"j": seed.job_id, "r": one.result_id, "c": seed.client_id, "s": state, "d": decision, "resolved": state == "RESOLVED"},
+    ).scalar_one()
+
+
+def resolve_dispute(
+    connection: Connection, one: World, decision: str, corrected_to: str | None = None, *, by_other: bool = False
+) -> None:
+    """DISPOSABLE FIXTURE for what TX-RESOLVE-DISPUTE commits: the resolution and, once, the corrected contribution.
+    ``by_other`` records another Dispute as the corrector, which the policy must refuse (R290-04)."""
+    connection.execute(text("SET LOCAL session_replication_role = replica"))
+    connection.execute(
+        text("UPDATE disputes SET status = 'RESOLVED', decision = :d, resolved_at = clock_timestamp() WHERE id = :i"),
+        {"d": decision, "i": one.dispute_id},
+    )
+    if corrected_to is not None:
+        connection.execute(
+            text(
+                "UPDATE job_reputation_contributions SET effective_category = :e, correction_version = 1,"
+                " corrected_by_dispute_id = :by, updated_at = now() WHERE job_id = :j"
+            ),
+            {"e": corrected_to, "by": uuid4() if by_other else one.dispute_id, "j": one.job_id},
+        )
 
 
 def event_tx(stream: DeploymentKey, number: int) -> bytes:
@@ -227,9 +279,15 @@ def world(
     indexed: bool = True,
     decided_offset: int = 0,
     bind: str = "SUCCEEDED",
+    receipt: bool = False,
+    dispute: bool = False,
 ) -> World:
-    """``bind``: SUCCEEDED, PENDING, NONE, WRONG_DIGEST (finalized, other digest) or WRONG_EVENT (other event)."""
+    """``bind``: SUCCEEDED, PENDING, NONE, WRONG_DIGEST (finalized, other digest) or WRONG_EVENT (other event).
+
+    ``receipt`` adds an accepted receipt of the Job, ``dispute`` also an OPEN Dispute on it (both need an admitted Job
+    with a contribution)."""
     number = next(NUMBERS)
+    seed = None
     stream = DeploymentKey(31337, b"\x22" * 20, number.to_bytes(32, "big"))
     escrow = (b"\x30" + number.to_bytes(31, "big"))
     intent_id = uuid4()
@@ -317,7 +375,15 @@ def world(
                     "obligation": intent_id,
                 },
             )
-    return World(intent_id, worker_id, job_id, stream, escrow)
+    built = World(intent_id, worker_id, job_id, stream, escrow)
+    built.seed = seed
+    if receipt or dispute:
+        assert seed is not None, "a receipt needs an admitted Job"
+        with database.begin() as connection:
+            built.result_id = add_receipt(connection, seed)
+            if dispute:
+                built.dispute_id = insert_dispute(connection, built)
+    return built
 
 
 def actions(database: Engine) -> list:
@@ -896,3 +962,119 @@ def test_bset_n_38_closeout_06_a_bind_closed_for_another_deployment_or_intent_is
         connection.execute(text("ALTER TABLE chain_actions ENABLE TRIGGER USER"))
     assert refused(manager_engine, one, 1) == "trg_chain_actions_settle_backstop"
     direct(manager_engine, other, 1)  # the unrelated world is untouched and lawful
+
+
+# --- disputes: the correction a decision uses, and the lock order against filing and resolution --------------------
+
+
+def decide(store: PostgresSettlementStore, one: World):  # noqa: ANN201
+    return store.decide(intent_id=one.intent_id, proposed_action_id=new_id())
+
+
+@pytest.mark.parametrize(
+    ("decision", "corrected_to", "settle"),
+    [
+        ("UPHELD", "WORKER_FAULT", Decision.REFUND),  # the Worker was at fault: the corrected category refunds
+        ("UPHELD", "NONE", Decision.REFUND),
+        ("UPHELD", "SUCCESS", Decision.PAY),  # UPHELD with a zero net delta still pays
+        ("REJECTED", None, Decision.PAY),  # the receipt stands
+    ],
+    ids=("upheld-worker-fault", "upheld-none", "upheld-zero-net", "rejected"),
+)
+def test_bset_n_06_an_open_dispute_holds_and_its_resolution_releases_with_the_corrected_category(  # noqa: ANN001
+    database, store, decision, corrected_to, settle
+) -> None:
+    one = world(database, dispute=True)
+    held = decide(store, one)
+    assert (held.outcome, held.hold) == (SettleOutcome.HELD, HoldReason.DISPUTE_OPEN)
+    assert actions(database) == []
+    assert [o.intent_id for o in store.find_undecided(limit=10)] == [one.intent_id]  # still discoverable while held
+    with database.begin() as connection:
+        resolve_dispute(connection, one, decision, corrected_to)
+    released = decide(store, one)
+    assert released.outcome is SettleOutcome.ENQUEUED and released.settlement.decision is settle
+    assert decide(store, one).outcome is SettleOutcome.ALREADY_DECIDED  # used once
+    assert actions(database) == [("SETTLE", int(settle), one.intent_id)]
+
+
+@pytest.mark.parametrize(
+    ("decision", "corrected_to", "by_other"),
+    [
+        ("UPHELD", "WORKER_FAULT", True),  # corrected by a Dispute that is not this Job's
+        ("UPHELD", None, False),  # resolved UPHELD, but the contribution was never corrected
+        ("REJECTED", "WORKER_FAULT", False),  # REJECTED must leave the contribution as the receipt made it
+    ],
+    ids=("other-dispute", "upheld-uncorrected", "rejected-corrected"),
+)
+def test_bset_n_06_r290_04_a_wrong_correction_provenance_is_refused_and_writes_nothing(  # noqa: ANN001
+    database, store, decision, corrected_to, by_other
+) -> None:
+    one = world(database, dispute=True)
+    with database.begin() as connection:
+        resolve_dispute(connection, one, decision, corrected_to, by_other=by_other)
+    assert decide(store, one).outcome is SettleOutcome.CONFLICT
+    assert actions(database) == []
+    assert [o.intent_id for o in store.find_undecided(limit=10)] == [one.intent_id]
+
+
+def take_domain_locks(connection: Connection, one: World, *, job: bool = True) -> None:
+    """What TX-OPEN-DISPUTE and TX-RESOLVE-DISPUTE take, in their order: the Listing, then the Job. DISPOSABLE
+    FIXTURE: the real adapters need other logins; this takes the same rows in the same order as owner."""
+    connection.execute(
+        text("SELECT id FROM gpu_listings WHERE id = (SELECT listing_id FROM jobs WHERE id = :j) FOR UPDATE"),
+        {"j": one.job_id},
+    )
+    if job:
+        connection.execute(text("SELECT id FROM jobs WHERE id = :j FOR UPDATE"), {"j": one.job_id})
+
+
+def decide_in_background(pool: ThreadPoolExecutor, store: PostgresSettlementStore, one: World):  # noqa: ANN201
+    return pool.submit(store.decide, intent_id=one.intent_id, proposed_action_id=new_id())
+
+
+def test_bset_n_01_a_filing_that_holds_the_domain_locks_first_holds_the_decision(database, store) -> None:  # noqa: ANN001
+    """Filing commits first: the decision queues behind the Listing lock, takes no Job lock while it waits, and then
+    reads the committed OPEN Dispute."""
+    one = world(database, receipt=True)
+    with ThreadPoolExecutor(1) as pool:
+        with database.begin() as filing:
+            take_domain_locks(filing, one, job=False)
+            deciding = decide_in_background(pool, store, one)
+            wait_for(lambda: blocked_on_lock(database, MANAGER_LOGIN), what="the decision to wait for the Listing lock")
+            # Listing before Job: a decision that waits on the Listing holds no Job lock yet, so the filing can take it.
+            filing.execute(text("SET LOCAL lock_timeout = '1s'"))
+            filing.execute(text("SELECT id FROM jobs WHERE id = :j FOR UPDATE NOWAIT"), {"j": one.job_id})
+            one.dispute_id = insert_dispute(filing, one)
+            assert actions(database) == []
+        result = deciding.result(30)
+    assert (result.outcome, result.hold) == (SettleOutcome.HELD, HoldReason.DISPUTE_OPEN)
+    assert actions(database) == []
+
+
+def test_bset_n_01_a_resolution_that_holds_the_domain_locks_first_is_never_decided_around(database, store) -> None:  # noqa: ANN001
+    """Resolution commits first: the decision queues, then uses the corrected category and not the stale receipt one."""
+    one = world(database, dispute=True)
+    with ThreadPoolExecutor(1) as pool:
+        with database.begin() as resolving:
+            take_domain_locks(resolving, one)
+            deciding = decide_in_background(pool, store, one)
+            wait_for(lambda: blocked_on_lock(database, MANAGER_LOGIN), what="the decision to wait for the Listing lock")
+            resolve_dispute(resolving, one, "UPHELD", "WORKER_FAULT")
+            assert actions(database) == []
+        result = deciding.result(30)
+    assert result.outcome is SettleOutcome.ENQUEUED and result.settlement.decision is Decision.REFUND  # not PAY
+    assert actions(database) == [("SETTLE", int(Decision.REFUND), one.intent_id)]
+
+
+def test_bset_n_01_a_decision_committed_first_is_not_reversed_by_a_later_filing(database, store) -> None:  # noqa: ANN001
+    """Decision commits first: the filing then finds the locks free, and the stored decision stands."""
+    one = world(database, receipt=True)
+    assert decide(store, one).outcome is SettleOutcome.ENQUEUED
+    with database.begin() as filing:
+        filing.execute(text("SET LOCAL lock_timeout = '1s'"))  # the decision holds nothing after it commits
+        take_domain_locks(filing, one)
+        one.dispute_id = insert_dispute(filing, one)
+    replay = decide(store, one)
+    assert replay.outcome is SettleOutcome.ALREADY_DECIDED and replay.settlement.decision is Decision.PAY
+    assert actions(database) == [("SETTLE", int(Decision.PAY), one.intent_id)]
+

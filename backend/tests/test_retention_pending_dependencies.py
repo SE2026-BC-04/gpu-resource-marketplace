@@ -10,9 +10,9 @@ import pytest
 
 PENDING = (
     (
-        "retention_marker_writer_and_monitor",
-        "Needs a Manager read of OPEN Disputes of expired Jobs: gpm_manager_rw has no SELECT on disputes "
-        "(0016 grants, TV2_B_DIS_SCHEMA.md 'Runtime privileges'). DDL/ACL proposal needs G3: TV2_B_CLEAN_RETENTION.md.",
+        "retention_marker_sweep",
+        "The writer and monitor exist (repositories/retention_markers.py, tested in test_retention_markers_postgres.py). "
+        "Not wired: no Manager loop calls them, and the cadence and budget are TV1's (PENDING_PARAMS).",
     ),
     (
         "funded_cleanup_obligations",
@@ -27,11 +27,13 @@ PENDING = (
     ),
     (
         "post_resolution_cleanup_within_3600s",
-        "Needs B-DIS TX-RESOLVE-DISPUTE (resolution transaction, resolved_at writer) which is not on main.",
+        "TX-RESOLVE-DISPUTE writes resolved_at and closes an existing marker. Not written: the B-CLEAN driver that "
+        "cleans within 3600 seconds, and no Manager loop calls the resolver yet.",
     ),
     (
         "settlement_obligation_hold",
-        "Needs B-SETTLE obligations (anchor/settlement), not on main; only the Phase 2 settlement fence is checked.",
+        "0027_settlement_obligation has landed. Not written: a retention hold for an unfinished settlement or anchor "
+        "obligation; only the Phase 2 settlement fence is checked, and the anchor obligation tables do not exist.",
     ),
     (
         "storage_cleanup_and_db_s3_restore",

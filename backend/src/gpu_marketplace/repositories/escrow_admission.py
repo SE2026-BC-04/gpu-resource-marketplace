@@ -2,8 +2,10 @@
 
 ``DEC-P3-BADMIT-PREPARATION-01`` and the capability decision of TV1 on #292 are the contract. The boundary is two
 ``SECURITY DEFINER`` functions of the G3 candidate (``TV2_B_ADMIT_G3_CANDIDATE.md`` section 4.4, exact text in
-``backend/tests/b_admit_candidate_sql.py``). No migration contains them, so against a database without them both adapters
-fail with ``IntentStoreUnavailable`` and write nothing.
+``common/admission_capability.py``; ``backend/tests/b_admit_candidate_sql.py`` holds only the deployment and G4 parameters
+of the tests). Migration
+``0026_b_admit_admission`` installs them with the pin, freshness, cutover and abort parameters inert; against a database
+below that revision both adapters fail with ``IntentStoreUnavailable`` and write nothing.
 
 * ``PostgresIntentAdmission`` (the API unit of work) calls ``fn_admit_intent``. The function takes the canonical locks,
   re-reads every fact after the last wait and writes the Job, the reference, the ``JOB_SUBMIT`` audit event and the

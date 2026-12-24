@@ -15,7 +15,7 @@ from types import TracebackType
 from typing import Any, Generic, TypeVar
 from uuid import UUID
 
-from sqlalchemy import func, insert, select, text, tuple_, update
+from sqlalchemy import func, insert, literal_column, select, text, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -83,6 +83,13 @@ VERSIONS_OR_PRE_0024 = text(
     "(NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = 'public.gpu_listings'::pg_catalog.regclass"
     " AND attname = 'listing_version' AND NOT attisdropped) OR " + _VERSIONS_EXACT + ")"
 )
+# How many of the three 0024 columns exist: none is the supported pre-0024 schema, all three is 0024 or later, anything
+# between is a drifted schema and is refused. One statement per UoW.
+FUNDED_COLUMN_COUNT = text(
+    "SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = 'public.gpu_listings'::pg_catalog.regclass"
+    " AND attname IN ('price_per_gpu_second_base_units', 'listing_version', 'price_version')"
+    " AND attnum > 0 AND NOT attisdropped"
+)
 MAX_VERSION = 2**63 - 1
 
 
@@ -110,7 +117,13 @@ class PostgresListingUnitOfWork(Generic[W, L]):
         worker_record: Callable[..., W],
         listing_record: Callable[..., L],
         unavailable_error: Callable[[], Exception],
+        funded_projection: bool = False,
     ) -> None:
+        # Opt-in display projection (D-CATALOG): with the flag on, every Listing record is built with the three keyword
+        # arguments ``price_per_gpu_second_base_units``, ``listing_version`` and ``price_version`` as well. Off (the
+        # default) is byte-for-byte the previous behaviour and reads no 0024 column.
+        self._funded_projection = funded_projection
+        self._version_columns: bool | None = None
         self._sessions = sessions
         self._worker_record = worker_record
         self._listing_record = listing_record
@@ -284,9 +297,30 @@ class PostgresListingRepository(Generic[W, L]):
     def __init__(self, uow: PostgresListingUnitOfWork[W, L]) -> None:
         self._uow = uow
 
-    @staticmethod
-    def _select() -> Any:
+    def _funded_columns(self) -> bool:
+        """Funded projection on and all three 0024 columns present. One catalog statement per UoW, never per item."""
+        if not self._uow._funded_projection:
+            return False
+        if self._uow._version_columns is None:
+            present = self._uow._execute(FUNDED_COLUMN_COUNT).scalar_one()
+            if present not in (0, 3):  # a partly migrated or drifted schema is never read as pre-0024 or as funded
+                self._uow._fail()
+            self._uow._version_columns = present == 3
+        return self._uow._version_columns
+
+    def _select(self) -> Any:
         # Public-safe columns only; no ORM identity-map or lazy loading.
+        funded = (
+            (
+                GpuListing.price_per_gpu_second_base_units,
+                GpuListing.listing_version,
+                GpuListing.price_version,
+                # In the same statement as the values: a disabled or substituted trigger nulls all three.
+                literal_column(_VERSIONS_EXACT).label("versions_ready"),
+            )
+            if self._funded_columns()
+            else ()
+        )
         return (
             select(
                 GpuListing.id,
@@ -306,6 +340,7 @@ class PostgresListingRepository(Generic[W, L]):
                 func.coalesce(WorkerReputationAggregate.worker_fault_jobs, 0).label(
                     "worker_fault_jobs"
                 ),
+                *funded,
             )
             .select_from(GpuListing)
             .join(Worker, Worker.id == GpuListing.worker_id)
@@ -319,6 +354,15 @@ class PostgresListingRepository(Generic[W, L]):
         values = dict(row._mapping)
         worker_id = values.pop("worker_id")
         display_name = values.pop("display_name")
+        if self._uow._funded_projection:
+            ready = values.pop("versions_ready", False)
+            price = values.get("price_per_gpu_second_base_units")
+            values["price_per_gpu_second_base_units"] = None if not ready or price is None else int(price)
+            if not ready:
+                values["listing_version"] = values["price_version"] = None
+            else:
+                values.setdefault("listing_version", None)
+                values.setdefault("price_version", None)
         return self._uow._listing_record(
             **values,
             worker=self._uow._worker_record(id=worker_id, display_name=display_name),

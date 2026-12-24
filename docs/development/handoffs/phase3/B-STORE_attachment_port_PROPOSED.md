@@ -340,7 +340,7 @@ Order on the single lane: `0016` is the head on `main`; ACL-A `0017` (#224) and 
 ### Decisions for TV1
 
 - **D1** G3 for this slice, and the third table `storage_operations`.
-- **D2** What proves a silent write has stopped (writer process identity, store request timeout, quiescence period). Without a rule, such objects stay `DELETE_PENDING` and charged until an operator reconciles them.
+- **D2** What proves a silent write has stopped (writer process identity, store request timeout, quiescence period). Without a rule, such objects stay `DELETE_PENDING` and charged until an operator reconciles them. Proposal for TV1: `TV2_B_STORE_WRITER_STOP.md`.
 - **D3** Add `boto3` (pinned in B-S3) as a backend dependency.
 - **D4** Lane order against a held ACL-B.
 - **D5** One intent table (`escrow_intents` with a pre-quote row), with TV4's confirmation; pin revision after B-FIN-SCHEMA.

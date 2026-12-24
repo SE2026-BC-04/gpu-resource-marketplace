@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import threading
+from uuid import uuid4
 
 import pytest
 
+from gpu_marketplace.disputes.comparison_ports import DisputeSubject, Refusal, Refused
+from gpu_marketplace.disputes.resolution_ports import Resolution, ResolutionState
 from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence, UowCleanupReport
 from gpu_marketplace.manager.resource_admission import (
     ManagerResourceOutcomeDeliveryError,
@@ -16,6 +19,7 @@ from gpu_marketplace.manager.resource_admission import (
 )
 from gpu_marketplace.manager.supervisor import Phase3ManagerGroup
 from gpu_marketplace.manager.threaded_unit_of_work import ManagerUnitOfWorkNotRun, ManagerUnitOfWorkUnresolved
+from gpu_marketplace.repositories.dispute_resolution import PostgresDisputeResolution
 from gpu_marketplace.repositories.unit_of_work import (
     INDEXER_IDENTITY,
     MANAGER_IDENTITY,
@@ -344,15 +348,30 @@ def test_admission_closed_between_two_units_of_work_refuses_the_second() -> None
 
 def test_a_caller_report_observes_each_cleanup_without_replacing_the_owner_sink() -> None:
     async def body(owner, admission, _completions):
+        subject = DisputeSubject(dispute_id=uuid4(), job_id=uuid4(), result_id=uuid4())
+        scheduled = Resolution(ResolutionState.RETRY_SCHEDULED, subject.dispute_id)
         sinks, observed = [], []
-        bridge = _bridge(owner, _fake(_unit(), sinks, read="row", write=Committed("done")))
 
-        def work():
-            bridge.read(lambda _tx: None, report=observed.append)
-            return bridge.write(lambda _tx: None, report=observed.append)
+        class Verdicts:
+            def verdict(self, asked):
+                return Refused(asked, next(iter(Refusal)))
 
-        assert await _in_operation(owner, work) == Committed("done")
-        assert observed == [CLEAN_REPORT, CLEAN_REPORT] and len(sinks) == 2
+        resolver = PostgresDisputeResolution(
+            lambda: None,
+            Verdicts(),
+            lock_timeout_ms=1000,
+            statement_timeout_ms=1000,
+            readiness=lambda _report: None,
+            wrap_unit_of_work=lambda unit: _bridge(
+                owner, _fake(unit, sinks, read=subject, write=Committed(scheduled))
+            ),
+        )
+
+        resolved = await _in_operation(
+            owner, lambda: resolver.resolve(subject.dispute_id, report=observed.append)
+        )
+        assert resolved == scheduled
+        assert observed == [CLEAN_REPORT, CLEAN_REPORT]
         assert admission.snapshot().db_ownership_complete
 
     _scenario(body)
@@ -376,5 +395,37 @@ def test_the_relay_identity_is_accepted_on_the_relayer_lane_only() -> None:
         assert len(sinks) == 1 and len(completions) == 1
         with pytest.raises(ValueError, match="RELAYER"):
             _bridge(owner, _unit(RELAY_IDENTITY), group=Phase3ManagerGroup.INDEXER)
+
+    _scenario(body)
+
+
+def test_the_resolver_uses_two_admissions_with_no_reservation_during_the_verdict() -> None:
+    async def body(owner, admission, completions):
+        subject = DisputeSubject(dispute_id=uuid4(), job_id=uuid4(), result_id=uuid4())
+        scheduled = Resolution(ResolutionState.RETRY_SCHEDULED, subject.dispute_id)
+        sinks, loop, held = [], asyncio.get_running_loop(), []
+
+        async def used():
+            return admission.snapshot().used
+
+        class Verdicts:
+            def verdict(self, asked):
+                held.append(asyncio.run_coroutine_threadsafe(used(), loop).result())
+                return Refused(asked, next(iter(Refusal)))
+
+        resolver = PostgresDisputeResolution(
+            lambda: None,
+            Verdicts(),
+            lock_timeout_ms=1000,
+            statement_timeout_ms=1000,
+            readiness=lambda _report: None,
+            wrap_unit_of_work=lambda unit: _bridge(
+                owner, _fake(unit, sinks, read=subject, write=Committed(scheduled))
+            ),
+        )
+
+        assert await _in_operation(owner, lambda: resolver.resolve(subject.dispute_id)) == scheduled
+        assert held == [ManagerResourceVector(0, 0, 0)]
+        assert len(sinks) == 2 and len(completions) == 2
 
     _scenario(body)
