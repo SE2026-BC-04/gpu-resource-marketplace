@@ -361,6 +361,7 @@ def test_a_caller_report_observes_each_cleanup_without_replacing_the_owner_sink(
             Verdicts(),
             lock_timeout_ms=1000,
             statement_timeout_ms=1000,
+            readiness=lambda _report: None,
             wrap_unit_of_work=lambda unit: _bridge(
                 owner, _fake(unit, sinks, read=subject, write=Committed(scheduled))
             ),
@@ -417,6 +418,7 @@ def test_the_resolver_uses_two_admissions_with_no_reservation_during_the_verdict
             Verdicts(),
             lock_timeout_ms=1000,
             statement_timeout_ms=1000,
+            readiness=lambda _report: None,
             wrap_unit_of_work=lambda unit: _bridge(
                 owner, _fake(unit, sinks, read=subject, write=Committed(scheduled))
             ),

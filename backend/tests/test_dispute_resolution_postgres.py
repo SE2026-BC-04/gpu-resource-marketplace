@@ -117,9 +117,13 @@ def seed_job(engine: Engine, **options) -> Disputable:  # type: ignore[no-untype
     return seeded
 
 
+def assume_ready(_report) -> None:  # type: ignore[no-untyped-def]
+    """Stands in for the readiness inspection; the real one is in ``test_dispute_evidence_readiness_postgres.py``."""
+
+
 def resolver(native, verdicts: FakeVerdicts) -> PostgresDisputeResolution:  # noqa: F811
     return PostgresDisputeResolution(
-        native(MANAGER_LOGIN), verdicts, lock_timeout_ms=10_000, statement_timeout_ms=15_000
+        native(MANAGER_LOGIN), verdicts, lock_timeout_ms=10_000, statement_timeout_ms=15_000, readiness=assume_ready
     )
 
 
@@ -134,6 +138,7 @@ def resolve_as_manager(native, verdicts: FakeVerdicts, dispute_id: UUID, session
                 verdicts,
                 lock_timeout_ms=10_000,
                 statement_timeout_ms=15_000,
+                readiness=assume_ready,
                 wrap_unit_of_work=lambda unit: _bridge(resources, unit),
             )
             return await resources.run_threaded_operation(
@@ -364,6 +369,7 @@ def test_an_unknown_commit_of_the_retry_schedule_is_reconciled_without_a_second_
         FakeVerdicts(refuse=Refusal.REFERENCE_UNAVAILABLE),
         lock_timeout_ms=10_000,
         statement_timeout_ms=15_000,
+        readiness=assume_ready,
     )
     with pytest.raises(CommitOutcomeUnknown):
         losing.resolve(UUID(dispute_id))
@@ -659,7 +665,7 @@ def test_an_unavailable_provider_creates_no_resolution_or_correction(owner: Engi
     before = snapshot(owner, seeded)
     with pytest.raises(RuntimeError):
         PostgresDisputeResolution(
-            native(MANAGER_LOGIN), Down(), lock_timeout_ms=10_000, statement_timeout_ms=15_000
+            native(MANAGER_LOGIN), Down(), lock_timeout_ms=10_000, statement_timeout_ms=15_000, readiness=assume_ready
         ).resolve(UUID(dispute_id))
     assert snapshot(owner, seeded) == before
 

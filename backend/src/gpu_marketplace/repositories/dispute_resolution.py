@@ -1,6 +1,12 @@
 """PostgreSQL provider of :class:`~gpu_marketplace.disputes.resolution_ports.DisputeResolution`
 (``TX-RESOLVE-DISPUTE``).
 
+Database readiness gate: ``readiness`` inspects the deployed revision, the guards and the effective privileges (the
+rollout inspection, ``PostgresPhase2ReadinessOperation``). It runs before the verdict is requested and again before
+the write unit of work. A database that is not ready ends the call as ``DEFERRED_NOT_READY``: nothing is asked (first
+check), nothing is written, no attempt is counted. The gate does not replace fencing adjudication during a restore: a
+change committed after the second check is not seen by this call.
+
 Two ``READ COMMITTED`` units of work under the native Manager login (DEC-P3-BDIS-COMPARE-CALL-05, option A). The
 protected verdict is computed BEFORE any domain lock and is rechecked under the canonical locks (database design 9.5 C,
 fence delta 3.4.1):
@@ -47,7 +53,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
+from gpu_marketplace.common.uow_cleanup import UowCleanupReport, UowCleanupReportSink
 from gpu_marketplace.disputes.comparison import COMPARISON_RULE_REVISION
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refused
 from gpu_marketplace.disputes.policy import ADJUDICATION_RETRY, correction_delta
@@ -60,6 +66,7 @@ from gpu_marketplace.disputes.resolution_ports import (
 )
 from gpu_marketplace.jobs.cancel_ports import CommitOutcomeUnknown
 from gpu_marketplace.jobs.reputation_policy import ReputationCategory
+from gpu_marketplace.repositories.phase2_readiness import RolloutNotReady
 from gpu_marketplace.repositories.unit_of_work import (
     MANAGER_IDENTITY,
     Abandon,
@@ -258,8 +265,17 @@ def _resolve(
     return Resolution(ResolutionState.RESOLVED, dispute_id, decision=decision, correction_applied=corrected)
 
 
+def _discard_report(_report: UowCleanupReport) -> None:
+    """For a caller that passes no sink: the readiness operation always reports to one."""
+
+
 class PostgresDisputeResolution:
-    """``sessions`` must connect as the native login ``gpm_manager_app``; any other login is ``DependencyUnavailable``."""
+    """``sessions`` must connect as the native login ``gpm_manager_app``; any other login is ``DependencyUnavailable``.
+
+    ``readiness`` is required and has no default. It returns when the database is ready and raises ``RolloutNotReady``
+    when it is not; any other exception reaches the caller and nothing is written. ``wrap_unit_of_work`` does not wrap
+    it: the composer passes an operation that admits its own database work.
+    """
 
     def __init__(
         self,
@@ -268,9 +284,11 @@ class PostgresDisputeResolution:
         *,
         lock_timeout_ms: int,
         statement_timeout_ms: int,
+        readiness: Callable[[UowCleanupReportSink], None],
         wrap_unit_of_work: Callable[[PostgresUnitOfWork], PostgresUnitOfWork] | None = None,
     ) -> None:
         self._verdicts = verdicts
+        self._readiness = readiness
         unit = PostgresUnitOfWork(
             sessions,
             identity=MANAGER_IDENTITY,
@@ -284,10 +302,21 @@ class PostgresDisputeResolution:
         early = self._uow.read(lambda tx: _unlocked(tx, dispute_id), report=report)
         if isinstance(early, Resolution):
             return early
+        if not self._ready(report):  # the protected capability is not asked about an unready database
+            return Resolution(ResolutionState.DEFERRED_NOT_READY, dispute_id)
         verdict = self._verdicts.verdict(early)  # no transaction, row lock or advisory lock is held here
         if type(verdict) not in (ProtectedVerdict, Refused) or verdict.subject != early:
             raise DependencyUnavailable()  # a verdict or refusal about another subject must never schedule or decide
+        if not self._ready(report):  # drift while the verdict was computed: the verdict is dropped
+            return Resolution(ResolutionState.DEFERRED_NOT_READY, dispute_id)
         return self._write(lambda tx: _resolve(tx, dispute_id, early, verdict), report)
+
+    def _ready(self, report: UowCleanupReportSink | None) -> bool:
+        try:
+            self._readiness(_discard_report if report is None else report)
+        except RolloutNotReady:
+            return False
+        return True
 
     def _write(self, work: Callable[[Transaction], Resolution | Abandon], report: UowCleanupReportSink | None) -> Resolution:
         result = self._uow.write(work, report=report)

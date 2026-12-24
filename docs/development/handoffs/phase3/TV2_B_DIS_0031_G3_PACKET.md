@@ -214,6 +214,21 @@ state check, then the 0031 state check, and reads both back before commit, like 
 heads of the revisions that pin descendants by name; no descendant is accepted automatically. A drifted trigger, body hash, grant
 or membership makes readiness fail closed and the resolver defers.
 
+### 8.1 Readiness contract of the resolver (TV1 review 8025901199, item 1; proposed to TV3)
+
+- `PostgresDisputeResolution` takes a required `readiness` operation of the shape of `PostgresPhase2ReadinessOperation`
+  (returns when ready, raises `RolloutNotReady` otherwise). There is no default and no skip.
+- The operation is the whole rollout inspection, not an evidence-only subset: deployed revision, guard triggers and
+  function bodies, `evidence_version` shape, the runtime privilege matrix and the inert reader group. Unrelated drift
+  therefore defers adjudication too.
+- It runs before the verdict is requested and again before the write unit of work. Not ready ends the call as
+  `DEFERRED_NOT_READY`: no correction, no `RESOLVED`, no retry time, no attempt counted.
+- It does not close the window between the second check and the COMMIT. Restore and grant changes still need
+  adjudication fenced off (section 9).
+- Consumer obligations: TV3's reader must not serve evidence on a database the same operation rejects; TV5's Manager
+  composes an operation that admits its own database work and decides when to call again for a deferred Dispute (it
+  stays due).
+
 ## 9. Restore runbook (D3, no epoch column)
 
 Allowed only while adjudication is fenced off. (1) Make readiness fail closed so the resolver and reader do not run. (2) Stop

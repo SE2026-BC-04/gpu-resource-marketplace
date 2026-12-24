@@ -26,6 +26,7 @@ from gpu_marketplace.repositories.dispute_resolution import PostgresDisputeResol
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from test_dispute_resolution_postgres import (
+    assume_ready,
     _DELETION,
     _REPLACEMENT,
     _REVERSION,
@@ -81,7 +82,7 @@ def test_an_owner_writer_waits_for_the_resolver_holding_the_fence_and_commits_on
     )
     sessions = native(MANAGER_LOGIN)
     adapter = PostgresDisputeResolution(
-        sessions, verdicts, lock_timeout_ms=10_000, statement_timeout_ms=15_000
+        sessions, verdicts, lock_timeout_ms=10_000, statement_timeout_ms=15_000, readiness=assume_ready
     )
 
     def write() -> None:
