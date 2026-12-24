@@ -97,7 +97,7 @@ class Verdicts:
         self._after_first = after_first
         self.calls = 0
 
-    def verdict(self, subject: DisputeSubject):  # noqa: ANN201
+    def verdict(self, subject: DisputeSubject):
         self.calls += 1
         answer = self._source.verdict(subject)
         if self.calls == 1 and self._after_first is not None:
@@ -122,7 +122,7 @@ def drifted(world: Native, name: str) -> Iterator[None]:
 
 
 @pytest.fixture
-def manager(logins) -> Iterator[Engine]:  # noqa: ANN001
+def manager(logins) -> Iterator[Engine]:
     engine = create_engine(
         logins.url("gpm_manager_app"), connect_args={"application_name": "gpm-pytest"}
     )
@@ -130,7 +130,7 @@ def manager(logins) -> Iterator[Engine]:  # noqa: ANN001
     engine.dispose()
 
 
-def resolver(manager: Engine, verdicts, readiness) -> PostgresDisputeResolution:  # noqa: ANN001
+def resolver(manager: Engine, verdicts, readiness) -> PostgresDisputeResolution:
     return PostgresDisputeResolution(
         sessionmaker(manager),
         verdicts,
@@ -140,7 +140,7 @@ def resolver(manager: Engine, verdicts, readiness) -> PostgresDisputeResolution:
     )
 
 
-def real_gate(logins, script) -> PostgresPhase2ReadinessOperation:  # noqa: ANN001
+def real_gate(logins, script) -> PostgresPhase2ReadinessOperation:
     return PostgresPhase2ReadinessOperation(logins.engine(), script, BUDGETS)
 
 
