@@ -65,3 +65,8 @@ Run in this worktree on a Windows host (Node 24.21.0, npm 11.19.0; the Dockerfil
 ## 6. Limits
 
 License ids are metadata values, not legal determinations. The lock-derived JSON lists Python and npm packages only; it does not list the native libraries bundled inside wheels (those are in `TV3_C_ACC_SBOM_LICENSE_PACKET.md` sections 12 and 13 and in the NOTICES drafts), the Debian base layers, the Node runtime or first-party code.
+
+
+## Matched scan scope, 2026-12-24
+
+The private matched scan is reconciled in the [final closure packet](../TV3_FINAL_CLOSURE_PACKET.md). It covers reconstructed image tree `9036f7ce`; current #338 uses different Docker base inputs. These historical lock/image SBOMs and NOTICES remain unchanged. Current image SBOM, bundled-library/license inventory and distributed-layer N2 checks must bind to final image IDs. The vulnerability CSV alone cannot regenerate or verify these artifacts.

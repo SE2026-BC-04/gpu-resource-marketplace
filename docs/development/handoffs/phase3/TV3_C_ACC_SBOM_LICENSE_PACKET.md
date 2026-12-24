@@ -431,3 +431,8 @@ The three committed lock-derived CycloneDX 1.5 JSON files pass the official Draf
 | G-SBOM-7 | OPEN: three draft NOTICES regenerated consistently, with attribution preserved; image license-file survival NOT_RUN | TV5 verifies each image's license/notice files and third-party obligations |
 
 O1 replacement/relink trial and O3 rebuild are **NOT_RUN**: this host has no Docker executable or Linux image builder. O2 is an input/source location list, not a complete delivered corresponding-source package. The lockfile, an installed Windows environment and a linux/amd64 image are three distinct inventories; no equality is claimed. G-LGPL-1 and G-REL-1 remain OPEN for TV1 and the responsible legal reviewer. This follow-up does not change TV5 C1-C12, authorize a release, or make a compliance conclusion.
+
+
+## 2026-12-24 closure evidence limits
+
+Agent-assisted evidence update: see [TV3_FINAL_CLOSURE_PACKET.md](TV3_FINAL_CLOSURE_PACKET.md). O2 archives r2/r3 are preserved and their archive hashes rechecked. D5 remains the separate `0836987d` trial; C7 remains PARTIAL. The received matched scan covers D1-D4/N2 tree `9036f7ce`, not D5 or current #338 images. It contains no image SBOM, license inventory or source-build equivalence proof. No license duty or vulnerability disposition is closed by scanner absence or a version change. Final image SBOM/NOTICES/package and layer evidence remains a TV5 action, with TV1 disposition where applicable.
