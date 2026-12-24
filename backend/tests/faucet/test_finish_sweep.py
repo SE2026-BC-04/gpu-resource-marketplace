@@ -7,13 +7,23 @@ real latency or an Indexer.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from uuid import uuid4
 
 import pytest
 
-from gpu_marketplace.chain_accounts.ports import FinishResult
+from gpu_marketplace.chain_accounts.ports import ClaimState, ClaimStatus, FinishResult
 from gpu_marketplace.common.chain_values import DeploymentKey
 from gpu_marketplace.faucet.discovery import ReservedClaimPage, ReservedClaimRef
-from gpu_marketplace.faucet.finish import FinishRefusal
+from gpu_marketplace.faucet.finish import (
+    ClaimFinisher,
+    FinishCallDisposition,
+    FinishDbCallEvidence,
+    FinishNotRun,
+    FinishReadbackDisposition,
+    FinishRefusal,
+    UnknownFinishEvidence,
+    UnknownFinishOutcome,
+)
 from gpu_marketplace.faucet.finish_sweep import (
     FinishSweeper,
     StopReason,
@@ -71,6 +81,9 @@ class FakeAlarm:
     def __init__(self) -> None:
         self.calls: list[tuple[bytes, int]] = []
         self.fail = False
+
+    def claim_unsettled(self, claim_prefix: bytes, reason: str) -> None:
+        self.__dict__.setdefault("unsettled", []).append((claim_prefix, reason))
 
     def claim_stuck(self, claim_prefix: bytes, attempts: int) -> None:
         if self.fail:
@@ -476,3 +489,103 @@ def test_real_finisher_crash_between_close_and_finish_is_finished_after_restart(
     assert make().run_cycle().minted == 1
     again = make().run_cycle()
     assert again.asked == 0 and store.writes == 1 and store.state is ClaimStatus.MINTED
+
+
+# ---------------------------------------------------------------- follow-ups of the TV2 review 8006229529
+
+
+def _unknown(claim: bytes) -> UnknownFinishOutcome:
+    return UnknownFinishOutcome(
+        UnknownFinishEvidence(
+            claim_id=claim,
+            operation_id=uuid4(),
+            close_operation_id=None,
+            close_disposition=None,
+            outcome="COMMIT_OUTCOME_UNKNOWN",
+            close_outcome_type="CommitOutcomeUnknown",
+            cleanup=None,
+            cleanup_evidence=frozenset(),
+            readback_operation_id=None,
+            readback=FinishReadbackDisposition.NOT_RUN,
+            readback_cleanup=None,
+            readback_cleanup_evidence=frozenset(),
+            readback_outcome="cleanup_or_ownership_unresolved",
+        )
+    )
+
+
+def test_unknown_evidence_is_recorded_on_the_sweep_thread_before_the_report_exists(world: FakeWorld) -> None:
+    claim = world.add(1)
+    world.outcome[claim] = _unknown(claim)
+    alarm = FakeAlarm()
+    build(world, alarm=alarm).run_cycle()
+    assert alarm.unsettled == [(claim[:4], "UNKNOWN_CLOSE")]
+    assert alarm.calls == []  # one unknown close is not yet stuck
+
+
+def test_a_close_that_keeps_ending_unknown_alarms_once_and_is_still_asked(world: FakeWorld) -> None:
+    claim = world.add(1)
+    world.outcome[claim] = _unknown(claim)
+    alarm = FakeAlarm()
+    sweeper = build(world, alarm=alarm)  # fast 2 + slow 2: the fifth unknown in a row raises it
+    reports = [sweeper.run_cycle() for _ in range(7)]
+    assert [report.stuck_alarms for report in reports] == [0, 0, 0, 0, 1, 0, 0]
+    assert alarm.calls == [(claim[:4], 5)]
+    assert world.asks == [claim] * 7 and sweeper.tracked_count == 0
+
+
+def test_an_answer_between_two_unknown_closes_resets_the_count(world: FakeWorld) -> None:
+    claim = world.add(1)
+    alarm = FakeAlarm()
+    sweeper = build(world, alarm=alarm)
+    for outcome in [_unknown(claim)] * 4 + [FinishResult.STILL_OPEN] + [_unknown(claim)] * 4:
+        world.outcome[claim] = outcome
+        sweeper.run_cycle()
+        world.clock.ms += 10_000
+    assert alarm.calls == []
+
+
+def test_an_expired_claim_alarms_on_its_first_unknown_close(world: FakeWorld) -> None:
+    claim = world.add(1, expires_in=-1000)
+    world.outcome[claim] = _unknown(claim)
+    alarm = FakeAlarm()
+    assert build(world, alarm=alarm).run_cycle().stuck_alarms == 1
+    assert alarm.calls == [(claim[:4], 1)]
+
+
+def test_an_admission_refusal_is_not_a_failure_of_the_claim(world: FakeWorld) -> None:
+    claims = [world.add(n) for n in range(1, 6)]
+    for claim in claims:
+        world.outcome[claim] = FinishNotRun()
+    alarm = FakeAlarm()
+    sweeper = build(world, alarm=alarm)
+    for _ in range(8):
+        report = sweeper.run_cycle()
+        assert report.failed == 0 and report.not_run > 0
+        assert report.stop in (StopReason.FAILURES, StopReason.COMPLETED)
+    assert sweeper.tracked_count == 0 and alarm.calls == []
+
+
+@pytest.mark.parametrize("refused_at", ["read", "write"])
+def test_the_finisher_reports_an_admission_refusal_as_not_run(refused_at: str) -> None:
+    refused = FinishDbCallEvidence(uuid4(), refused_at, FinishCallDisposition.REFUSED, None, "ManagerUnitOfWorkNotRun")
+
+    class Store:
+        closes = 0
+
+        def read_claim_by_id(self, claim_id: bytes) -> ClaimState:
+            if refused_at == "read":
+                raise RuntimeError("refused")
+            return ClaimState(claim_id, b"\x33" * 32, ClaimStatus.RESERVED, 1, uuid4(), b"\x22" * 20, 7, NOW_S + 100)
+
+        def finish_claim(self, claim_id: bytes, expected_version: int) -> FinishResult:
+            self.closes += 1
+            raise RuntimeError("refused")
+
+        def last_uow_call(self) -> FinishDbCallEvidence:
+            return refused
+
+    store = Store()
+    with pytest.raises(FinishNotRun):
+        ClaimFinisher(store).finish(cid(1), 1)
+    assert store.closes == (0 if refused_at == "read" else 1)

@@ -240,6 +240,10 @@ class FinishOwnerUnresolved(Exception):
         super().__init__("faucet finish Manager UoW ownership remains unresolved")
 
 
+class FinishNotRun(FaucetUnavailable):
+    """Admission refused the read or the close: nothing was accepted, so the claim has not failed."""
+
+
 def _call[T](operation: Callable[[], T]) -> T:
     try:
         return operation()
@@ -307,6 +311,8 @@ class ClaimFinisher:
                     operation_id=operation_id,
                     call=call,
                 ) from None
+            if call is not None and call.operation_kind == "read" and call.disposition is FinishCallDisposition.REFUSED:
+                raise FinishNotRun from None
             raise FaucetUnavailable from None
         return None if claim is None else _checked_claim(claim, claim_id)
 
@@ -383,6 +389,12 @@ class ClaimFinisher:
                         readback_outcome="cleanup_or_ownership_unresolved",
                     )
                 ) from None
+            if (
+                close_call is not None
+                and close_call.operation_kind == "write"
+                and close_call.disposition is FinishCallDisposition.REFUSED
+            ):
+                raise FinishNotRun from None
             raise FaucetUnavailable from None
         if not isinstance(result, FinishResult) or result not in allowed:
             raise FaucetStoreConflict

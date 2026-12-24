@@ -32,6 +32,7 @@ from gpu_marketplace.common.chain_values import DeploymentKey
 from gpu_marketplace.faucet.discovery import ReservedClaimDiscovery, ReservedClaimPage
 from gpu_marketplace.faucet.finish import (
     FinishAttemptReport,
+    FinishNotRun,
     FinishOwnerUnresolved,
     FinishReadbackDisposition,
     FinishReconciliationEvidence,
@@ -125,6 +126,16 @@ class StuckAlarm(Protocol):
         """Operator alarm. ``claim_prefix`` is the first 4 bytes of the claim id and nothing else leaves the sweep."""
         ...
 
+    def claim_unsettled(self, claim_prefix: bytes, reason: str) -> None:
+        """Record an unknown close or an unresolved owner. Called on the sweep thread as the evidence appears, so that a
+        cancellation, which discards the report, cannot lose it. ``reason`` is a ``SweepUnsettled`` value."""
+        ...
+
+
+class SweepUnsettled(StrEnum):
+    UNKNOWN_CLOSE = "UNKNOWN_CLOSE"
+    OWNER_UNRESOLVED = "OWNER_UNRESOLVED"
+
 
 class StopReason(StrEnum):
     COMPLETED = "COMPLETED"  # the traversal reached its end, or nothing was left to ask
@@ -154,6 +165,7 @@ class SweepReport:
     unknown_outcomes: tuple[UnknownFinishEvidence, ...] = ()
     reconciliations: tuple[FinishReconciliationEvidence, ...] = ()
     owner_unresolved_calls: tuple[OwnerUnresolvedFinishEvidence, ...] = ()
+    not_run: int = 0  # refused by admission: left to the next scan, not a failure of the claim
 
 
 @dataclass
@@ -184,6 +196,7 @@ class FinishSweeper:
             ("finisher", finisher, "finish"),
             ("clock", clock, "monotonic_ms"),
             ("alarm", alarm, "claim_stuck"),
+            ("alarm", alarm, "claim_unsettled"),
         ):
             if not callable(getattr(port, method, None)):
                 raise SweepConfigRefusal(name)
@@ -196,6 +209,7 @@ class FinishSweeper:
         self._cursor: bytes | None = None
         self._pass = 0
         self._tracks: dict[bytes, _Track] = {}
+        self._unknown_closes: dict[bytes, int] = {}  # consecutive per claim; only raises the alarm, schedules nothing
 
     @property
     def tracked_count(self) -> int:
@@ -211,7 +225,7 @@ class FinishSweeper:
 
     def run_cycle(self) -> SweepReport:
         counts = dict.fromkeys(
-            ("asked", "minted", "released", "still_open", "refused", "failed", "unknown", "skipped", "alarms"), 0
+            ("asked", "minted", "released", "still_open", "refused", "failed", "unknown", "skipped", "alarms", "not_run"), 0
         )
         unknown_outcomes: list[UnknownFinishEvidence] = []
         reconciliations: list[FinishReconciliationEvidence] = []
@@ -312,6 +326,7 @@ class FinishSweeper:
             unknown_outcomes=tuple(unknown_outcomes),
             reconciliations=tuple(reconciliations),
             owner_unresolved_calls=tuple(owner_unresolved_calls),
+            not_run=counts["not_run"],
         )
 
     # ------------------------------------------------------------------ internals
@@ -358,17 +373,24 @@ class FinishSweeper:
             counts["failed"] += 1
             counts["unknown"] += 1
             unknown_outcomes.append(error.evidence)
-            # Do not reschedule or retain an unknown claim ID. The next cycle
-            # starts from authoritative RESERVED discovery and its state guard.
+            self._record_unsettled(claim_id, SweepUnsettled.UNKNOWN_CLOSE)
+            self._count_unknown_close(claim_id, expires_at, counts)
+            # Do not reschedule an unknown claim. The next cycle starts from
+            # authoritative RESERVED discovery and its state guard.
             return True
         except FinishOwnerUnresolved as error:
             counts["failed"] += 1
             owner_unresolved_calls.append(error.evidence)
+            self._record_unsettled(claim_id, SweepUnsettled.OWNER_UNRESOLVED)
             return True
+        except FinishNotRun:
+            counts["not_run"] += 1
+            return True  # still counts toward the consecutive limit, so a full lane ends the cycle
         except Exception:  # noqa: BLE001 - one claim's failure never stops the sweep for the others
             counts["failed"] += 1
             self._reschedule(claim_id, expires_at, counts)
             return True
+        self._unknown_closes.pop(claim_id, None)
         if answer is FinishResult.MINTED:
             counts["minted"] += 1
             self._tracks.pop(claim_id, None)
@@ -400,12 +422,34 @@ class FinishSweeper:
             if not track.alarmed:
                 track.alarmed = True
                 counts["alarms"] += 1
-                try:
-                    self._alarm.claim_stuck(claim_id[:CLAIM_PREFIX_BYTES], track.attempts)
-                except Exception:  # noqa: BLE001, S110 - an alarm sink failure never reaches the relay cycle
-                    pass
+                self._alarm_stuck(claim_id, track.attempts)
             return
         track.next_due_ms = now + self._delay_ms(claim_id, track.attempts)
+
+    def _alarm_stuck(self, claim_id: bytes, attempts: int) -> None:
+        try:
+            self._alarm.claim_stuck(claim_id[:CLAIM_PREFIX_BYTES], attempts)
+        except Exception:  # noqa: BLE001, S110 - an alarm sink failure never reaches the relay cycle
+            pass
+
+    def _record_unsettled(self, claim_id: bytes, reason: SweepUnsettled) -> None:
+        try:
+            self._alarm.claim_unsettled(claim_id[:CLAIM_PREFIX_BYTES], reason.value)
+        except Exception:  # noqa: BLE001, S110 - the report still carries the evidence
+            pass
+
+    def _count_unknown_close(self, claim_id: bytes, expires_at: int, counts: dict[str, int]) -> None:
+        """A close that keeps ending unknown raises the stuck alarm once, on the thresholds of any stuck claim."""
+        cfg = self._config
+        if claim_id not in self._unknown_closes and len(self._unknown_closes) >= cfg.max_tracked:
+            del self._unknown_closes[min(self._unknown_closes)]
+        seen = self._unknown_closes.get(claim_id, 0) + 1
+        self._unknown_closes[claim_id] = seen
+        threshold = cfg.fast_attempts + cfg.slow_attempts + 1
+        expired = self._clock.unix_seconds() >= expires_at + cfg.close_margin_s
+        if seen == threshold or (expired and seen == 1):
+            counts["alarms"] += 1
+            self._alarm_stuck(claim_id, seen)
 
     def _make_room(self) -> None:
         if len(self._tracks) < self._config.max_tracked:

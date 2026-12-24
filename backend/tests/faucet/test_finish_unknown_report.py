@@ -107,6 +107,9 @@ class _Clock:
 
 
 class _Alarm:
+    def claim_unsettled(self, claim_prefix: bytes, reason: str) -> None:
+        self.__dict__.setdefault("unsettled", []).append((claim_prefix, reason))
+
     def claim_stuck(self, claim_prefix: bytes, attempts: int) -> None:
         raise AssertionError("one unknown close must not be retained as a retry track")
 

@@ -703,6 +703,9 @@ class _Alarm:
     def __init__(self) -> None:
         self.stuck: list[bytes] = []
 
+    def claim_unsettled(self, claim_prefix: bytes, reason: str) -> None:
+        self.__dict__.setdefault("unsettled", []).append((claim_prefix, reason))
+
     def claim_stuck(self, claim_prefix: bytes, attempts: int) -> None:
         self.stuck.append(claim_prefix)
 
