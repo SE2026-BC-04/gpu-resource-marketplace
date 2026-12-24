@@ -13,15 +13,17 @@ Applying this revision to a deployment is not authorized; it is exercised only o
   login holds that privilege.
 * The inert ``NOLOGIN`` group ``gpm_evidence_reader`` (created by the role bootstrap, never here) gets column ``SELECT``
   on the three tables of the protected reader, ``CONNECT`` on this database and ``USAGE`` on schema public, explicitly
-  and without grant option. It has no member and no membership: no login, credential or membership is created.
+  and without grant option. No login, credential or membership is created here. Afterwards the group is either empty
+  or has exactly one member, the reserved login ``gpm_evidence_app`` as ``db_roles`` defines it, provisioned by a
+  separately approved operator step; the rollout inspection reports anything else as drift.
 * ``gpm_manager_rw`` gets ``SELECT (job_id, evidence_version)`` on ``simulation_references``. Its table-level ``SELECT``
   on ``signed_results`` (0007) already covers the new column and is neither repeated nor revoked.
 
 Preconditions, all fail closed: the exact parent state judged by 0030, one approved head, the reader group present and
 holding nothing, none of the objects of this revision present. The downgrade refuses while any Dispute is ``OPEN``
 (the three tables are locked, so a Dispute cannot be created or reopened between the check and the commit), while the
-reader group has a member, a membership or any privilege other than the approved ones, or while anything else depends on
-a column. It then removes exactly what this revision added and drops both columns (D1); every business row, correction,
+reader group has any member (the reserved login included: drop it first), a membership or any privilege other than the
+approved ones, or while anything else depends on a column. It then removes exactly what this revision added and drops both columns (D1); every business row, correction,
 receipt, reference and earlier grant stays.
 
 Revision ID: 0031_dispute_evidence_version
@@ -35,7 +37,7 @@ import sqlalchemy as sa
 from alembic import context, op
 
 from gpu_marketplace.common import rollout_readiness
-from gpu_marketplace.common.db_roles import RoleNames
+from gpu_marketplace.common.db_roles import RoleNames, role_definition_problems
 
 revision: str = "0031_dispute_evidence_version"
 down_revision: str | None = "0030_c_faucet_store"
@@ -48,6 +50,7 @@ LOCK_TIMEOUT = "10s"
 APPROVED_HEADS = (revision,)
 MANAGER_GROUP = "gpm_manager_rw"
 READER = RoleNames().evidence_reader
+READER_LOGIN = RoleNames().evidence_login  # the only permitted member; never created here
 TABLES = ("simulation_references", "signed_results")
 
 # The grants this revision adds to a runtime group, in the shape of revision 0007. The Manager already holds table-level
@@ -187,9 +190,50 @@ def _acl_entries(bind: sa.engine.Connection, role: str) -> set[tuple[str, str, s
     return found
 
 
+def _reader_members(bind: sa.engine.Connection) -> int:
+    return bind.execute(
+        sa.text(
+            "SELECT count(*) FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles r ON r.oid = m.roleid "
+            "WHERE r.rolname = :role"
+        ),
+        {"role": READER},
+    ).scalar_one()
+
+
+def _login_findings(bind: sa.engine.Connection, keys, expected: set[tuple[str, str, str]]) -> list[str]:  # noqa: ANN001
+    """The reserved login, if it exists, can do what the group can and nothing else, and has nothing of its own.
+
+    Its attributes, membership options and members are judged by ``role_definition_problems``. ``pg_shdepend`` records
+    every object a role owns and every ACL or policy that names it, in all databases and for shared objects.
+    Memberships are left out: they are judged above, and which of their roles it records depends on the server.
+    """
+    oid = bind.execute(
+        sa.text("SELECT oid FROM pg_catalog.pg_roles WHERE rolname = :role"), {"role": READER_LOGIN}
+    ).scalar_one_or_none()
+    if oid is None:
+        return []
+    found = keys.effective_findings(bind, [READER_LOGIN], expected) + keys.ownership_findings(bind, [READER_LOGIN])
+    own = bind.execute(
+        sa.text(
+            "SELECT count(*) FROM pg_catalog.pg_shdepend d "
+            "WHERE d.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass "
+            "AND d.refobjid = CAST(:oid AS pg_catalog.oid) "
+            "AND d.classid <> 'pg_catalog.pg_auth_members'::pg_catalog.regclass"
+        ),
+        {"oid": oid},
+    ).scalar_one()
+    if own:
+        found.append(f"{READER_LOGIN} owns, or is named in the ACL of, {own} object(s)")
+    return found
+
+
 def reader_findings(bind: sa.engine.Connection, script, *, granted: bool) -> list[str]:  # noqa: ANN001
-    """The group is inert: ``NOLOGIN`` (judged with the other roles), no member, no membership, and exactly the approved
-    privileges, as explicit entries without grant option, on top of an effective check that does not rely on PUBLIC."""
+    """The group is ``NOLOGIN``, a member of nothing, and holds exactly the approved privileges, as explicit entries
+    without grant option, on top of an effective check that does not rely on PUBLIC.
+
+    Not ``granted`` (before the upgrade, after the downgrade): it has no member at all. ``granted``: it is empty, or its
+    only direct or indirect member is the reserved login, exactly as defined and with nothing of its own.
+    """
     found: list[str] = []
     row = bind.execute(
         sa.text("SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = :role"), {"role": READER}
@@ -198,21 +242,18 @@ def reader_findings(bind: sa.engine.Connection, script, *, granted: bool) -> lis
         return [f"the group {READER} is missing (the role bootstrap creates it)"]
     if row.rolcanlogin:
         found.append(f"{READER} can log in")
-    members, memberships = bind.execute(
-        sa.text(
-            "SELECT count(*) FILTER (WHERE r.rolname = :role AND m.roleid = r.oid), "
-            "count(*) FILTER (WHERE r.rolname = :role AND m.member = r.oid) "
-            "FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles r ON r.oid IN (m.roleid, m.member)"
-        ),
-        {"role": READER},
-    ).one()
-    if members:
+    members = _reader_members(bind)
+    if members and not granted:
         found.append(f"{READER} has {members} member(s)")
-    if memberships:
-        found.append(f"{READER} is a member of {memberships} role(s)")
+    # Attributes, exact memberships and their options, and direct or indirect members of the group and of its login.
+    found += [
+        problem for problem in role_definition_problems(bind) if problem.split(":", 1)[0] in (READER, READER_LOGIN)
+    ]
     keys = script.get_revision(KEYS).module
     expected = _expected_reader() if granted else set()
     found += keys.effective_findings(bind, [READER], expected) + keys.ownership_findings(bind, [READER])
+    if granted:
+        found += _login_findings(bind, keys, expected)
 
     # Before 0031 the reader holds no ACL entry at all, CONNECT included: a leftover entry is drift and refuses the upgrade.
     # Once installed it holds exactly the approved column SELECTs, CONNECT on this database and USAGE on schema public.
@@ -408,6 +449,9 @@ def downgrade() -> None:
         "LOCK TABLE public.disputes, public.simulation_references, public.signed_results IN ACCESS EXCLUSIVE MODE"
     )
     _verify(bind, script, installed=True)
+    members = _reader_members(bind)
+    if members:  # a compliant login passes the inspection above, but its privileges are about to be removed
+        raise refuse(f"{READER} has {members} member(s); drop the reader login first")
     if bind.execute(sa.text("SELECT EXISTS (SELECT 1 FROM public.disputes WHERE status = 'OPEN')")).scalar_one():
         raise refuse("an OPEN Dispute exists; there is no downgrade override")
     dependent = bind.execute(

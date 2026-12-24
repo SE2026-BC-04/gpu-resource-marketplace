@@ -1,13 +1,13 @@
-# B-DIS 0031 evidence versions: scoped G3 packet, revision 2 (PROPOSED, inert)
+# B-DIS 0031 evidence versions: scoped G3 packet, revision 3 (implemented on #337, not landed)
 
 Delivery ID: B-DIS (B02A/B02B/B03A). Owner: TV2. Reader process and provider: TV3 (DEC-P3-CCOMPARE-READER-01).
 Decisions implemented: DEC-P3-FINAL-DEPENDENCIES-01 section 1 (Q1 to Q4) and DEC-P3-BDIS-0031-DESIGN-01 (issue #189 comment
 7867026526: D1 drop both columns on downgrade, D2 option (b), D3 controlled restore runbook, no epoch column).
 
-Status: **a proposal for independent G3 review. No migration file, role, grant or login is created or applied by this
-document.** The SQL below was not executed against any database; every test in section 10 is NOT_RUN until written and run by
-CI. Parent revision: `0030_c_faucet_store`, the single head on main `6f16290dc5b3a143069f9f3b1548c40f703276d3`. Proposed
-revision id: `0031_dispute_evidence_version`. Revision 1 of this packet (commit `dc36a92a`) is superseded; do not apply its SQL.
+Status: **implemented on #337, not landed, not activated.** The code is `backend/migrations/versions/0031_dispute_evidence_version.py`; where
+this text and the revision differ, the revision is right. Revision 3 adds the reader login rule TV1 accepted on 2026-12-24 (#338 comment
+8031686563, on the proposal 8030502745): the validation changed, the columns, functions, triggers and grants did not. Test results are those of the
+CI run on the exact head, named in the landing packet, and are not stated here. Parent revision: `0030_c_faucet_store`.
 
 ## 1. Inventory (exact count, replacing the mismatch of revision 1)
 
@@ -16,9 +16,9 @@ revision id: `0031_dispute_evidence_version`. Revision 1 of this packet (commit 
 | Columns | `simulation_references.evidence_version`, `signed_results.evidence_version` (2) |
 | Functions | `fn_simulation_references_evidence_guard`, `fn_signed_results_evidence_guard` (2) |
 | Triggers | `trg_simulation_references_evidence_guard`, `trg_signed_results_evidence_guard` (2), one per table, each `BEFORE INSERT OR UPDATE OR DELETE ... FOR EACH ROW` |
-| Roles | `gpm_evidence_reader` NOLOGIN group (1), no member, no login |
-| New grants to `gpm_manager_rw` | `SELECT (job_id, evidence_version)` on `simulation_references`; `SELECT (evidence_version)` on `signed_results` (2) |
-| New grants to `gpm_evidence_reader` | column `SELECT` on three tables, section 4 (3) |
+| Roles | `gpm_evidence_reader` NOLOGIN group (1), created by the role bootstrap, not by 0031; no login is created |
+| New grants to `gpm_manager_rw` | `SELECT (job_id, evidence_version)` on `simulation_references` (1); its table-level `SELECT` on `signed_results` (0007) already covers the new column |
+| New grants to `gpm_evidence_reader` | column `SELECT` on three tables, section 4 (3); `CONNECT` on the database and `USAGE` on schema `public` |
 
 Not added: any login, membership, `SECURITY DEFINER` function, runtime `UPDATE` or `DELETE`, table-level privilege, privilege on
 `seed_value` or on any receipt or envelope bytes, or any change to an existing guard.
@@ -114,7 +114,9 @@ probe keeps asserting that.
 ### 3.4 Reader group, Manager grants
 
 ```sql
-CREATE ROLE gpm_evidence_reader NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+-- the group itself is created by python -m gpu_marketplace.common.db_roles (NOLOGIN INHERIT, no other attribute)
+GRANT CONNECT ON DATABASE <this database> TO gpm_evidence_reader;
+GRANT USAGE ON SCHEMA public TO gpm_evidence_reader;
 GRANT SELECT (job_id, algorithm_version, expected_outcome, expected_failure_reason, expected_digest, evidence_version)
     ON public.simulation_references TO gpm_evidence_reader;
 GRANT SELECT (result_id, job_id, outcome, failure_reason, result_digest, evidence_version)
@@ -122,13 +124,11 @@ GRANT SELECT (result_id, job_id, outcome, failure_reason, result_digest, evidenc
 GRANT SELECT (id, job_id, signed_result_id, status) ON public.disputes TO gpm_evidence_reader;
 
 GRANT SELECT (job_id, evidence_version) ON public.simulation_references TO gpm_manager_rw;   -- new
-GRANT SELECT (evidence_version)         ON public.signed_results        TO gpm_manager_rw;   -- new; its other columns are held since 0007
 ```
 
 Never `seed_value`, `payload_jcs_raw`, `original_envelope_raw` or `signature_raw` for the reader; the Manager's existing reads
-of `signed_results` (0007, all columns of that date) are unchanged and are not widened. The group has no member after the
-revision. A login for TV3's isolated reader process and its membership are a separate deployment step needing its own
-approval; **0031 creates no login**, and the inert NOLOGIN role is what readiness checks, separately from any future membership.
+of `signed_results` (0007, all columns of that date) are unchanged and are not widened. The group has no member when
+the revision ends. **0031 creates no login**; section 3.6 is the rule for the one that may be provisioned later.
 
 ### 3.5 Downgrade (race-safe, D1)
 
@@ -137,24 +137,47 @@ IN ACCESS EXCLUSIVE MODE` (this blocks concurrent `INSERT` or `UPDATE` of a Disp
 between the check and the commit):
 
 1. Refuse with `RuntimeError` if any `disputes` row has `status = 'OPEN'`.
-2. Refuse if `gpm_evidence_reader` has any member (`pg_auth_members`), is a member of any role, or holds any privilege other than
-   exactly the three grants above (`pg_shdepend` and the ACL read), or if any other object depends on either column.
-3. Drop the two triggers, then the two functions; revoke the two Manager grants and the three reader grants; `DROP ROLE
-   gpm_evidence_reader` (no `CASCADE`, no `DROP OWNED`); `ALTER TABLE ... DROP COLUMN evidence_version` on both tables.
+2. Refuse if `gpm_evidence_reader` has any member (the reserved login included), is a member of any role, or holds any privilege
+   other than exactly the approved grants, or if any other object depends on either column.
+3. Drop the two triggers, then the two functions; revoke the Manager grant and the reader grants; `ALTER TABLE ... DROP COLUMN
+   evidence_version` on both tables. The group stays: the bootstrap owns it, not this revision.
 
 Every business row, correction, receipt, reference, marker and every pre-existing grant stays. Upgrade, downgrade and re-upgrade
 is a test (section 10). Dropping the columns discards the identities only; a later upgrade issues new ones.
+
+### 3.6 The reader login (TV1, 8031686563)
+
+The group is **empty, or has exactly one member, `gpm_evidence_app`**. Every other state is drift and makes the rollout inspection fail closed.
+
+| Checked on `gpm_evidence_app` | Required |
+| --- | --- |
+| attributes | `LOGIN INHERIT`, and none of `SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION`, `BYPASSRLS` |
+| memberships | only `gpm_evidence_reader`, `INHERIT TRUE`, `SET TRUE`, no `ADMIN`; it has no member itself |
+| privileges | effectively exactly the grants of the group; no ACL entry of its own; owns nothing |
+
+Not judged, because they add no privilege: the password, its expiry, the connection limit and role-level settings.
+
+| When | Rule |
+| --- | --- |
+| upgrade to 0031 | any member refuses, the compliant login included |
+| after 0031 | empty or the compliant login |
+| downgrade | any member refuses: drop the login first |
+
+Operator order: upgrade to 0031, then in **one** transaction `CREATE ROLE gpm_evidence_app LOGIN INHERIT ...` and `GRANT gpm_evidence_reader TO
+gpm_evidence_app WITH INHERIT TRUE, SET TRUE` (two transactions show a short drift, during which the resolver defers), set the password out of band, then start the
+reader. Removal is the reverse. Roles belong to the cluster: while the login exists, 0031 cannot be installed in or removed from any
+other database of that cluster. No migration, bootstrap or application creates the login or its password.
 
 ## 4. Effective ACL, before and after (existing vs new)
 
 | Role | `simulation_references` | `signed_results` | `disputes` |
 | --- | --- | --- | --- |
 | `gpm_api_rw` | existing: `INSERT` of 6 columns, never `evidence_version`. New: none | existing: `SELECT` of `job_id`, `result_id`, `payload_jcs_raw`, `signature_raw`, `accepted_at`. New: none | existing: unchanged. New: none |
-| `gpm_manager_rw` | existing: none. **New: `SELECT (job_id, evidence_version)`** | existing: `SELECT` and `INSERT` (0007). **New: `SELECT (evidence_version)`**; no `UPDATE`, no `DELETE` | existing: `SELECT` and `UPDATE` of the lifecycle columns (0028). New: none |
+| `gpm_manager_rw` | existing: none. **New: `SELECT (job_id, evidence_version)`** | existing: `SELECT` and `INSERT` (0007). The new column is covered; no new grant, no `UPDATE`, no `DELETE` | existing: `SELECT` and `UPDATE` of the lifecycle columns (0028). New: none |
 | `gpm_evidence_reader` | **New: column `SELECT` as in 3.4** | **New: column `SELECT` as in 3.4** | **New: `SELECT (id, job_id, signed_result_id, status)`** |
 | owner | unchanged; `UPDATE` limited by the trigger to re-versioning | unchanged; `UPDATE` refused by the trigger | unchanged |
 
-Membership before and after: no runtime login is a member of `gpm_evidence_reader`; `gpm_manager_rw` and `gpm_api_rw` are not
+Membership: only `gpm_evidence_app` may be a member of `gpm_evidence_reader` (section 3.6); `gpm_manager_rw` and `gpm_api_rw` are not
 members of it and it is a member of nothing. The preflight and the postflight read `pg_auth_members` recursively and refuse any
 drift, any `PUBLIC` privilege, any grant option and any inherited path.
 
@@ -208,26 +231,28 @@ re-inserted are still a different row version (the version is not derived from t
 
 `rollout_readiness` gains a pinned `EVIDENCE_GUARDS` list: the two functions (exact name, owner, `prosecdef` false, `proconfig`
 = `search_path=pg_catalog`, SHA-256 of `prosrc`), the two triggers (exact definition, enabled state `O`, row-level, `BEFORE`,
-event list), the group (name, NOLOGIN, flags, no member, exact column privileges), the five Manager and reader privileges of
+event list), the group and its login (section 3.6), the Manager and reader privileges of
 section 1, and the absence of any other privilege on the three tables for any runtime role. 0031 `verify()` runs the 0030
 state check, then the 0031 state check, and reads both back before commit, like 0028. The exact new id is added to the approved
 heads of the revisions that pin descendants by name; no descendant is accepted automatically. A drifted trigger, body hash, grant
 or membership makes readiness fail closed and the resolver defers.
 
-### 8.1 Readiness contract of the resolver (TV1 review 8025901199, item 1; proposed to TV3)
+### 8.1 Readiness contract of the resolver (TV1 review 8025901199, item 1, and decision 8031686563)
 
 - `PostgresDisputeResolution` takes a required `readiness` operation of the shape of `PostgresPhase2ReadinessOperation`
   (returns when ready, raises `RolloutNotReady` otherwise). There is no default and no skip.
 - The operation is the whole rollout inspection, not an evidence-only subset: deployed revision, guard triggers and
-  function bodies, `evidence_version` shape, the runtime privilege matrix and the inert reader group. Unrelated drift
+  function bodies, `evidence_version` shape, the runtime privilege matrix and the reader group with its login. Unrelated drift
   therefore defers adjudication too.
 - It runs before the verdict is requested and again before the write unit of work. Not ready ends the call as
   `DEFERRED_NOT_READY`: no correction, no `RESOLVED`, no retry time, no attempt counted.
 - It does not close the window between the second check and the COMMIT. Restore and grant changes still need
   adjudication fenced off (section 9).
-- Consumer obligations: TV3's reader must not serve evidence on a database the same operation rejects; TV5's Manager
-  composes an operation that admits its own database work and decides when to call again for a deferred Dispute (it
-  stays due).
+- An unreadable database counts as not ready: the operation raises `RolloutNotReady` for a database error too.
+- Only the Manager runs it. The reader login cannot: the inspection needs the Manager's own reads. The reader is protected by
+  its exact privileges and by the Manager's gate on both sides of the verdict.
+- TV5's Manager composes an operation that admits its own database work and decides when to call again for a deferred
+  Dispute (it stays due).
 
 ## 9. Restore runbook (D3, no epoch column)
 
@@ -241,7 +266,7 @@ reference version is new, no pair captured before the restore can match after it
 I will return with a bounded epoch proposal rather than weaken the invariant. A malicious superuser or a privileged trigger
 bypass is outside the claim (Q1).
 
-## 10. Native tests mapped to invariants (all NOT_RUN until written and run by CI)
+## 10. Native tests mapped to invariants (written; the result is the CI run on the exact head)
 
 1. Every `INSERT` of either table overwrites a caller-supplied version; a plain read changes nothing.
 2. `UPDATE signed_results` refused for the owner and every runtime login; a reference `UPDATE` of any column but re-versioning
@@ -253,7 +278,9 @@ bypass is outside the claim (Q1).
 4. `DELETE` then re-`INSERT` with the same identifiers invalidates the old verdict (different version pair).
 5. Effective-privilege matrix of section 4 for the real logins, including that the Manager reads neither `seed_value` nor any
    receipt bytes through the new grants, and that no runtime login reaches the reader group.
-6. The group has no member, no `LOGIN`, no `PUBLIC` path; no migration creates a login.
+6. The group has no `LOGIN` and no `PUBLIC` path; it is ready when empty and with the exact login, and not ready for every other
+   member, attribute, membership option, privilege or ownership; no migration or bootstrap creates the login
+   (`test_dispute_evidence_reader_login_postgres.py`).
 7. Downgrade refuses with an `OPEN` Dispute, and a concurrent Dispute creation cannot slip past the check (barrier); it refuses a
    member or an extra privilege on the group; with none of these it removes exactly the section 1 objects and keeps every
    inherited grant and every row; upgrade, downgrade and re-upgrade succeeds.
@@ -262,7 +289,10 @@ bypass is outside the claim (Q1).
 10. `search_path` and qualification: every function pins `pg_catalog`; a hostile object in `public` or the session path changes
     nothing.
 11. Restore: after the runbook of section 9, a restored old receipt and reference pair cannot reuse a verdict captured before.
-12. An incompatible or in-flight consumer fails closed: with a drifted fingerprint the resolver defers and applies nothing.
+12. An incompatible or in-flight consumer fails closed: with a drifted fingerprint, a drifted login or a database error the resolver
+    defers and applies nothing; after the repair the same Dispute resolves.
+13. The verdict is reachable with the login provisioned: the resolver passes the real inspection, and the evidence is read by a native
+    `gpm_evidence_app` session. The comparison in that test is TV2's stand-in; the real reader process is TV3's test.
 
 ## 11. Rollback and landing
 

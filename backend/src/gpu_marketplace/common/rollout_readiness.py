@@ -2029,7 +2029,9 @@ def evidence_shape_problems(connection: Connection) -> list[Problem]:
 
 
 def evidence_reader_problems(connection: Connection, script: ScriptDirectory) -> list[Problem]:
-    """The protected reader group is inert and holds exactly the approved privileges (judged by the 0031 module).
+    """The protected reader group holds exactly the approved privileges and is empty or has its one reserved login.
+
+    The login is judged as strictly as the group; both by the 0031 module, which the Manager runs over catalogs only.
 
     One problem is reported, whatever the number of findings, so that no role, column or ACL detail leaves this module.
     """
