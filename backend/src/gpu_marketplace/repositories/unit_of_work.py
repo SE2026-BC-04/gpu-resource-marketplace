@@ -297,12 +297,12 @@ class PostgresUnitOfWork:
     their values belong to the runtime budget, not to this module.
 
     A call may carry an optional keyword-only ``budget_ms`` (DEC-P3-INDEXER-UOW-BUDGET-01): a positive ``int`` counted
-    from the moment ``read`` or ``write`` is entered, so time spent queued before the call counts. Without it nothing
-    changes. With it, the call is refused with :class:`DependencyUnavailable` before any checkout when less than
+    from the moment ``read`` or ``write`` is entered. Time queued before that entry is not seen here: a caller that
+    queues passes what is actually left when its worker makes the call. Without it nothing changes. With it, the call is refused with :class:`DependencyUnavailable` before any checkout when less than
     ``budget_floor_ms`` remains, and the remaining budget is read again after the checkout, where the transaction
-    timeouts are first set, and once more at the handoff to the body, where the timeouts are set again and a call
-    below the floor is refused. ``lock_timeout`` and ``statement_timeout`` are then ``min(configured, remaining)`` at
-    that last read, never larger than configured.
+    timeouts are first set, at the handoff to the body, where the timeouts are set again, and once more after that
+    last setting; a call below the floor at any of these is refused and its body never runs. ``lock_timeout`` and
+    ``statement_timeout`` are ``min(configured, remaining)`` as read at the handoff, never larger than configured.
 
     What a budget does not do: ``SET LOCAL`` bounds each later statement of the body by the remaining time at that
     instant, it is not a deadline for the whole call. Pool checkout, driver connect, the statements that run before
@@ -479,6 +479,7 @@ class PostgresUnitOfWork:
             # The marker and read-only statements used time: take the remaining budget again at the handoff to the
             # body (refusing below the floor) and clamp both timeouts to it, so neither outlives the budget.
             self._set_timeouts(session, self._remaining_ms(deadline))
+            self._remaining_ms(deadline)  # those statements used time too: below the floor the body never starts
         return marker
 
     def _set_timeouts(self, session: Session, remaining: int | None) -> None:
