@@ -1,4 +1,4 @@
-# TV3 landing packet for #338, 2026-12-24
+# TV3 final landing packet for #338, 2026-12-24
 
 Agent-assisted evidence, not a human review, approval, acceptance or activation authority. It answers TV1 `8031686563` and
 `8033823840` (D9 to D12) and `8034051954` (D13 to D16), and supersedes the status in `TV3_FINAL_CLOSURE_PACKET.md` where the two differ.
@@ -7,10 +7,10 @@ Agent-assisted evidence, not a human review, approval, acceptance or activation 
 
 | Item | Value |
 |---|---|
-| main / base | `6f16290dc5b3a143069f9f3b1548c40f703276d3` |
-| code revision of this packet | `eb9e8406` (this document is committed on top of it) |
-| previous revision with green Full and Concurrency CI | `421aa557`, tree `7e2002e3` |
-| producer #337 | `e2635919`, tree `742e7860`; **not merged into #338**, it lands first (D9 final direction) |
+| main / base | `2ac606ceb7b5`, tree `742e7860`: #337 landed; same tree as its head `e2635919` |
+| code HEAD | `fec3c131`, tree `7929e8e34eed39a1a29b9552a7da3d4d185f5cb5` (this document is committed on top of it) |
+| integration | `edd50df0` ordinary merge of main; `fec3c131` ordinary merge of the TV3 real-reader cases. No conflict, no rebase or cherry-pick; #337 ancestry is kept |
+| previous #338 head with green CI | `d4678636`: Full CI `51593437835` (19/19 jobs), concurrency `51593437812` |
 
 The final HEAD and its CI runs are reported on #338, because a document cannot name the commit that contains it.
 
@@ -23,6 +23,7 @@ The final HEAD and its CI runs are reported on #338, because a document cannot n
 | `d70c1f73`, `3bc09b4c` | D11: `read_current_pin` is the public pin reader; `chain_relay/pinned_manifest.py` derives the four stream keys from the pinned bytes, with the same authority, no default and no fallback; D9 isolation tests |
 | `b4904313` | D13: one stuck alarm per claim across expiry, unknown closes and the retry schedule. Six regression cases; four failed before the fix |
 | `eb9e8406` | D14: smoke test of the composition the Manager process builds |
+| `fec3c131` | the real-reader cases run on migration 0031 behind the real rollout inspection with the approved `gpm_evidence_app` login, replacing the no-op readiness; 14 membership drifts, database errors, unreachable and blocked reader |
 
 ## 3. Evidence
 
@@ -35,10 +36,12 @@ The final HEAD and its CI runs are reported on #338, because a document cannot n
 | Inert checks with the built API app, and API auth mount tests | `1d2327b4` | 27 PASS |
 | Faucet sweep, unknown-report and finish tests after D13 | `b4904313` | 171 PASS |
 | Default-composition smoke test (D14) | `eb9e8406` | 3 PASS |
-| Real reader with 0031, approved `gpm_evidence_app`, real rollout inspection | local `fe722d36`, tree `d5850a6f` (#338 + #337 `e2635919` + TV3 reader cases) | 60 of 60 PASS on PostgreSQL 16.15, cluster cleanup PASS, log SHA-256 prefix `f6939676bdfe1538` |
+| **Native Reader acceptance** on the integrated tree | `fec3c131` | **60 of 60 PASS**, PostgreSQL 16.15, cluster cleanup PASS, log SHA-256 prefix `3c144986b1bd1bb5` |
+| Inert, Faucet, pin and reader unit tests on the same tree (`7929e8e3`, built locally before the merge) | tree `7929e8e3` | 587 PASS, 1 SKIP |
+| 0031 and resolver suites with TV2's login rule | local `fe722d36` (#338 before D13 + `e2635919`) | 426 PASS, 0 skipped, 0 failed; hosted CI on the final HEAD covers them again |
 
-The reader cases need migration 0031, so they are **not** in #338. They are merged with an ordinary merge after #337 lands, and CI
-runs again then. Until then this is local evidence on a combined tree, not CI evidence for #338.
+The reader cases are part of #338. Their runner is `backend/tests/disputes/run_reader_0031_native.py`, which needs a local
+PostgreSQL 16 and owns a throwaway cluster.
 
 ## 4. D9 and D14: inert surfaces
 
@@ -129,12 +132,14 @@ copied from an outside project. Third-party code enters through the package mana
 first-party contracts are `UNLICENSED`. TV3 cannot confirm rights for other members' contributions; TV1 confirms. No licence is
 selected and no public distribution is authorised.
 
-## 8. Landing order and what is still owed
+## 8. What is still owed before merge
 
-1. #337: final CI, review and landing (TV2, TV1). It is open at `e2635919`.
-2. #338: ordinary merge of the actual latest main, then of the TV3 reader cases; native reader run; Full CI and Concurrency CI
-   on the final HEAD; this packet updated with exact HEAD, tree and base.
-3. D1 native replay by a non-author (TV2) and the final independent review. TV3 cannot do either.
-4. TV1 confirms source-use rights (section 7) and accepts the deferrals of sections 4 and 5.
+1. Full CI and Concurrency CI green on the final HEAD (reported on #338).
+2. **D1 native replay by a non-author (TV2): NOT_RUN.** TV3 wrote D1 and does not count its own run. From `backend/`, with a
+   disposable PostgreSQL 16 and Anvil configured as for the other native tests:
+   `python -m pytest tests/test_recovery_reconciler_anvil_native.py tests/test_recovery_reconciler_block_proof.py tests/test_recovery_inventory.py -rs`
+3. Final independent review.
+4. TV1: confirm the members' source-use rights (section 7), accept the deferrals of sections 4 and 5, and approve the merge.
+   TV3 does not merge or mark the pull request ready.
 
 Activation, mounting, funded E2E acceptance and public image release stay separate HOLD gates. No self-merge.
