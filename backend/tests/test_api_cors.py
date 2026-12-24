@@ -1,3 +1,4 @@
+import asyncio
 from uuid import uuid4
 
 from fastapi import Header
@@ -51,6 +52,59 @@ def _client(*, raise_server_exceptions: bool = True) -> TestClient:
     return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
+def _preflight(
+    path: str,
+    method: str,
+    request_headers: str,
+    *,
+    origin: str = ALLOWED_ORIGIN,
+) -> tuple[int, dict[bytes, bytes]]:
+    app = create_app(
+        Settings(
+            _env_file=None,
+            cors_origins=[ALLOWED_ORIGIN],
+            jwt_secret=JWT_SECRET,
+            listing_cursor_secret=LISTING_CURSOR_SECRET,
+            jobs_cursor_secret=JOBS_CURSOR_SECRET,
+        ),
+        database_probe=lambda: True,
+    ).build_middleware_stack()
+    messages = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        messages.append(message)
+
+    asyncio.run(
+        app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.4"},
+                "http_version": "1.1",
+                "method": "OPTIONS",
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "root_path": "",
+                "headers": [
+                    (b"origin", origin.encode()),
+                    (b"access-control-request-method", method.encode()),
+                    (b"access-control-request-headers", request_headers.encode()),
+                ],
+                "client": ("127.0.0.1", 1),
+                "server": ("test", 80),
+            },
+            receive,
+            send,
+        )
+    )
+    start = next(message for message in messages if message["type"] == "http.response.start")
+    return start["status"], dict(start["headers"])
+
+
 def _normalized_headers(response) -> dict[str, str]:
     return {name.lower(): value for name, value in response.headers.items()}
 
@@ -83,22 +137,65 @@ def test_allowed_origin_can_read_request_id_on_401_403_and_422() -> None:
 
 
 def test_login_post_preflight_allows_contract_methods_and_content_type() -> None:
-    with _client() as client:
-        response = client.options(
-            "/api/v1/auth/login",
-            headers={
-                "Origin": ALLOWED_ORIGIN,
-                "Access-Control-Request-Method": "POST",
-                "Access-Control-Request-Headers": "content-type",
-            },
-        )
+    status, headers = _preflight("/api/v1/auth/login", "POST", "content-type")
 
-    assert response.status_code == 200
-    assert response.headers["access-control-allow-origin"] == ALLOWED_ORIGIN
-    allowed_methods = response.headers["access-control-allow-methods"]
+    assert status == 200
+    assert headers[b"access-control-allow-origin"] == ALLOWED_ORIGIN.encode()
+    allowed_methods = headers[b"access-control-allow-methods"].decode()
     assert all(method in allowed_methods for method in ("GET", "POST", "PATCH"))
-    assert "DELETE" not in allowed_methods
-    assert "content-type" in response.headers["access-control-allow-headers"].lower()
+    assert "DELETE" in allowed_methods
+    assert b"content-type" in headers[b"access-control-allow-headers"].lower()
+
+
+def test_attachment_delete_preflight_allows_delete_and_authorization() -> None:
+    path = "/api/v1/artifacts/00000000-0000-4000-8000-000000000001"
+    status, headers = _preflight(path, "DELETE", "authorization")
+
+    assert status == 200
+    assert headers[b"access-control-allow-origin"] == ALLOWED_ORIGIN.encode()
+    assert b"DELETE" in headers[b"access-control-allow-methods"]
+    assert b"authorization" in headers[b"access-control-allow-headers"].lower()
+
+
+def test_attachment_delete_preflight_rejects_unconfigured_origin() -> None:
+    status, headers = _preflight(
+        "/api/v1/artifacts/00000000-0000-4000-8000-000000000001",
+        "DELETE",
+        "authorization",
+        origin="https://untrusted.example",
+    )
+
+    assert status == 400
+    assert b"access-control-allow-origin" not in headers
+
+
+def test_attachment_upload_preflight_allows_the_approved_request_headers() -> None:
+    status, headers = _preflight(
+        "/api/v1/artifacts/uploads",
+        "POST",
+        "authorization,content-type,idempotency-key,x-artifact-purpose,x-artifact-sha256",
+    )
+
+    assert status == 200
+    assert headers[b"access-control-allow-origin"] == ALLOWED_ORIGIN.encode()
+    allowed_headers = headers[b"access-control-allow-headers"].lower()
+    assert b"authorization" in allowed_headers
+    assert b"content-type" in allowed_headers
+    assert b"idempotency-key" in allowed_headers
+    assert b"x-artifact-purpose" in allowed_headers
+    assert b"x-artifact-sha256" in allowed_headers
+
+
+def test_attachment_upload_preflight_rejects_unconfigured_origin() -> None:
+    status, headers = _preflight(
+        "/api/v1/artifacts/uploads",
+        "POST",
+        "authorization,content-type,idempotency-key,x-artifact-purpose,x-artifact-sha256",
+        origin="https://untrusted.example",
+    )
+
+    assert status == 400
+    assert b"access-control-allow-origin" not in headers
 
 
 def test_authenticated_get_preflight_and_request_allow_authorization() -> None:
