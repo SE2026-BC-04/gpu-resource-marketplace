@@ -85,6 +85,21 @@ describe("Disputes API client", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it("counts emoji as Unicode code points at the 1000 point boundary", async () => {
+    const acceptedReason = "🙂".repeat(600);
+    const acceptedSend = vi.fn().mockResolvedValue(response(dispute({ reason: acceptedReason }), 201));
+    const acceptedApi = createDisputesApiFromAuthorizedFetch(acceptedSend);
+
+    await expect(acceptedApi.fileForJob(JOB_ID, acceptedReason)).resolves.toEqual(
+      dispute({ reason: acceptedReason }),
+    );
+
+    const rejectedSend = vi.fn();
+    const rejectedApi = createDisputesApiFromAuthorizedFetch(rejectedSend);
+    await expect(rejectedApi.fileForJob(JOB_ID, "🙂".repeat(1_001))).rejects.toThrow("1..1000");
+    expect(rejectedSend).not.toHaveBeenCalled();
+  });
+
   it("maps ambiguous dependency failure to a redacted error without retrying", async () => {
     const send = vi.fn().mockResolvedValue(response({
       error: { code: "DEPENDENCY_UNAVAILABLE", message: "private commit/readback detail", request_id: REQUEST_ID },

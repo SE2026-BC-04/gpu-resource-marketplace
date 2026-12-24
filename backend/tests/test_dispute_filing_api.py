@@ -7,7 +7,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from gpu_marketplace.api.app import create_app
-from gpu_marketplace.api.dispute_filing import create_dispute_filing_router
+from gpu_marketplace.api.dispute_filing import _valid_reason, create_dispute_filing_router
 from gpu_marketplace.common.config import Settings
 from gpu_marketplace.disputes.filing_ports import Filed, FilingRefused, FilingRequest
 from gpu_marketplace.disputes.policy import FilingRefusal
@@ -178,6 +178,7 @@ def test_nonowner_client_is_hidden_by_the_provider_refusal() -> None:
         (b'{"reason":"first","reason":"second"}', 400, "INVALID_JSON"),
         (b'{"reason":"   "}', 422, "VALIDATION_ERROR"),
         ((b'{"reason":"' + b"a" * 1001 + b'"}'), 422, "VALIDATION_ERROR"),
+        ((b'{"reason":"' + "🙂".encode() * 1_001 + b'"}'), 422, "VALIDATION_ERROR"),
         ((b'{"reason":"' + b"a" * 16_384 + b'"}'), 413, "PAYLOAD_TOO_LARGE"),
         (b'{"reason":"\\ud800"}', 422, "VALIDATION_ERROR"),
     ],
@@ -312,6 +313,35 @@ def test_reason_limit_accepts_1000_unicode_codepoints() -> None:
         response = client.post(
             f"/api/v1/jobs/{JOB_ID}/dispute", json={"reason": reason}
         )
+
+    assert response.status_code == 201
+    assert response.json()["reason"] == reason
+    assert filer.calls[0].reason == reason
+
+
+def test_reason_limit_counts_astral_emoji_as_unicode_codepoints() -> None:
+    assert _valid_reason("🙂" * 600)
+    assert not _valid_reason("🙂" * 1_001)
+
+
+def test_route_accepts_600_emoji_dispute_reason() -> None:
+    reason = "🙂" * 600
+    filer = FakeFiler()
+    reader = FakeReader(
+        record=DisputeReadRecord(
+            id=DISPUTE_ID,
+            job_id=JOB_ID,
+            status="OPEN",
+            decision=None,
+            reason=reason,
+            filed_at=FILED_AT,
+            resolved_at=None,
+            decision_reason=None,
+        )
+    )
+
+    with client_for(filer, reader) as client:
+        response = client.post(f"/api/v1/jobs/{JOB_ID}/dispute", json={"reason": reason})
 
     assert response.status_code == 201
     assert response.json()["reason"] == reason

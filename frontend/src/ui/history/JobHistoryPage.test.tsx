@@ -324,6 +324,48 @@ describe("JobHistoryPage", () => {
     expect(getForJob).not.toHaveBeenCalled();
   });
 
+  it("allows 600 emoji while enforcing the 1000 Unicode code point limit", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333385", "COMPLETED");
+    const reason = "🙂".repeat(600);
+    const fileForJob = vi.fn().mockResolvedValue(dispute(completed.id, { reason }));
+    render(<JobHistoryPage
+      api={apiWith(vi.fn().mockResolvedValue({ items: [completed], next_cursor: null }))}
+      disputesApi={disputesApiWith(vi.fn(), fileForJob)}
+      user={CLIENT}
+    />);
+    const row = await screen.findByRole("listitem");
+    fireEvent.click(within(row).getByRole("button", { name: "File dispute" }));
+
+    const textbox = within(row).getByRole("textbox", { name: "Dispute reason" });
+    expect(textbox).not.toHaveAttribute("maxlength");
+    fireEvent.change(textbox, { target: { value: reason } });
+    expect(within(row).getByText("600 / 1000 Unicode code points")).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "Submit dispute" })).toBeEnabled();
+    fireEvent.click(within(row).getByRole("button", { name: "Submit dispute" }));
+
+    expect(await within(row).findByText("Persisted dispute record. Status: Open.")).toBeInTheDocument();
+    expect(fileForJob).toHaveBeenCalledWith(completed.id, reason, expect.any(AbortSignal));
+  });
+
+  it("blocks dispute filing above 1000 Unicode code points", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333386", "COMPLETED");
+    const fileForJob = vi.fn();
+    render(<JobHistoryPage
+      api={apiWith(vi.fn().mockResolvedValue({ items: [completed], next_cursor: null }))}
+      disputesApi={disputesApiWith(vi.fn(), fileForJob)}
+      user={CLIENT}
+    />);
+    const row = await screen.findByRole("listitem");
+    fireEvent.click(within(row).getByRole("button", { name: "File dispute" }));
+    fireEvent.change(within(row).getByRole("textbox", { name: "Dispute reason" }), {
+      target: { value: "🙂".repeat(1_001) },
+    });
+
+    expect(within(row).getByText("1001 / 1000 Unicode code points")).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "Submit dispute" })).toBeDisabled();
+    expect(fileForJob).not.toHaveBeenCalled();
+  });
+
   it("does not offer filing for SYSTEM_FAULT, cancelled Jobs, or non-Client roles", async () => {
     const systemFault = { ...job("33333333-3333-4333-8333-333333333382", "FAILED"), failure_reason: "SYSTEM_FAULT" as const };
     const cancelled = job("33333333-3333-4333-8333-333333333383", "CANCELLED");

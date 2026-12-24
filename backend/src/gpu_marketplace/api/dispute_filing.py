@@ -40,7 +40,7 @@ from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
 logger = logging.getLogger(__name__)
 PrincipalProvider = Callable[..., AuthenticatedPrincipal]
 MAX_DISPUTE_BODY_BYTES = 16_384
-MAX_REASON_CHARACTERS = 1_000
+MAX_REASON_CODEPOINTS = 1_000
 
 
 class DisputeFilingAPIRoute(APIRoute):
@@ -278,7 +278,7 @@ def _valid_reason(value: object) -> bool:
     ):
         return False
     normalized = value.strip()
-    return bool(normalized) and len(normalized) <= MAX_REASON_CHARACTERS
+    return bool(normalized) and len(normalized) <= MAX_REASON_CODEPOINTS
 
 
 def _timezone_aware(value: object) -> bool:

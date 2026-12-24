@@ -123,10 +123,11 @@ export function createDisputesApiFromAuthorizedFetch(send: AuthorizedFetch): Dis
     },
     async fileForJob(jobId, reason, signal) {
       if (!UUID_V4.test(jobId)) throw new TypeError("job_id must be a canonical lowercase UUIDv4");
-      if (typeof reason !== "string") throw new TypeError("reason must contain 1..1000 characters");
+      if (typeof reason !== "string") throw new TypeError("reason must contain 1..1000 Unicode code points");
       const normalizedReason = reason.trim();
-      if (normalizedReason.length < 1 || [...normalizedReason].length > 1000) {
-        throw new TypeError("reason must contain 1..1000 characters");
+      const codepointCount = [...normalizedReason].length;
+      if (codepointCount < 1 || codepointCount > 1000) {
+        throw new TypeError("reason must contain 1..1000 Unicode code points");
       }
       let response: Response;
       try {

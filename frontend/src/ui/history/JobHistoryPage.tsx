@@ -64,6 +64,7 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
   const disputeGeneration = useRef(0);
   const [filingJobId, setFilingJobId] = useState<string | null>(null);
   const [filingReason, setFilingReason] = useState("");
+  const filingReasonCodepoints = [...filingReason].length;
   const [filingState, setFilingState] = useState<DisputeFilingState | null>(null);
   const filingController = useRef<AbortController | null>(null);
   const filingAttempt = useRef(0);
@@ -330,18 +331,21 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
                         <textarea
                           id={`job-dispute-reason-${job.id}`}
                           required
-                          maxLength={1000}
+                          aria-describedby={`job-dispute-reason-count-${job.id}`}
                           rows={4}
                           value={filingReason}
                           onChange={(event) => setFilingReason(event.target.value)}
                           disabled={filingForJob?.pending === true || filingForJob?.retryBlocked === true}
                         />
+                        <p id={`job-dispute-reason-count-${job.id}`}>
+                          {filingReasonCodepoints} / 1000 Unicode code points
+                        </p>
                         {filingForJob?.pending && <p role="status">Submitting dispute…</p>}
                         {filingForJob?.error !== null && filingForJob?.error !== undefined && <div role="alert">
                           <span>{safeFilingError(filingForJob.error)}</span>
                           {filingForJob.outcomeUnknown && <p>The filing outcome is uncertain. Check dispute status before trying again.</p>}
                         </div>}
-                        {!filingForJob?.retryBlocked && <button type="submit" disabled={filingForJob?.pending === true || filingReason.trim().length === 0}>
+                        {!filingForJob?.retryBlocked && <button type="submit" disabled={filingForJob?.pending === true || filingReason.trim().length === 0 || filingReasonCodepoints > 1000}>
                           Submit dispute
                         </button>}
                       </form>}

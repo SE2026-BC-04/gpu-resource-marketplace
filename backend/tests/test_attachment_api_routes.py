@@ -15,12 +15,18 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect, Request
 from gpu_marketplace.api.attachments import (
     DownloadSpoolBudget,
     DownloadSpoolPolicy,
     create_attachment_router,
+    _raise_upload_failure,
 )
-from gpu_marketplace.attachments.consumer import AttachmentConsumer
+from gpu_marketplace.attachments.consumer import (
+    AttachmentConsumer,
+    AttachmentConsumerError,
+    AttachmentConsumerErrorCode,
+)
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from gpu_marketplace.storage.artifact_store import S3ArtifactStore
 from gpu_marketplace.storage.ports import (
@@ -310,6 +316,33 @@ def test_upload_route_rejects_mismatched_bytes_on_idempotent_replay() -> None:
     assert mismatch.json()["error"]["code"] == "VALIDATION_ERROR"
     assert store.upload_calls == 1
     assert store.finalize_calls == 1
+
+
+def test_upload_length_validation_failure_is_not_overridden_by_stream_error_status() -> None:
+    failure = AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
+
+    with pytest.raises(AttachmentConsumerError) as raised:
+        _raise_upload_failure([failure], "STREAM_UNAVAILABLE")
+
+    assert raised.value is failure
+
+
+def test_upload_short_body_with_content_length_mismatch_keeps_validation_error(
+    monkeypatch,
+) -> None:
+    store = UploadMemoryArtifactStore()
+    async def truncated_stream(_request):
+        yield _BODY[:5]
+        raise ClientDisconnect()
+
+    monkeypatch.setattr(Request, "stream", truncated_stream)
+    response = _client(store).post(
+        "/api/v1/artifacts/uploads", content=_BODY, headers=_upload_headers()
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert store.finalize_calls == 0
 
 
 def test_upload_route_rejects_declared_oversize_before_store_access() -> None:

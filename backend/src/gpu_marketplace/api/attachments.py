@@ -301,6 +301,26 @@ def _upload_size(request: Request, *, max_file_bytes: int) -> int:
     return size
 
 
+def _raise_upload_failure(
+    upload_failure: list[AttachmentConsumerError | AttachmentStoreFailure],
+    body_error: str | None,
+) -> None:
+    failure = upload_failure[0]
+    if body_error == "TOO_LARGE":
+        raise HTTPException(status_code=413) from None
+    is_validation_failure = (
+        isinstance(failure, AttachmentConsumerError)
+        and failure.code is AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+    ) or (
+        isinstance(failure, AttachmentStoreFailure)
+        and failure.code
+        in {ArtifactErrorCode.VALIDATION_ERROR, ArtifactErrorCode.DIGEST_MISMATCH}
+    )
+    if body_error == "STREAM_UNAVAILABLE" and not is_validation_failure:
+        raise HTTPException(status_code=503) from None
+    raise failure
+
+
 @dataclass(frozen=True)
 class DownloadSpoolPolicy:
     """Composition-supplied limits; never infer deployment values from a manifest.
@@ -771,11 +791,7 @@ def create_attachment_router(
             ) from None
 
         if upload_failure:
-            if body_error[0] == "TOO_LARGE":
-                raise HTTPException(status_code=413) from None
-            if body_error[0] == "STREAM_UNAVAILABLE":
-                raise HTTPException(status_code=503) from None
-            raise upload_failure[0]
+            _raise_upload_failure(upload_failure, body_error[0])
         result = upload_result[0]
 
         response_model = AttachmentManifestResponse.from_manifest(result.manifest)
