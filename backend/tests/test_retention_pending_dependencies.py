@@ -10,9 +10,9 @@ import pytest
 
 PENDING = (
     (
-        "retention_marker_writer_and_monitor",
-        "Not written: the Manager marker writer and CRITICAL/WARNING monitor over marker_obligation and marker_due. "
-        "0028_dispute_authority grants the Manager the Dispute lifecycle columns it would read; the cadence is TV1's.",
+        "retention_marker_sweep",
+        "The writer and monitor exist (repositories/retention_markers.py, tested in test_retention_markers_postgres.py). "
+        "Not wired: no Manager loop calls them, and the cadence and budget are TV1's (PENDING_PARAMS).",
     ),
     (
         "funded_cleanup_obligations",

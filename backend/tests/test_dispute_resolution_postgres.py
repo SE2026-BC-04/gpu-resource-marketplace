@@ -22,6 +22,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from dispute_pg_support import (
+    API_LOGIN,
     MANAGER_LOGIN,
     Disputable,
     blocked_on_lock,
@@ -30,13 +31,16 @@ from dispute_pg_support import (
     revoke_authority_grants,
     seed_job as _seed_job,
     wait_for,
+    window_closed,
 )
 from gpu_marketplace.disputes.comparison_ports import Comparison, DisputeSubject, Refusal, Refused
 from gpu_marketplace.disputes.comparison import COMPARISON_RULE_REVISION
 from gpu_marketplace.disputes.resolution_ports import EvidenceVersion, ProtectedVerdict, Resolution, ResolutionState
 from gpu_marketplace.jobs.reputation_policy import ReputationCategory as C
-from gpu_marketplace.disputes.policy import next_retry_due
+from gpu_marketplace.disputes.filing_ports import Filed, FilingRefused, FilingRequest
+from gpu_marketplace.disputes.policy import DISPUTE_WINDOW, FilingRefusal, next_retry_due
 from gpu_marketplace.jobs.cancel_ports import CommitOutcomeUnknown
+from gpu_marketplace.repositories.dispute_filing import PostgresDisputeFiling
 from gpu_marketplace.repositories.dispute_resolution import PostgresDisputeResolution
 from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
 from test_manager_phase3_chain_index_resource_adapter import _owned_resources, _shutdown
@@ -794,3 +798,49 @@ def test_rows_restored_with_their_old_versions_cannot_reuse_a_verdict_after_the_
 
     assert outcome == Resolution(ResolutionState.RETRY_SCHEDULED, UUID(dispute_id))
     assert_stale_verdict_wrote_nothing(owner, dispute_id, seeded, before)
+
+
+def test_bacc_r06_r07_a_filing_and_the_resolution_race_across_the_cutoff_and_correct_once(
+    owner: Engine, native  # noqa: F811
+) -> None:
+    """B-ACC R06/R07: a lawful Dispute, then its resolution and a second filing wait on one Job lock while 168h pass."""
+    seeded = seed_job(owner, terminal_age=DISPUTE_WINDOW - timedelta(seconds=6))
+    filing = PostgresDisputeFiling(native(API_LOGIN), lock_timeout_ms=10_000, statement_timeout_ms=15_000)
+    request = FilingRequest(requester_id=UUID(seeded.client_id), job_id=UUID(seeded.job_id), reason="wrong outcome")
+    opened = filing.file(request)
+    assert isinstance(opened, Filed)
+    adapter = resolver(native, mismatch(C.WORKER_FAULT))
+
+    holder = owner.connect()
+    try:
+        holder.exec_driver_sql("BEGIN")
+        holder.execute(text("SELECT id FROM jobs WHERE id = :j FOR UPDATE"), {"j": seeded.job_id})
+        with ThreadPoolExecutor(2) as pool:
+            resolving = pool.submit(adapter.resolve, opened.dispute_id)
+            wait_for(lambda: blocked_on_lock(owner, MANAGER_LOGIN), what="the resolution to wait")
+            again = pool.submit(filing.file, request)
+            wait_for(lambda: blocked_on_lock(owner, API_LOGIN), what="the second filing to wait")
+            wait_for(lambda: window_closed(owner, seeded.job_id), what="the window to close")
+            holder.rollback()
+            resolved, second = resolving.result(30), again.result(30)
+    finally:
+        holder.close()
+
+    # Filed inside the window, resolved after it: the cutoff bounds filing, never adjudication.
+    assert (resolved.state, resolved.decision, resolved.correction_applied) == (ResolutionState.RESOLVED, "UPHELD", True)
+    assert second in (FilingRefused(FilingRefusal.ALREADY_FILED), FilingRefused(FilingRefusal.WINDOW_CLOSED))
+    assert adapter.resolve(opened.dispute_id).state is ResolutionState.ALREADY_RESOLVED
+    with owner.connect() as c:
+        row = c.execute(
+            text(
+                "SELECT (SELECT count(*) FROM disputes WHERE job_id = :j) AS disputes, effective_category,"
+                " correction_version, corrected_by_dispute_id FROM job_reputation_contributions WHERE job_id = :j"
+            ),
+            {"j": seeded.job_id},
+        ).one()
+        totals = c.execute(
+            text("SELECT successful_jobs, worker_fault_jobs FROM worker_reputation_aggregates WHERE worker_id = :w"),
+            {"w": seeded.worker_id},
+        ).one()
+    assert tuple(row) == (1, "WORKER_FAULT", 1, opened.dispute_id)
+    assert tuple(totals) == (0, 1)

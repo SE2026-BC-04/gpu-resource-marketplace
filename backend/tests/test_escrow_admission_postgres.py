@@ -382,6 +382,66 @@ def seed_chain(
             )
 
 
+def seed_next_bound_escrow(owner: Engine, value: QuoteTerms, action_id: bytes) -> None:  # noqa: F811
+    """A second finalized ``BOUND`` escrow on the stream ``seed_chain`` started, in its blocks 13 and 14 (fixture authority)."""
+    stream = value.deployment
+    with owner.begin() as connection:
+        connection.execute(text("SET LOCAL session_replication_role = replica"))
+        _chain_block(connection, stream, 13)
+        funding = _chain_event(connection, stream, 13, [FUNDED_TOPIC, value.escrow_id])
+        _chain_block(connection, stream, 14)
+        binding = _chain_event(
+            connection, stream, 14, [BOUND_TOPIC, value.escrow_id, action_id], action=(action_id, ACTION_DIGEST)
+        )
+        connection.execute(
+            text(
+                "INSERT INTO chain_escrows (chain_id, contract, deployment_id, escrow_id, payer, payee, amount,"
+                " expires_at, state, funding_tx_hash, funding_log_index, binding_tx_hash, binding_log_index, version)"
+                " VALUES (:chain, :contract, :deployment, :escrow, :payer, :payee, CAST(:amount AS numeric), :expires, 2,"
+                " :funding, 0, :binding, 0, 2)"
+            ),
+            _key(stream)
+            | {
+                "escrow": value.escrow_id,
+                "payer": value.payer,
+                "payee": value.payee,
+                "amount": str(value.amount),
+                "expires": value.expires_at,
+                "funding": funding,
+                "binding": binding,
+            },
+        )
+        connection.execute(
+            text(
+                "INSERT INTO chain_actions (id, chain_id, target_contract, deployment_id, action_id, kind, selector,"
+                " calldata, call_fingerprint, expected_digest, business_id, obligation_id, state, close_block_number,"
+                " close_block_hash, close_digest, event_tx_hash, event_log_index) VALUES (:id, :chain, :contract,"
+                " :deployment, :action, 'BIND', :selector, :selector, :fingerprint, :digest, :business, :obligation,"
+                " 'SUCCEEDED', 14, :block_hash, :close_digest, :event_tx, 0)"
+            ),
+            _key(stream)
+            | {
+                "id": uuid4(),
+                "action": action_id,
+                "selector": b"\x01\x02\x03\x04",
+                "fingerprint": b"\x08" * 32,
+                "digest": ACTION_DIGEST,
+                "business": value.escrow_id,
+                "obligation": _intent_of(connection, value.escrow_id),
+                "block_hash": (14).to_bytes(32, "big"),
+                "close_digest": b"\x05" * 32,
+                "event_tx": binding,
+            },
+        )
+        connection.execute(
+            text(
+                "UPDATE indexer_checkpoints SET block_number = 14, block_hash = :hash WHERE chain_id = :chain"
+                " AND contract = :contract AND deployment_id = :deployment"
+            ),
+            _key(stream) | {"hash": (14).to_bytes(32, "big")},
+        )
+
+
 def expire(owner: Engine, intent_id: UUID) -> None:  # noqa: F811
     """Fixture authority: the admission deadline has passed (``admit_by`` is a frozen request column)."""
     with owner.begin() as connection:
@@ -501,6 +561,34 @@ def test_ba03_two_admissions_of_one_intent_make_one_job(candidate, unit, store, 
     assert results == [AdmitResult.ADMITTED, AdmitResult.ALREADY_ADMITTED]
     assert counts(candidate)["jobs"] == 1
     assert outcomes[0].job_id == outcomes[1].job_id
+
+
+def test_bacc_r03_b02_competing_admissions_of_two_intents_make_one_job_each(  # noqa: ANN001
+    candidate, unit, store, market
+) -> None:
+    """B-ACC R03/B02: two intents of one Listing, each admitted twice at once. One queued Job per intent, no shared Job."""
+    first = funded_intent(store, market)
+    other = terms(escrow_id=b"\x0c" * 32)
+    second = store.create_intent(new_intent(market, request_key="request-key-2")).intent.intent_id
+    assert publish(store, market[0], second, other).result is QuoteResult.PUBLISHED
+    seed_escrow(candidate, terms())
+    seed_next_bound_escrow(candidate, other, b"\xa3" * 32)
+
+    intents = (first, second, first, second)
+    outcomes = race(*[lambda intent=intent: admit(build(unit), market, intent) for intent in intents])
+
+    jobs = {}
+    for intent in (first, second):
+        mine = [outcome for outcome, name in zip(outcomes, intents, strict=True) if name == intent]
+        assert sorted(str(outcome.result) for outcome in mine) == [AdmitResult.ADMITTED, AdmitResult.ALREADY_ADMITTED]
+        assert mine[0].job_id == mine[1].job_id
+        assert decision(candidate, intent) == ("ADMITTED", mine[0].job_id, True)
+        jobs[intent] = mine[0].job_id
+    assert jobs[first] != jobs[second]
+    assert counts(candidate) == {"jobs": 2, "simulation_references": 2, "allocations": 0, "chain_actions": 0}
+    with candidate.connect() as connection:
+        queued = connection.execute(text("SELECT id, enqueue_seq FROM jobs WHERE status = 'QUEUED'")).all()
+    assert {row.id for row in queued} == set(jobs.values()) and len({row.enqueue_seq for row in queued}) == 2
 
 
 def test_ba04_a_decided_replay_checks_nothing_afresh(candidate, store, admission, market) -> None:  # noqa: ANN001
