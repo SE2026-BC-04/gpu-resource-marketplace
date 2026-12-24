@@ -57,7 +57,6 @@ def _serve(
     *,
     expected_database: str,
     expected_instance_sha256: str,
-    expected_alembic_revision: str,
 ) -> None:  # noqa: ANN001
     from gpu_marketplace.common.config import Settings
     import uvicorn
@@ -75,9 +74,11 @@ def _serve(
                 if current_database != expected_database or current_role != "gpm_api_app" or current_schema != "public":
                     raise DisposableApiReplicaError("API replica live database identity does not match the disposable target")
                 identity = database_identity_from_connection(connection)
-                revision = connection.execute(text("SELECT version_num FROM public.alembic_version")).scalars().all()
-                if identity["server_instance_sha256"] != expected_instance_sha256 or revision != [expected_alembic_revision]:
-                    raise DisposableApiReplicaError("API replica is connected to a different fixture or schema revision")
+                # The owner preflight verifies the exact Alembic revision before
+                # spawning replicas. gpm_api_app deliberately cannot read that
+                # migration table; each child verifies the same server instance.
+                if identity["server_instance_sha256"] != expected_instance_sha256:
+                    raise DisposableApiReplicaError("API replica is connected to a different fixture instance")
             process_generation = process_start_identity(os.getpid())
             if process_generation is None:
                 raise DisposableApiReplicaError("API replica process generation could not be attested")
@@ -253,7 +254,6 @@ def run_replicas(
             kwargs={
                 "expected_database": expected_database,
                 "expected_instance_sha256": identity["server_instance_sha256"],
-                "expected_alembic_revision": expected_alembic_revision,
             },
             name=f"perf736-api-{index + 1}",
         )

@@ -165,7 +165,7 @@ def test_api_child_must_use_exact_local_disposable_database_and_runtime_role() -
         ("gpu_marketplace_perf736_test_other", "gpm_api_app", 1001, "0015_job_purge", False),
         ("gpu_marketplace_perf736_test_unit", "gpm_manager_app", 1001, "0015_job_purge", False),
         ("gpu_marketplace_perf736_test_unit", "gpm_api_app", 2002, "0015_job_purge", False),
-        ("gpu_marketplace_perf736_test_unit", "gpm_api_app", 1001, "0014_recovery", False),
+        ("gpu_marketplace_perf736_test_unit", "gpm_api_app", 1001, "0014_recovery", True),
     ],
 )
 def test_api_child_verifies_live_database_identity_before_serving(
@@ -205,10 +205,11 @@ def test_api_child_verifies_live_database_identity_before_serving(
         SimpleNamespace(put=reports.append),
         expected_database=expected_database,
         expected_instance_sha256=expected_identity["server_instance_sha256"],
-        expected_alembic_revision="0015_job_purge",
     )
 
     assert engine.disposed is True
+    # Migration revision is owner-attested before launch; this role must never
+    # need SELECT on public.alembic_version.
     if should_serve:
         assert served == [True]
         assert reports == [{
@@ -221,6 +222,43 @@ def test_api_child_verifies_live_database_identity_before_serving(
     else:
         assert served == []
         assert reports == [{"state": "REFUSED", "base_url": "http://127.0.0.1:59188", "pid": os.getpid()}]
+
+
+def test_api_child_with_restricted_native_postgres_role(monkeypatch) -> None:
+    """The real API role cannot read Alembic, yet may attest its DB identity."""
+    from sqlalchemy import create_engine, text
+    from gpu_marketplace.common import config
+    from gpu_marketplace.api import __main__ as api_main
+    import uvicorn
+
+    database_url = os.environ.get("PR335_NATIVE_API_DATABASE_URL")
+    if not database_url:
+        pytest.skip("native disposable PostgreSQL role is not configured")
+    engine = create_engine(database_url, hide_parameters=True)
+    try:
+        with engine.connect() as connection:
+            database, role, schema = connection.execute(
+                text("SELECT current_database(), current_user, current_schema()")
+            ).one()
+            assert role == "gpm_api_app" and schema == "public"
+            assert connection.execute(text(
+                "SELECT has_table_privilege(current_user, 'public.alembic_version', 'SELECT')"
+            )).scalar_one() is False
+            expected_identity = database_identity_from_connection(connection)
+    finally:
+        engine.dispose()
+
+    monkeypatch.setattr(config, "Settings", lambda **_kwargs: SimpleNamespace(database_url=database_url))
+    monkeypatch.setattr(api_main, "_application", lambda _settings: object())
+    served: list[bool] = []
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: served.append(True))
+    reports: list[dict[str, object]] = []
+    _serve(
+        "127.0.0.1", 59188, SimpleNamespace(put=reports.append),
+        expected_database=database, expected_instance_sha256=expected_identity["server_instance_sha256"],
+    )
+    assert served == [True]
+    assert reports[0]["state"] == "VERIFIED"
 
 
 def test_run_replicas_rejects_unrestored_fixture_before_spawning_api(monkeypatch, tmp_path: Path) -> None:
