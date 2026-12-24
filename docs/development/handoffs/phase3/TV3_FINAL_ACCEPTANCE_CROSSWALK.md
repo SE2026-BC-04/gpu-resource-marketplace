@@ -789,3 +789,10 @@ No test was rerun, no acceptance or ACK state changed, no legal or release accep
 
 C-row statuses above are unchanged: C-ESCROW / C04C has the finality source implemented locally and stays BLOCKED on G3
 apply and on inventory outside the projection; C-ACC stays NOT_RUN as a composed system.
+
+### Follow-up, same day (local)
+
+- D4 reconciliation: 168 of the earlier 174 named rows are in the register; 6 are missing (CVE-2026-146838, `libc6` and `libc-bin`, three images); 99 expanded image rows of the register are not in the earlier one (98 had a listed fix, removal not verified; CVE-2026-8376 frontend unverified); the 8 unnamed rows stay unmapped. Nothing closed or waived.
+- D1 review against `8023520223`: fence order, single actions/attempts statement, no RPC in the transaction and no partial inventory hold. The report had dropped projection provenance columns; fixed with tests, not yet published.
+- D2: the faucet unit-of-work wrapper can replace an error with `ValueError` for an unsettled cleanup report; no production path found; owner TV5, not changed.
+- TV4 pin handoff (`8024009045`): mapping checked on a throwaway tree; composition point and pin source are TV5's, unconfirmed.
