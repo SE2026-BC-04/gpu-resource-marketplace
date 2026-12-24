@@ -5,22 +5,25 @@ import json
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy.exc import OperationalError
-
 from gpu_marketplace.common.logging import JsonFormatter
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence
 from gpu_marketplace.manager.__main__ import main as manager_main
 from gpu_marketplace.manager.bounded_executor import BoundedExecutor
 from gpu_marketplace.manager.resource_admission import (
     ManagerResourceAdmission,
+    ManagerResourceDbOwnershipSnapshot,
     ManagerResourceOwnershipError,
 )
 from gpu_marketplace.manager.supervisor import ManagerSupervisor
 from gpu_marketplace.repositories import unit_of_work as uow
+from sqlalchemy.exc import OperationalError
 
 _submit_db = ManagerResourceAdmission.submit_db
+_snapshot = ManagerResourceAdmission.snapshot
 _checkout = uow._check_out
 _complete = BoundedExecutor._complete_on_loop
 _record_failure = ManagerSupervisor._record_failure
@@ -33,6 +36,42 @@ _fatal = threading.Event()
 _selected = threading.Lock()
 _active_lock = threading.Lock()
 _active_db = set()
+_unattributed_lock = threading.Lock()
+
+
+@dataclass(frozen=True)
+class _SnapshotActivity:
+    owner_id: int
+    unresolved: tuple[ManagerResourceDbOwnershipSnapshot, ...]
+    active_operation_ids: frozenset[int]
+    captured_at: str
+
+
+_snapshot_active_db: dict[int, _SnapshotActivity] = {}
+_MAX_SNAPSHOT_ACTIVITY = 64
+
+
+def _traced_snapshot(self):
+    """Capture active DB operations at the exact immutable ownership snapshot."""
+    owner_id = id(self)
+    with _active_lock:
+        active_ids = frozenset(
+            operation_id
+            for admission_owner, operation_id in _active_db
+            if admission_owner == owner_id
+        )
+        snapshot = _snapshot(self)
+        unresolved = snapshot.unresolved_db_ownership
+        if snapshot.db_admissions_closed and unresolved:
+            _snapshot_active_db[id(unresolved)] = _SnapshotActivity(
+                owner_id,
+                unresolved,
+                active_ids,
+                datetime.now(UTC).isoformat(),
+            )
+            while len(_snapshot_active_db) > _MAX_SNAPSHOT_ACTIVITY:
+                _snapshot_active_db.pop(next(iter(_snapshot_active_db)))
+    return snapshot
 
 
 def _traced_checkout(session):
@@ -127,66 +166,129 @@ def _traced_failure(self, group, error):
             _fatal.set()
 
 
-def _unattributed(reason, error, failed_id, peers):
-    # Diagnostic only: say why the failed scheduler operation was NOT attributed, with the facts the decision used. It
-    # changes no decision and carries only ids, lane names and counts. A failure is formatted once per log handler, so
-    # the event is written once per error object.
-    if getattr(error, "_r11_unattributed_reported", False):
-        return None
-    try:
-        error._r11_unattributed_reported = True
-    except AttributeError:
-        pass
+def _unattributed(reason, error, failed_id, snapshot=None, peers=()):
+    """Emit one redacted explanation when the scheduler failure cannot be linked."""
+    with _unattributed_lock:
+        if getattr(error, "_r11_unattributed_reported", False):
+            return
+        try:
+            error._r11_unattributed_reported = True
+        except AttributeError:
+            return
     sys.stdout.write(json.dumps({
         "timestamp": datetime.now(UTC).isoformat(),
         "event": "r11_scheduler_failure_unattributed",
         "instrumentation": "r11_manager_trace_v2",
         "reason": reason,
         "failed_manager_operation_id": failed_id,
-        "peers": peers,
+        "snapshot_at": snapshot.captured_at if snapshot is not None else None,
+        "peers": list(peers),
     }) + "\n")
     sys.stdout.flush()
-    return None
 
 
-def _scheduler_failure_record(error):
-    # SchedulerResourceAdapter.observe raises the admission-wide snapshot
-    # while handling the failed handle. It also contains live DB reservations.
-    cause = error.__context__
-    if type(cause) is not uow.DependencyUnavailable:
-        return _unattributed("cause_not_dependency_unavailable", error, None, [])
-    failed_id = getattr(cause, "_r11_manager_id", None)
-    owner = getattr(cause, "_r11_owner", None)
-    if type(failed_id) is not int or owner is None:
-        return _unattributed("cause_not_tagged", error, None, [])
-    failed = None
-    duplicate = False
+def _snapshot_peer_facts(error, failed_id, snapshot):
+    """Return only operation IDs, lanes, lifecycle facts and cleanup evidence."""
     peers = []
-    unattributable = False
     with _active_lock:
         for item in error.unresolved_ownership:
             operation_id = item.operation.operation_id
             if operation_id == failed_id:
-                duplicate = duplicate or failed is not None
-                failed = item
                 continue
-            active = (owner, operation_id) in _active_db
+            active_at_diagnostic = (
+                snapshot.owner_id,
+                operation_id,
+            ) in _active_db
             peers.append({
                 "manager_operation_id": operation_id,
                 "lane": item.operation.lane.value,
-                "active": active,
+                "active_at_snapshot": operation_id in snapshot.active_operation_ids,
+                "active_at_diagnostic": active_at_diagnostic,
+                "active": active_at_diagnostic,
                 "disposition": getattr(item.disposition, "value", None),
+                "evidence": sorted(evidence.value for evidence in item.evidence),
                 "has_evidence": bool(item.evidence),
-                "conflict": bool(item.conflicting_reports),
+                "conflict": item.conflicting_reports,
             })
-            if not active or item.disposition is not None or item.evidence or item.conflicting_reports:
-                # A missing report alone cannot distinguish a running peer
-                # from a completed operation with unknown cleanup.
-                unattributable = True
-    if failed is None or duplicate:
-        return _unattributed("failed_operation_not_unique", error, failed_id, peers)
-    if unattributable:
-        return _unattributed("peer_not_attributable", error, failed_id, peers)
+    return peers
+
+
+def _scheduler_failure_record(error):
+    # SchedulerResourceAdapter.observe raises the ownership snapshot while
+    # handling the failed handle. Correlate against activity captured at that
+    # snapshot, not the mutable worker set seen later by the formatter.
+    cause = error.__context__
+    if type(cause) is not uow.DependencyUnavailable:
+        return _unattributed("cause_not_dependency_unavailable", error, None)
+    failed_id = getattr(cause, "_r11_manager_id", None)
+    owner = getattr(cause, "_r11_owner", None)
+    snapshot = None
+    with _active_lock:
+        candidate = _snapshot_active_db.get(id(error.unresolved_ownership))
+        if candidate is not None and candidate.unresolved is error.unresolved_ownership:
+            snapshot = candidate
+    if snapshot is None:
+        return _unattributed("snapshot_missing", error, failed_id)
+    peers = _snapshot_peer_facts(error, failed_id, snapshot)
+    if type(failed_id) is not int or type(owner) is not int:
+        return _unattributed("cause_not_tagged", error, None, snapshot, peers)
+    if owner != snapshot.owner_id:
+        return _unattributed("snapshot_owner_mismatch", error, failed_id, snapshot, peers)
+
+    failed_items = [
+        item for item in error.unresolved_ownership
+        if item.operation.operation_id == failed_id
+    ]
+    if len(failed_items) != 1:
+        return _unattributed("failed_operation_not_unique", error, failed_id, snapshot, peers)
+    failed = failed_items[0]
+    if failed.operation.lane.value != "scheduler":
+        return _unattributed("failed_operation_wrong_lane", error, failed_id, snapshot, peers)
+    if (
+        failed.disposition not in {None, CleanupDisposition.UNRESOLVED}
+        or failed.evidence
+        or failed.conflicting_reports
+    ):
+        return _unattributed("failed_operation_cleanup_conflict", error, failed_id, snapshot, peers)
+
+    settled_evidence = {
+        CleanupDisposition.CLEAN: frozenset(
+            {CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}
+        ),
+        CleanupDisposition.INVALIDATED: frozenset(
+            {
+                CleanupEvidence.SESSION_CLOSED,
+                CleanupEvidence.CHECKOUT_ENDED,
+                CleanupEvidence.PHYSICAL_DISCARD,
+            }
+        ),
+        CleanupDisposition.NO_OWNERSHIP_ACQUIRED: frozenset(
+            {CleanupEvidence.NO_ACQUISITION}
+        ),
+    }
+    seen_operation_ids = {failed_id}
+    for item in error.unresolved_ownership:
+        operation_id = item.operation.operation_id
+        if operation_id == failed_id:
+            continue
+        if operation_id in seen_operation_ids:
+            return _unattributed("peer_operation_not_unique", error, failed_id, snapshot, peers)
+        seen_operation_ids.add(operation_id)
+        if item.conflicting_reports:
+            return _unattributed("peer_conflicting_reports", error, failed_id, snapshot, peers)
+        if item.disposition in settled_evidence:
+            if item.evidence != settled_evidence[item.disposition]:
+                return _unattributed("peer_cleanup_evidence_invalid", error, failed_id, snapshot, peers)
+            continue
+        if (
+            item.disposition not in {None, CleanupDisposition.UNRESOLVED}
+            or item.evidence
+        ):
+            return _unattributed("peer_cleanup_state_untrusted", error, failed_id, snapshot, peers)
+        if operation_id not in snapshot.active_operation_ids:
+            # A peer already absent at the immutable snapshot boundary cannot
+            # be attributed without authoritative cleanup evidence.
+            return _unattributed("peer_not_attributable", error, failed_id, snapshot, peers)
     return failed
 
 
@@ -220,4 +322,5 @@ if __name__ == "__main__":
     ManagerSupervisor._record_failure = _traced_failure
     JsonFormatter.format = _trace_format
     uow._check_out = _traced_checkout
+    ManagerResourceAdmission.snapshot = _traced_snapshot
     asyncio.run(manager_main())

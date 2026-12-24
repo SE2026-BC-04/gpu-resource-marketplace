@@ -92,6 +92,19 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   expect((await fundedRead).status()).toBe(200);
   const fundedEditor = page.getByRole("region", { name: "Funded price editor" });
   await expect(fundedEditor).toContainText("Listing version: 1");
+  for (const width of [768, 390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(fundedEditor.getByLabel("Price per GPU second (base units)")).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    const heights = await fundedEditor.locator("input:not(:disabled), button:not(:disabled)").evaluateAll(controls =>
+      controls.map(control => control.getBoundingClientRect().height));
+    expect(heights.length).toBeGreaterThan(0);
+    expect(heights.every(height => height >= 44)).toBe(true);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await fundedEditor.getByLabel("Price per GPU second (base units)").focus();
+  await page.keyboard.press("Tab");
+  await expect(fundedEditor.getByRole("button", { name: "Set price" })).toBeFocused();
   await fundedEditor.getByLabel("Price per GPU second (base units)").fill("7");
   const fundedWrite = page.waitForResponse(response =>
     response.request().method() === "PATCH" && new URL(response.url()).pathname === fundedPath);

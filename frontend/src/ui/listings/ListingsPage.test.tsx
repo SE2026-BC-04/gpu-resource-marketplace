@@ -278,6 +278,20 @@ describe("Listings UI with injected session and test API", () => {
     expect(screen.queryByRole("button", { name: /quote|payment/i })).not.toBeInTheDocument();
   });
 
+  it("shows the exact catalog price and does not infer provider readiness", async () => {
+    const api = fakeApi();
+    const item = sample({ funded_catalog: { price_per_gpu_second_base_units: "9007199254740993", listing_version: "4", price_version: "2", provider_readiness: "UNKNOWN" } });
+    vi.mocked(api.list).mockResolvedValue({ items: [item], next_cursor: null });
+    vi.mocked(api.get).mockResolvedValue(item);
+    render(<ListingsPage session={{ userId: USER_ID, role: "CLIENT" }} api={api} />);
+    expect(await screen.findByText("9007199254740993 base units / GPU second")).toBeInTheDocument();
+    expect(screen.getByText("Not confirmed")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "View details" }));
+    const panel = await screen.findByRole("region", { name: "Listing details" });
+    await waitFor(() => expect(within(panel).getByText("9007199254740993 base units / GPU second")).toBeInTheDocument());
+    expect(within(panel).getByText("Not confirmed")).toBeInTheDocument();
+  });
+
   it("shows only loaded-page Provider metrics and filters only that page", async () => {
     const api = fakeApi();
     vi.mocked(api.list).mockResolvedValue({ items: [sample(), sample({ id: "44444444-4444-4444-8444-444444444444", gpu_model: "H100 simulated", status: "PAUSED", accepting_jobs: false, available_gpu_count: 2, allocated_gpu_count: 6 })], next_cursor: "another-page" });
