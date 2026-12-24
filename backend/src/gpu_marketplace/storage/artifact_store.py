@@ -55,17 +55,26 @@ def _client(principal: ArtifactPrincipal) -> UUID:
 
 
 class S3ArtifactStore:
-    def __init__(self, repository: PostgresStorageRepository, objects: Any) -> None:
-        """``objects`` is an ``S3ObjectStore`` or anything with the same five methods."""
+    def __init__(
+        self, repository: PostgresStorageRepository, objects: Any, *, spool_directory: str | None = None
+    ) -> None:
+        """``objects`` is an ``S3ObjectStore`` or anything with the same five methods.
+
+        One upload keeps at most ``_IN_MEMORY`` bytes of its body in memory plus the chunk in hand; a larger body goes
+        to one unnamed temporary file of at most the reserved size, in ``spool_directory`` (the platform default when
+        ``None``), which the operating system frees when the call or the process ends. The number of concurrent uploads
+        is the caller's to bound.
+        """
         self._repository = repository
         self._objects = objects
+        self._spool_directory = spool_directory
 
     def reserve_upload(self, *, principal: ArtifactPrincipal, request: ReserveUpload) -> UploadReservation:
         return self._repository.reserve(_client(principal), request)
 
     def upload(self, *, principal: ArtifactPrincipal, reservation_id: UUID, chunks: Iterable[bytes]) -> None:
         ticket = self._repository.begin_upload(_client(principal), reservation_id)
-        with tempfile.SpooledTemporaryFile(max_size=_IN_MEMORY) as body:
+        with tempfile.SpooledTemporaryFile(max_size=_IN_MEMORY, dir=self._spool_directory) as body:
             self._spool(ticket, chunks, body)
             try:
                 version = self._objects.put(
