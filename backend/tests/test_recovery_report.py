@@ -6,6 +6,11 @@ from pathlib import Path
 
 import pytest
 import rfc8785
+
+from gpu_marketplace.chain_index.finality_source import (
+    FinalityObservation,
+    FinalitySource,
+)
 from gpu_marketplace.chain_index.recovery_report import (
     BlockRef,
     ChainReading,
@@ -32,13 +37,19 @@ BOUND = EscrowValue(2, PAYER, PAYEE, 10**30, 1_900_000_000)
 AT = BlockRef(7, HASHES[7])
 
 
+def _final(number=7, block_hash=None):
+    if number is None:
+        return FinalityObservation(FinalitySource.SIMULATED_CHECKPOINT, reason="CHECKPOINT_NOT_CONFIGURED")
+    return FinalityObservation(FinalitySource.SIMULATED_CHECKPOINT, number, block_hash or HASHES[number])
+
+
 def _report(**changes):
     arguments = {
         "manifest_sha256": PIN,
         "quarantine_reason": "FINALIZED_REORG",
         "generation": 1,
         "verified_block": AT,
-        "finalized_height": 7,
+        "finality": _final(),
         "stored_blocks": [BlockRef(number, value) for number, value in HASHES.items()],
         "canonical_hashes": dict(HASHES),
         "stored_escrows": {FIRST: PAID, SECOND: BOUND},
@@ -66,8 +77,9 @@ def test_paid_projection_against_a_bound_chain_is_one_mismatch():
 @pytest.mark.parametrize(
     "changes",
     [
-        {"finalized_height": None},
-        {"finalized_height": 6},
+        {"finality": _final(None)},
+        {"finality": _final(6)},
+        {"finality": _final(7, b"\x08" * 32)},
         {"verified_block": BlockRef(7, b"\x09" * 32)},
         {"canonical_hashes": {5: HASHES[5], 6: HASHES[6]}},
         {"chain_readings": {}},
@@ -92,7 +104,7 @@ def test_anything_unproven_is_unknown_and_shows_no_chain_value(changes):
     ],
 )
 def test_first_divergent_block_is_named_only_when_everything_below_is_proven(canonical, status, first):
-    proof = _document(canonical_hashes=canonical)["canonicalProof"]
+    proof = _document(canonical_hashes=canonical, finality=_final(7, canonical.get(7)))["canonicalProof"]
     assert (proof["status"], proof["firstDivergentBlock"]) == (status, first)
 
 
@@ -151,6 +163,6 @@ def test_get_escrow_return_data_decodes_and_refuses_other_shapes():
 
 
 def test_a_stored_block_above_the_finalized_height_is_not_canonical():
-    document = _document(finalized_height=6, verified_block=BlockRef(6, HASHES[6]))
+    document = _document(finality=_final(6), verified_block=BlockRef(6, HASHES[6]))
     assert document["verifiedBlockAccepted"] is True
     assert document["canonicalProof"]["status"] == "UNKNOWN"

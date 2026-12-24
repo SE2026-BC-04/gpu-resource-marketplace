@@ -21,14 +21,6 @@ import pytest
 import rfc8785
 import test_relay_indexer_anvil_native as anvil_rig
 from faucet.test_faucet_anvil_native import LIMITS, make_finisher, store  # noqa: F401 - fixtures
-from gpu_marketplace.chain_relay import ports as p
-from gpu_marketplace.common.a_rpc_chain_verifier import _thaw
-from gpu_marketplace.common.a_rpc_manifest import (
-    ManifestPurpose,
-    _expected_domain_separator,
-    load_and_validate_manifest_json,
-)
-from gpu_marketplace.settlement.policy import Decision
 from recovery_drill_support import build
 from test_builders_anvil_native import selector
 from test_chain_relay_postgres import engines  # noqa: F401 - fixtures
@@ -50,6 +42,15 @@ from test_relay_indexer_reorg_native import (
     snapshot,
 )
 from test_rollout_readiness_postgres import logins, owner, rolled_out, script  # noqa: F401 - fixtures
+
+from gpu_marketplace.chain_relay import ports as p
+from gpu_marketplace.common.a_rpc_chain_verifier import _thaw
+from gpu_marketplace.common.a_rpc_manifest import (
+    ManifestPurpose,
+    _expected_domain_separator,
+    load_and_validate_manifest_json,
+)
+from gpu_marketplace.settlement.policy import Decision
 
 pytestmark = pytest.mark.skipif(not _ENABLED, reason=NOT_RUN_REASON)
 
@@ -129,6 +130,7 @@ def test_t3_t4_t5_the_report_over_a_reorged_settle(pinned_rig: Rig, monkeypatch:
     assert row["escrowId"] == "0x" + escrow_id.hex() and row["differs"] == ["state"]
     assert (row["database"]["state"], row["chain"]["state"]) == ("PAID", "BOUND")
     assert document["quarantine"]["reason"] == "FINALIZED_REORG"
+    assert document["finality"] == {"source": "SIMULATED_CHECKPOINT", "simulated": True, "reason": None}
     assert document["canonicalProof"]["status"] == "DIVERGED"
     divergent = document["canonicalProof"]["firstDivergentBlock"]
     assert all(

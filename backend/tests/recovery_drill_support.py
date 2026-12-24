@@ -7,10 +7,21 @@ so that a second process can rebuild the report from the database and the chain 
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+import tempfile
+from pathlib import Path
 
 import httpx
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
+
+from gpu_marketplace.chain_index.finality_source import (
+    FinalityObservation,
+    FinalitySource,
+    observe_finalized_block,
+)
 from gpu_marketplace.chain_index.recovery_report import (
     BlockRef,
     ChainReading,
@@ -23,8 +34,7 @@ from gpu_marketplace.common.a_rpc_manifest import (
     ManifestPurpose,
     load_and_validate_manifest_json,
 )
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Engine
+from gpu_marketplace.common.a_rpc_readonly import JsonRpcReadClient, RpcPolicy
 
 _STREAM = "chain_id = :chain AND contract = :contract AND deployment_id = :deployment"
 
@@ -33,6 +43,56 @@ def rpc(url: str, method: str, *params: object) -> object:
     """The JSON-RPC result, or ``None`` when the node answers with an error."""
     answer = httpx.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)}, timeout=10)
     return answer.json().get("result")
+
+
+_POLICY = RpcPolicy(
+    connect_timeout_seconds=5,
+    read_timeout_seconds=5,
+    write_timeout_seconds=5,
+    pool_timeout_seconds=5,
+    operation_timeout_seconds=10,
+    max_attempts=1,
+    max_in_flight=1,
+    max_response_bytes=1_000_000,
+    max_request_bytes=65_536,
+    retry_delay_seconds=0,
+)
+
+
+def _simulated_finality(rpc_url: str, validation, manifest_sha256: str, height: int) -> FinalityObservation:
+    """Anvil has no consensus finality: the test configures a checkpoint at ``height`` and it is marked simulated."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "checkpoint.json"
+        block = rpc(rpc_url, "eth_getBlockByNumber", hex(height), False)
+        path.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "simulatedFinality": True,
+                    "chainId": validation.manifest["chainId"],
+                    "manifestSha256": manifest_sha256,
+                    "deploymentId": validation.manifest["deploymentId"].lower(),
+                    "blockNumber": height,
+                    "blockHash": block["hash"].lower(),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        async def observe() -> FinalityObservation:
+            client = JsonRpcReadClient(rpc_url, _POLICY)
+            try:
+                return await observe_finalized_block(
+                    client,
+                    validation,
+                    manifest_sha256=manifest_sha256,
+                    source=FinalitySource.SIMULATED_CHECKPOINT,
+                    checkpoint_file=path,
+                )
+            finally:
+                await client.aclose()
+
+        return asyncio.run(observe())
 
 
 def build(
@@ -75,10 +135,12 @@ def build(
             )
         }
 
-    finalized = int(rpc(rpc_url, "eth_blockNumber"), 16) - finality_depth - finalized_offset
+    height = int(rpc(rpc_url, "eth_blockNumber"), 16) - finality_depth - finalized_offset
+    finality = _simulated_finality(rpc_url, validation, manifest_sha256, height)
+    finalized = finality.number
 
     def canonical(number: int) -> bytes | None:
-        block = rpc(rpc_url, "eth_getBlockByNumber", hex(number), False) if number <= finalized else None
+        block = rpc(rpc_url, "eth_getBlockByNumber", hex(number), False) if finalized is not None and number <= finalized else None
         return None if block is None else bytes.fromhex(block["hash"][2:])
 
     verified = int(rpc(rpc_url, "eth_blockNumber"), 16) - finality_depth
@@ -101,7 +163,7 @@ def build(
         quarantine_reason=checkpoint.quarantine_reason,
         generation=checkpoint.generation,
         verified_block=at,
-        finalized_height=finalized,
+        finality=finality,
         stored_blocks=blocks,
         canonical_hashes={block.number: canonical(block.number) for block in blocks} | {at.number: canonical(at.number)},
         stored_escrows=stored,

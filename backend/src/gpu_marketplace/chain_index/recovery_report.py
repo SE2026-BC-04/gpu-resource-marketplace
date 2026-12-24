@@ -5,7 +5,7 @@ nothing and signs nothing. It does not collect the affected inventory, decide fi
 any action: a report never makes a dependent admission, BIND, settlement or readback allowable. ``MATCH`` only says
 that one stored escrow equals the chain at one block. Anything not proven is ``UNKNOWN``.
 
-The finalized height comes from the deployment's approved finality rule; no number is chosen here.
+The finalized block comes from ``finality_source``; no height is chosen here and a simulated one is marked as such.
 """
 
 from __future__ import annotations
@@ -17,10 +17,11 @@ from enum import StrEnum
 
 import rfc8785
 
+from gpu_marketplace.chain_index.finality_source import FinalityObservation
 from gpu_marketplace.common.a_rpc_manifest import ManifestValidationResult
 from gpu_marketplace.common.manifest_streams import manifest_streams
 
-REPORT_VERSION = 1
+REPORT_VERSION = 2
 # Contract enum order of ``JobEscrow.EscrowState``; ``chain_escrows.state`` stores the same numbers.
 _STATE_NAMES = ("NONE", "FUNDED", "BOUND", "PAID", "REFUNDED")
 _WORD = 32
@@ -156,7 +157,7 @@ def build_recovery_report(
     quarantine_reason: str,
     generation: int,
     verified_block: BlockRef,
-    finalized_height: int | None,
+    finality: FinalityObservation,
     stored_blocks: Sequence[BlockRef],
     canonical_hashes: Mapping[int, bytes | None],
     stored_escrows: Mapping[bytes, EscrowValue],
@@ -173,8 +174,8 @@ def build_recovery_report(
     if type(quarantine_reason) is not str or not quarantine_reason:
         raise ValueError("only a quarantined stream is reconciled")
     _require_uint(generation, 53, "generation")
-    if finalized_height is not None:
-        _require_uint(finalized_height, 53, "finalized_height")
+    if type(finality) is not FinalityObservation:
+        raise ValueError("a finality observation is required")
     if len({block.number for block in stored_blocks}) != len(stored_blocks):
         raise ValueError("stored blocks repeat a number")
     for escrow_id in stored_escrows:
@@ -182,6 +183,11 @@ def build_recovery_report(
     if set(chain_readings) - set(stored_escrows):
         raise ValueError("a chain reading has no stored escrow")
 
+    finalized_height, finality_reason = finality.number, finality.reason
+    # The caller's own read at that height must not contradict the observation.
+    seen = canonical_hashes.get(finalized_height) if finalized_height is not None else None
+    if seen is not None and seen != finality.block_hash:
+        finalized_height, finality_reason = None, "FINALIZED_BLOCK_NOT_CANONICAL"
     proof, first_divergent = _canonical_proof(stored_blocks, canonical_hashes, finalized_height)
     at = verified_block
     if (
@@ -204,6 +210,7 @@ def build_recovery_report(
             "deploymentId": "0x" + stream.deployment_id.hex(),
         },
         "quarantine": {"reason": quarantine_reason, "generation": generation},
+        "finality": {"source": finality.source.value, "simulated": finality.simulated, "reason": finality_reason},
         "finalizedHeight": finalized_height,
         "verifiedBlock": {"number": verified_block.number, "hash": "0x" + verified_block.block_hash.hex()},
         "verifiedBlockAccepted": at is not None,
