@@ -1,0 +1,127 @@
+{
+  "bomFormat": "CycloneDX",
+  "components": [
+    {
+      "bom-ref": "pkg:npm/react@19.3.1",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "40d85676dee7ae05565901b9f10b86b004778efdc76dee266f8bf3ef0d9cb271dabdc89926075ad423cd6a5745e9e571bfdd2e7778d45e92a51cbebd80edfccb"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "react",
+      "properties": [
+        {
+          "name": "tv3:lock-source",
+          "value": "frontend/package-lock.json"
+        },
+        {
+          "name": "tv3:evidence",
+          "value": "listed in the sourcemap of a build of frontend/dist (see README)"
+        }
+      ],
+      "purl": "pkg:npm/react@19.3.1",
+      "type": "library",
+      "version": "19.3.1"
+    },
+    {
+      "bom-ref": "pkg:npm/react-dom@19.3.1",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "6346c0473e77961102d4d302012b34fe3f9f681ff3aaddd1f21a6f8357bcfbad59549e142f451d0b87016d77d931c22e86b7e07882d32def9978109abd03ed29"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "react-dom",
+      "properties": [
+        {
+          "name": "tv3:lock-source",
+          "value": "frontend/package-lock.json"
+        },
+        {
+          "name": "tv3:evidence",
+          "value": "listed in the sourcemap of a build of frontend/dist (see README)"
+        }
+      ],
+      "purl": "pkg:npm/react-dom@19.3.1",
+      "type": "library",
+      "version": "19.3.1"
+    },
+    {
+      "bom-ref": "pkg:npm/scheduler@0.28.0",
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "8eea2b7c2988908c3cb53fa9e415d29ba3c98d017fc9c11898acb3511088b7f45a64884bf8fba56d0f58bb6cf51dd3890dda834e5c40d7ec4a0661d726c73303"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "scheduler",
+      "properties": [
+        {
+          "name": "tv3:lock-source",
+          "value": "frontend/package-lock.json"
+        },
+        {
+          "name": "tv3:evidence",
+          "value": "listed in the sourcemap of a build of frontend/dist (see README)"
+        }
+      ],
+      "purl": "pkg:npm/scheduler@0.28.0",
+      "type": "library",
+      "version": "0.28.0"
+    }
+  ],
+  "dependencies": [
+    {
+      "dependsOn": [
+        "pkg:npm/react@19.3.1",
+        "pkg:npm/react-dom@19.3.1",
+        "pkg:npm/scheduler@0.28.0"
+      ],
+      "ref": "app:gpu-marketplace-frontend@0.1.0"
+    }
+  ],
+  "metadata": {
+    "component": {
+      "bom-ref": "app:gpu-marketplace-frontend@0.1.0",
+      "name": "gpu-marketplace-frontend",
+      "type": "application",
+      "version": "0.1.0"
+    },
+    "properties": [
+      {
+        "name": "tv3:kind",
+        "value": "LOCK-DERIVED SBOM, not an image SBOM"
+      },
+      {
+        "name": "tv3:artifact",
+        "value": "frontend"
+      },
+      {
+        "name": "tv3:basis",
+        "value": "packages inlined in frontend dist/ (measured by sourcemap) with versions from package-lock.json"
+      },
+      {
+        "name": "tv3:target",
+        "value": "linux/amd64"
+      }
+    ]
+  },
+  "specVersion": "1.5",
+  "version": 1
+}

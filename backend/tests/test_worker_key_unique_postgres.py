@@ -29,7 +29,7 @@ from test_schema_constraints import add_worker
 PARENT = "0010_settlement_fence"
 REVISION = "0011_worker_key_raw_unique"
 QUARANTINE = "0029_provider_quarantine_guard"
-HEAD = "0030_c_faucet_store"  # the current database head
+HEAD = "0031_dispute_evidence_version"  # the current database head
 CONSTRAINT = "uq_worker_public_keys_raw"
 THREAD_SECONDS = 40
 TABLE = "worker_public_keys"
@@ -224,7 +224,7 @@ def test_a_fresh_or_lagging_database_upgrades_to_head(
 def test_the_earlier_revisions_name_the_new_head(alembic_config: Config) -> None:
     script = ScriptDirectory.from_config(alembic_config)
 
-    assert script.get_heads() == ["0030_c_faucet_store"]
+    assert script.get_heads() == ["0031_dispute_evidence_version"]
     for revision in ("0008_manager_revision_read", "0009_outbox_repair_fence", PARENT, REVISION):
         assert {REVISION, QUARANTINE, HEAD} <= set(script.get_revision(revision).module.APPROVED_HEADS), revision
 

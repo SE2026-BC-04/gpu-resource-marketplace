@@ -81,6 +81,39 @@ class WorkerDTO(BaseModel):
     reputation: ReputationDTO
 
 
+class FundedCatalogDTO(BaseModel):
+    price_per_gpu_second_base_units: str | None = None
+    listing_version: str | None = None
+    price_version: str | None = None
+    provider_readiness: Literal["READY", "NOT_READY", "UNKNOWN"] = "UNKNOWN"
+    readiness_evaluated_at: str | None = None
+
+    @classmethod
+    def from_record(cls, record: ListingRecord) -> "FundedCatalogDTO":
+        # The repository's opt-in projection is an exact integer snapshot. A
+        # legacy constructor, pre-0024 schema or failed version guard exposes
+        # no funded values; an inconsistent record must fail closed as well.
+        listing_version = getattr(record, "listing_version", None)
+        price_version = getattr(record, "price_version", None)
+        price = getattr(record, "price_per_gpu_second_base_units", None)
+        if (
+            type(listing_version) is not int
+            or not 1 <= listing_version <= 2**63 - 1
+            or type(price_version) is not int
+            or not 1 <= price_version <= 2**63 - 1
+            or (
+                price is not None
+                and (type(price) is not int or not 1 <= price <= 2**256 - 1)
+            )
+        ):
+            return cls()
+        return cls(
+            price_per_gpu_second_base_units=str(price) if price is not None else None,
+            listing_version=str(listing_version),
+            price_version=str(price_version),
+        )
+
+
 class ListingDTO(BaseModel):
     id: UUID4
     worker: WorkerDTO
@@ -92,6 +125,7 @@ class ListingDTO(BaseModel):
     status: Literal["ACTIVE", "PAUSED"]
     accepting_jobs: bool
     mock_price_per_hour: str | None
+    funded_catalog: FundedCatalogDTO = Field(default_factory=FundedCatalogDTO)
     created_at: str
     updated_at: str
 
@@ -132,6 +166,7 @@ class ListingDTO(BaseModel):
             status=record.status,
             accepting_jobs=record.status == "ACTIVE",
             mock_price_per_hour=format(price, ".2f") if price is not None else None,
+            funded_catalog=FundedCatalogDTO.from_record(record),
             created_at=utc_timestamp(record.created_at),
             updated_at=utc_timestamp(record.updated_at),
         )

@@ -65,6 +65,11 @@ class ListingRecord:
     updated_at: datetime
     successful_jobs: int = 0
     worker_fault_jobs: int = 0
+    # Funded display snapshot (D-CATALOG), set only when the repository runs with ``funded_projection=True``. All three
+    # are ``None`` before migration 0024 and when the version trigger is not the reviewed one. Not a quote precondition.
+    price_per_gpu_second_base_units: int | None = None
+    listing_version: int | None = None
+    price_version: int | None = None
 
 
 class ListingChanges(TypedDict, total=False):

@@ -157,6 +157,7 @@ def create_app(
             worker_record=WorkerProfile,
             listing_record=ListingRecord,
             unavailable_error=ListingDependencyUnavailable,
+            funded_projection=True,
         ),
         ListingCursorCodec(
             resolved_settings.listing_cursor_secret.get_secret_value().encode("utf-8")

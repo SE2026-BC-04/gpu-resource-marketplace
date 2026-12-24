@@ -1,0 +1,202 @@
+{
+  "ruleset": "CACC-SLITHER-V1",
+  "note": "A High or Medium finding is accepted only by an entry here that names the full finding id and detector, a rationale, the approver and the approval reference. Each row below is one exact finding identity approved by TV1 in DEC-P3-CACC-DISPOSITION-03 D1; the original severity and detector stay visible in the report. No blanket exclusion, suppression or baseline. Any drift of the identity, the pinned OpenZeppelin source or a new finding invalidates the row until reviewed.",
+  "dispositions": [
+    {
+      "id": "321d1fef2c65c414ce9e32cb9ca06c928081468c8933fabce1bcc04e4c7b370d",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "locations": [
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#247-247",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#274-274"
+      ],
+      "decision": "FALSE_POSITIVE",
+      "rationale": "FALSE_POSITIVE. mulDiv divides by `twos`, the largest power of two dividing the denominator, so the division is exact; the later multiplications are modular (mod 2^256) steps of an exact-division algorithm, not a precision-losing round-then-scale.",
+      "independent_evidence": "OpenZeppelin Contracts 5.6.1 (package-lock integrity sha512-Ly6SlsVJ3mj+b18W3R8gNufB7dTICT105fJhodGAGgyC2oqnBAhqSiNDJ8V8DLY05cCz81GLI0CU5vNYA1EC/w==), installed Math.sol SHA-256 bdfdbe133991c0c78042957ff5cd97167926fcaf6d15664f3835a076cb066457, 18/18 differential cases in contracts/test/OzMathMulDivDifferential.t.sol, packet docs/development/handoffs/phase3/TV3_C05B_OZ_FINDINGS_PACKET.md; no first-party production caller in the reviewed closure. TV5 independent evidence https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7888041882",
+      "independent_reviewer": "TV5 (NguyenDucThang-tb)",
+      "approved_by": "TV1 (thangSy221105), DEC-P3-CACC-DISPOSITION-03 D1",
+      "approval_ref": "https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7905572099"
+    },
+    {
+      "id": "3e21bbc49957da86de9174ff7938f28694f051eb8f5f0769d249e7712176df74",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "locations": [
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#317-363",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#339-339",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#341-348"
+      ],
+      "decision": "FALSE_POSITIVE",
+      "rationale": "FALSE_POSITIVE. Iterative extended Euclid: `gcd - remainder * quotient` equals `gcd % remainder`; the quotient/remainder update is the intended arithmetic, not lossy rescaling.",
+      "independent_evidence": "OpenZeppelin Contracts 5.6.1 (package-lock integrity sha512-Ly6SlsVJ3mj+b18W3R8gNufB7dTICT105fJhodGAGgyC2oqnBAhqSiNDJ8V8DLY05cCz81GLI0CU5vNYA1EC/w==), installed Math.sol SHA-256 bdfdbe133991c0c78042957ff5cd97167926fcaf6d15664f3835a076cb066457, 18/18 differential cases in contracts/test/OzMathMulDivDifferential.t.sol, packet docs/development/handoffs/phase3/TV3_C05B_OZ_FINDINGS_PACKET.md; no first-party production caller in the reviewed closure. TV5 independent evidence https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7888041882",
+      "independent_reviewer": "TV5 (NguyenDucThang-tb)",
+      "approved_by": "TV1 (thangSy221105), DEC-P3-CACC-DISPOSITION-03 D1",
+      "approval_ref": "https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7905572099"
+    },
+    {
+      "id": "46101a439a6ca4b477925b21e196352ac107c065eb02d78b99627af63f68cecd",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "locations": [
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#244-244",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#268-268"
+      ],
+      "decision": "FALSE_POSITIVE",
+      "rationale": "FALSE_POSITIVE. mulDiv divides by `twos`, the largest power of two dividing the denominator, so the division is exact; the later multiplications are modular (mod 2^256) steps of an exact-division algorithm, not a precision-losing round-then-scale.",
+      "independent_evidence": "OpenZeppelin Contracts 5.6.1 (package-lock integrity sha512-Ly6SlsVJ3mj+b18W3R8gNufB7dTICT105fJhodGAGgyC2oqnBAhqSiNDJ8V8DLY05cCz81GLI0CU5vNYA1EC/w==), installed Math.sol SHA-256 bdfdbe133991c0c78042957ff5cd97167926fcaf6d15664f3835a076cb066457, 18/18 differential cases in contracts/test/OzMathMulDivDifferential.t.sol, packet docs/development/handoffs/phase3/TV3_C05B_OZ_FINDINGS_PACKET.md; no first-party production caller in the reviewed closure. TV5 independent evidence https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7888041882",
+      "independent_reviewer": "TV5 (NguyenDucThang-tb)",
+      "approved_by": "TV1 (thangSy221105), DEC-P3-CACC-DISPOSITION-03 D1",
+      "approval_ref": "https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7905572099"
+    },
+    {
+      "id": "6531447186da49c2c9cc56c9a15cd0be691dd1fb1816f73202712f99b6a61167",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "locations": [
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#244-244",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#259-259"
+      ],
+      "decision": "FALSE_POSITIVE",
+      "rationale": "FALSE_POSITIVE. mulDiv divides by `twos`, the largest power of two dividing the denominator, so the division is exact; the later multiplications are modular (mod 2^256) steps of an exact-division algorithm, not a precision-losing round-then-scale.",
+      "independent_evidence": "OpenZeppelin Contracts 5.6.1 (package-lock integrity sha512-Ly6SlsVJ3mj+b18W3R8gNufB7dTICT105fJhodGAGgyC2oqnBAhqSiNDJ8V8DLY05cCz81GLI0CU5vNYA1EC/w==), installed Math.sol SHA-256 bdfdbe133991c0c78042957ff5cd97167926fcaf6d15664f3835a076cb066457, 18/18 differential cases in contracts/test/OzMathMulDivDifferential.t.sol, packet docs/development/handoffs/phase3/TV3_C05B_OZ_FINDINGS_PACKET.md; no first-party production caller in the reviewed closure. TV5 independent evidence https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7888041882",
+      "independent_reviewer": "TV5 (NguyenDucThang-tb)",
+      "approved_by": "TV1 (thangSy221105), DEC-P3-CACC-DISPOSITION-03 D1",
+      "approval_ref": "https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7905572099"
+    },
+    {
+      "id": "684a24495ce698fd6c27846d3fda6a1e1ad15b20dce1039f86c14d55326366df",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "locations": [
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#244-244",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#266-266"
+      ],
+      "decision": "FALSE_POSITIVE",
+      "rationale": "FALSE_POSITIVE. mulDiv divides by `twos`, the largest power of two dividing the denominator, so the division is exact; the later multiplications are modular (mod 2^256) steps of an exact-division algorithm, not a precision-losing round-then-scale.",
+      "independent_evidence": "OpenZeppelin Contracts 5.6.1 (package-lock integrity sha512-Ly6SlsVJ3mj+b18W3R8gNufB7dTICT105fJhodGAGgyC2oqnBAhqSiNDJ8V8DLY05cCz81GLI0CU5vNYA1EC/w==), installed Math.sol SHA-256 bdfdbe133991c0c78042957ff5cd97167926fcaf6d15664f3835a076cb066457, 18/18 differential cases in contracts/test/OzMathMulDivDifferential.t.sol, packet docs/development/handoffs/phase3/TV3_C05B_OZ_FINDINGS_PACKET.md; no first-party production caller in the reviewed closure. TV5 independent evidence https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7888041882",
+      "independent_reviewer": "TV5 (NguyenDucThang-tb)",
+      "approved_by": "TV1 (thangSy221105), DEC-P3-CACC-DISPOSITION-03 D1",
+      "approval_ref": "https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7905572099"
+    },
+    {
+      "id": "7a163fd49492e563becb7693a0f13bfb295c6b635f15c5c7084bbda666027c60",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "locations": [
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#244-244",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#267-267"
+      ],
+      "decision": "FALSE_POSITIVE",
+      "rationale": "FALSE_POSITIVE. mulDiv divides by `twos`, the largest power of two dividing the denominator, so the division is exact; the later multiplications are modular (mod 2^256) steps of an exact-division algorithm, not a precision-losing round-then-scale.",
+      "independent_evidence": "OpenZeppelin Contracts 5.6.1 (package-lock integrity sha512-Ly6SlsVJ3mj+b18W3R8gNufB7dTICT105fJhodGAGgyC2oqnBAhqSiNDJ8V8DLY05cCz81GLI0CU5vNYA1EC/w==), installed Math.sol SHA-256 bdfdbe133991c0c78042957ff5cd97167926fcaf6d15664f3835a076cb066457, 18/18 differential cases in contracts/test/OzMathMulDivDifferential.t.sol, packet docs/development/handoffs/phase3/TV3_C05B_OZ_FINDINGS_PACKET.md; no first-party production caller in the reviewed closure. TV5 independent evidence https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7888041882",
+      "independent_reviewer": "TV5 (NguyenDucThang-tb)",
+      "approved_by": "TV1 (thangSy221105), DEC-P3-CACC-DISPOSITION-03 D1",
+      "approval_ref": "https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7905572099"
+    },
+    {
+      "id": "96bc681857a2ede56839ee55549a044b700072252180e981b0ecf62cf079293f",
+      "check": "unused-return",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "first_party",
+      "locations": [
+        "src/JobEscrow.sol#257-263",
+        "src/JobEscrow.sol#259-259"
+      ],
+      "decision": "FALSE_POSITIVE",
+      "rationale": "FALSE_POSITIVE. The third return value (errArg) of ECDSA.tryRecover is diagnostic only: the code acts on err == NoError and on the current QUOTE_SIGNER_ROLE gate; a recovered zero address and a bad signature are refused with no state change.",
+      "independent_evidence": "contracts/test/JobEscrowQuoteSignature.t.sol 19/19 incl. zero-address-role control and rejection/no-state-change proof; packet docs/development/handoffs/phase3/TV3_C05B_FINDING_96BC6818_PACKET.md; TV5 independent evidence https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7888041882",
+      "independent_reviewer": "TV5 (NguyenDucThang-tb)",
+      "approved_by": "TV1 (thangSy221105), DEC-P3-CACC-DISPOSITION-03 D1",
+      "approval_ref": "https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7905572099"
+    },
+    {
+      "id": "b635b99497ad5edd9e835a8fc9e828a18047ffdcb71b57ffda992cca0ae9fea8",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "locations": [
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#244-244",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#264-264"
+      ],
+      "decision": "FALSE_POSITIVE",
+      "rationale": "FALSE_POSITIVE. mulDiv divides by `twos`, the largest power of two dividing the denominator, so the division is exact; the later multiplications are modular (mod 2^256) steps of an exact-division algorithm, not a precision-losing round-then-scale.",
+      "independent_evidence": "OpenZeppelin Contracts 5.6.1 (package-lock integrity sha512-Ly6SlsVJ3mj+b18W3R8gNufB7dTICT105fJhodGAGgyC2oqnBAhqSiNDJ8V8DLY05cCz81GLI0CU5vNYA1EC/w==), installed Math.sol SHA-256 bdfdbe133991c0c78042957ff5cd97167926fcaf6d15664f3835a076cb066457, 18/18 differential cases in contracts/test/OzMathMulDivDifferential.t.sol, packet docs/development/handoffs/phase3/TV3_C05B_OZ_FINDINGS_PACKET.md; no first-party production caller in the reviewed closure. TV5 independent evidence https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7888041882",
+      "independent_reviewer": "TV5 (NguyenDucThang-tb)",
+      "approved_by": "TV1 (thangSy221105), DEC-P3-CACC-DISPOSITION-03 D1",
+      "approval_ref": "https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7905572099"
+    },
+    {
+      "id": "cb31e5c02549cc32f4545b03e02378382fdd3b60ba8def41bb31d0a2892de618",
+      "check": "incorrect-exp",
+      "impact": "High",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "locations": [
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#259-259"
+      ],
+      "decision": "FALSE_POSITIVE",
+      "rationale": "FALSE_POSITIVE. `^` in `inverse = (3 * denominator) ^ 2` is the intentional XOR seed of the Newton-Raphson modular inverse (Remco Bloemen / Uniswap mulDiv), not an exponentiation.",
+      "independent_evidence": "OpenZeppelin Contracts 5.6.1 (package-lock integrity sha512-Ly6SlsVJ3mj+b18W3R8gNufB7dTICT105fJhodGAGgyC2oqnBAhqSiNDJ8V8DLY05cCz81GLI0CU5vNYA1EC/w==), installed Math.sol SHA-256 bdfdbe133991c0c78042957ff5cd97167926fcaf6d15664f3835a076cb066457, 18/18 differential cases in contracts/test/OzMathMulDivDifferential.t.sol, packet docs/development/handoffs/phase3/TV3_C05B_OZ_FINDINGS_PACKET.md; no first-party production caller in the reviewed closure. TV5 independent evidence https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7888041882",
+      "independent_reviewer": "TV5 (NguyenDucThang-tb)",
+      "approved_by": "TV1 (thangSy221105), DEC-P3-CACC-DISPOSITION-03 D1",
+      "approval_ref": "https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7905572099"
+    },
+    {
+      "id": "d92beaa20741db07d76a2539a33a5a8e9e783c16af88df8f03acb484a2ca30b7",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "locations": [
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#244-244",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#263-263"
+      ],
+      "decision": "FALSE_POSITIVE",
+      "rationale": "FALSE_POSITIVE. mulDiv divides by `twos`, the largest power of two dividing the denominator, so the division is exact; the later multiplications are modular (mod 2^256) steps of an exact-division algorithm, not a precision-losing round-then-scale.",
+      "independent_evidence": "OpenZeppelin Contracts 5.6.1 (package-lock integrity sha512-Ly6SlsVJ3mj+b18W3R8gNufB7dTICT105fJhodGAGgyC2oqnBAhqSiNDJ8V8DLY05cCz81GLI0CU5vNYA1EC/w==), installed Math.sol SHA-256 bdfdbe133991c0c78042957ff5cd97167926fcaf6d15664f3835a076cb066457, 18/18 differential cases in contracts/test/OzMathMulDivDifferential.t.sol, packet docs/development/handoffs/phase3/TV3_C05B_OZ_FINDINGS_PACKET.md; no first-party production caller in the reviewed closure. TV5 independent evidence https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7888041882",
+      "independent_reviewer": "TV5 (NguyenDucThang-tb)",
+      "approved_by": "TV1 (thangSy221105), DEC-P3-CACC-DISPOSITION-03 D1",
+      "approval_ref": "https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7905572099"
+    },
+    {
+      "id": "df415df764da49062ba6548e91cfb4dbda97c89506870402a02f7c6ccac9e9c2",
+      "check": "divide-before-multiply",
+      "impact": "Medium",
+      "confidence": "Medium",
+      "scope": "vendor",
+      "locations": [
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#206-277",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#244-244",
+        "node_modules/@openzeppelin/contracts/utils/math/Math.sol#265-265"
+      ],
+      "decision": "FALSE_POSITIVE",
+      "rationale": "FALSE_POSITIVE. mulDiv divides by `twos`, the largest power of two dividing the denominator, so the division is exact; the later multiplications are modular (mod 2^256) steps of an exact-division algorithm, not a precision-losing round-then-scale.",
+      "independent_evidence": "OpenZeppelin Contracts 5.6.1 (package-lock integrity sha512-Ly6SlsVJ3mj+b18W3R8gNufB7dTICT105fJhodGAGgyC2oqnBAhqSiNDJ8V8DLY05cCz81GLI0CU5vNYA1EC/w==), installed Math.sol SHA-256 bdfdbe133991c0c78042957ff5cd97167926fcaf6d15664f3835a076cb066457, 18/18 differential cases in contracts/test/OzMathMulDivDifferential.t.sol, packet docs/development/handoffs/phase3/TV3_C05B_OZ_FINDINGS_PACKET.md; no first-party production caller in the reviewed closure. TV5 independent evidence https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7888041882",
+      "independent_reviewer": "TV5 (NguyenDucThang-tb)",
+      "approved_by": "TV1 (thangSy221105), DEC-P3-CACC-DISPOSITION-03 D1",
+      "approval_ref": "https://github.com/SE2026-BC-04/gpu-resource-marketplace/pull/338#issuecomment-7905572099"
+    }
+  ]
+}

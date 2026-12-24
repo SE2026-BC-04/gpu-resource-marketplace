@@ -195,13 +195,19 @@ def _snapshot_peer_facts(error, failed_id, snapshot):
             operation_id = item.operation.operation_id
             if operation_id == failed_id:
                 continue
+            active_at_diagnostic = (
+                snapshot.owner_id,
+                operation_id,
+            ) in _active_db
             peers.append({
                 "manager_operation_id": operation_id,
                 "lane": item.operation.lane.value,
                 "active_at_snapshot": operation_id in snapshot.active_operation_ids,
-                "active_at_diagnostic": (snapshot.owner_id, operation_id) in _active_db,
+                "active_at_diagnostic": active_at_diagnostic,
+                "active": active_at_diagnostic,
                 "disposition": getattr(item.disposition, "value", None),
                 "evidence": sorted(evidence.value for evidence in item.evidence),
+                "has_evidence": bool(item.evidence),
                 "conflict": item.conflicting_reports,
             })
     return peers

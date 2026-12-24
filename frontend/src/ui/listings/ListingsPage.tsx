@@ -27,6 +27,21 @@ function gpuAvailability(item: Listing): string {
   return `${item.available_gpu_count} free (snapshot)`;
 }
 
+function fundedPriceLabel(item: Listing): string {
+  const price = item.funded_catalog?.price_per_gpu_second_base_units;
+  return price == null ? "Unavailable to shoppers" : `${price} base units / GPU second`;
+}
+
+function providerReadinessLabel(item: Listing): string {
+  const evaluated = item.funded_catalog?.readiness_evaluated_at;
+  const suffix = evaluated ? ` (observed ${evaluated}; may change)` : "";
+  switch (item.funded_catalog?.provider_readiness) {
+    case "READY": return `Ready${suffix}`;
+    case "NOT_READY": return `Not ready${suffix}`;
+    default: return `Not confirmed${suffix}`;
+  }
+}
+
 function Workspace({ session, api, initialScope }: { session: ListingsSession; api: ListingsApi; initialScope: "mine" | "marketplace" }) {
   const [scope, setScope] = useState<ListingScope>(initialScope);
   const [status, setStatus] = useState<ListingStatus | "">("");
@@ -186,7 +201,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
           <div className="listings-card-heading"><h2>{item.gpu_model}</h2><StatusPill tone={item.status === "ACTIVE" ? "success" : "pending"} dot>{item.status}</StatusPill></div>
           <p className="listings-provider-name">Provider: {item.worker.display_name}</p>
           <div className="listings-capacity" role="img" aria-label={`${item.available_gpu_count} of ${item.total_gpu_count} GPUs available`}><span style={{ width: `${Math.min(100, item.available_gpu_count / item.total_gpu_count * 100)}%` }} /></div>
-          <dl><dt>VRAM</dt><dd>{item.vram_gb} GB</dd><dt>Available GPUs</dt><dd>{item.available_gpu_count} / {item.total_gpu_count}</dd><dt>GPU availability</dt><dd>{gpuAvailability(item)}</dd><dt>Provider success rate</dt><dd>{item.worker.reputation.success_rate ?? "No rated jobs"}</dd><dt>Funded price</dt><dd>Unavailable to shoppers</dd><dt>Provider readiness</dt><dd>Not confirmed</dd><dt>Mock price/hour</dt><dd>{item.mock_price_per_hour ?? "Not set"}</dd></dl>
+          <dl><dt>VRAM</dt><dd>{item.vram_gb} GB</dd><dt>Available GPUs</dt><dd>{item.available_gpu_count} / {item.total_gpu_count}</dd><dt>GPU availability</dt><dd>{gpuAvailability(item)}</dd><dt>Provider success rate</dt><dd>{item.worker.reputation.success_rate ?? "No rated jobs"}</dd><dt>Funded price</dt><dd>{fundedPriceLabel(item)}</dd><dt>Provider readiness</dt><dd>{providerReadinessLabel(item)}</dd><dt>Mock price/hour</dt><dd>{item.mock_price_per_hour ?? "Not set"}</dd></dl>
           <p className="listings-muted">{item.status === "PAUSED" ? "Paused for new jobs." : item.available_gpu_count === 0 ? "No unallocated GPUs in this snapshot." : "Unallocated GPUs shown are a snapshot, not a reservation."}</p>
           <button type="button" onClick={() => changeSelection(item.id)}>View details</button>
           {actions(item)}
@@ -203,7 +218,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         {!detail && !detailError && <p role="status">Loading details…</p>}
         {detail && <>
           <h3>{detail.gpu_model}</h3><p>{detail.worker.display_name} · {detail.status}</p>
-          <dl><dt>VRAM</dt><dd>{detail.vram_gb} GB</dd><dt>Total GPUs</dt><dd>{detail.total_gpu_count}</dd><dt>Allocated</dt><dd>{detail.allocated_gpu_count}</dd><dt>GPU availability</dt><dd>{gpuAvailability(detail)}</dd><dt>Funded price</dt><dd>Unavailable to shoppers</dd><dt>Provider readiness</dt><dd>Not confirmed</dd><dt>Mock price/hour</dt><dd>{detail.mock_price_per_hour ?? "Not set"}</dd><dt>Reputation (success rate)</dt><dd>{detail.worker.reputation.success_rate ?? "N/A"}</dd></dl>
+          <dl><dt>VRAM</dt><dd>{detail.vram_gb} GB</dd><dt>Total GPUs</dt><dd>{detail.total_gpu_count}</dd><dt>Allocated</dt><dd>{detail.allocated_gpu_count}</dd><dt>GPU availability</dt><dd>{gpuAvailability(detail)}</dd><dt>Funded price</dt><dd>{fundedPriceLabel(detail)}</dd><dt>Provider readiness</dt><dd>{providerReadinessLabel(detail)}</dd><dt>Mock price/hour</dt><dd>{detail.mock_price_per_hour ?? "Not set"}</dd><dt>Reputation (success rate)</dt><dd>{detail.worker.reputation.success_rate ?? "N/A"}</dd></dl>
           <p>{detail.accepting_jobs ? "Listing is accepting new jobs." : "Listing is paused for new jobs."} Available capacity is a snapshot, not a GPU reservation.</p>
           <p className="listings-muted">Mock price is for simulation only.</p>
         </>}
