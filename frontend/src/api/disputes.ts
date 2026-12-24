@@ -19,16 +19,26 @@ export interface DisputeReadResponse {
 
 export interface DisputesApi {
   getForJob(jobId: string, signal?: AbortSignal): Promise<DisputeReadResponse>;
+  fileForJob(jobId: string, reason: string, signal?: AbortSignal): Promise<DisputeReadResponse>;
 }
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const responseKeys = ["id", "job_id", "status", "decision", "reason", "filed_at", "resolved_at", "decision_reason"] as const;
 const safeMessages: Record<string, string> = {
   DISPUTE_NOT_FOUND: "Không có hồ sơ tranh chấp nào hiển thị cho Job này.",
-  DEPENDENCY_UNAVAILABLE: "Trạng thái tranh chấp tạm thời chưa khả dụng.",
+  JOB_NOT_FOUND: "Không thể mở tranh chấp cho Job này.",
+  DISPUTE_NOT_ELIGIBLE: "Job này không đủ điều kiện mở tranh chấp.",
+  DISPUTE_ALREADY_EXISTS: "Job này đã có tranh chấp.",
+  DISPUTE_WINDOW_CLOSED: "Đã hết thời hạn mở tranh chấp.",
+  VALIDATION_ERROR: "Hãy nhập lý do tranh chấp hợp lệ.",
+  PAYLOAD_TOO_LARGE: "Lý do tranh chấp quá dài.",
+  INVALID_JSON: "Máy chủ không đọc được yêu cầu tranh chấp.",
+  UNKNOWN_FIELD: "Yêu cầu tranh chấp có trường không được hỗ trợ.",
+  DEPENDENCY_UNAVAILABLE: "Dịch vụ tranh chấp tạm thời chưa khả dụng.",
   UNAUTHENTICATED: "Phiên đăng nhập không còn hợp lệ. Hãy đăng nhập lại.",
+  UNAUTHORIZED: "Phiên đăng nhập không còn hợp lệ. Hãy đăng nhập lại.",
   FORBIDDEN: "Bạn không được xem tranh chấp này.",
-  NETWORK_ERROR: "Không kết nối được để tải trạng thái tranh chấp.",
+  NETWORK_ERROR: "Không kết nối được với dịch vụ tranh chấp.",
   INVALID_RESPONSE: "Máy chủ trả về dữ liệu tranh chấp không hợp lệ.",
   INTERNAL_ERROR: "Không tải được trạng thái tranh chấp. Hãy thử lại.",
 };
@@ -110,6 +120,37 @@ export function createDisputesApiFromAuthorizedFetch(send: AuthorizedFetch): Dis
       let payload: unknown;
       try { payload = await response.json(); } catch { throw new DisputesApiError("INVALID_RESPONSE", 502); }
       return parseDispute(payload, jobId);
+    },
+    async fileForJob(jobId, reason, signal) {
+      if (!UUID_V4.test(jobId)) throw new TypeError("job_id must be a canonical lowercase UUIDv4");
+      if (typeof reason !== "string") throw new TypeError("reason must contain 1..1000 Unicode code points");
+      const normalizedReason = reason.trim();
+      const codepointCount = [...normalizedReason].length;
+      if (codepointCount < 1 || codepointCount > 1000) {
+        throw new TypeError("reason must contain 1..1000 Unicode code points");
+      }
+      let response: Response;
+      try {
+        response = await send(`/api/v1/jobs/${jobId}/dispute`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reason: normalizedReason }),
+          signal,
+        });
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        if (error instanceof AuthApiError) throw new DisputesApiError(error.code, error.status, error.requestId);
+        throw new DisputesApiError("NETWORK_ERROR", 0);
+      }
+      if (response.status !== 201) {
+        if (!response.ok) throw await parseFailure(response);
+        throw new DisputesApiError("INVALID_RESPONSE", 502);
+      }
+      let payload: unknown;
+      try { payload = await response.json(); } catch { throw new DisputesApiError("INVALID_RESPONSE", 502); }
+      const readback = parseDispute(payload, jobId);
+      if (readback.reason !== normalizedReason) throw new DisputesApiError("INVALID_RESPONSE", 502);
+      return readback;
     },
   };
 }

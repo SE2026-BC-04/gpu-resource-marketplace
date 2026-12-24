@@ -20,6 +20,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import is_dataclass
 from enum import StrEnum
+from hashlib import sha256
 from uuid import UUID
 
 from gpu_marketplace.storage.ports import (
@@ -31,6 +32,8 @@ from gpu_marketplace.storage.ports import (
     ArtifactStore,
     AttachmentPin,
     AttachmentRef,
+    FinalizeDisposition,
+    FinalizeResult,
     ObjectManifest,
     ReserveUpload,
     UploadReservation,
@@ -95,7 +98,23 @@ class AttachmentConsumer:
         request: ReserveUpload,
         chunks: Iterable[bytes],
     ) -> AttachmentRef:
-        """Reserve, stream, and finalize using the caller's stable request key.
+        """Legacy ref-only wrapper for callers that do not expose HTTP status.
+
+        Status-sensitive API code should call :meth:`prepare_upload_result` and
+        preserve the store's authoritative CREATED/REPLAYED disposition.
+        """
+        return self.prepare_upload_result(
+            principal=principal, request=request, chunks=chunks
+        ).manifest.ref
+
+    def prepare_upload_result(
+        self,
+        *,
+        principal: ArtifactPrincipal,
+        request: ReserveUpload,
+        chunks: Iterable[bytes],
+    ) -> FinalizeResult:
+        """Reserve, stream, and finalize without discarding authoritative disposition.
 
         ``chunks`` must be the complete content. A retry resends it from the
         beginning; the store replaces staging bytes rather than appending.
@@ -149,48 +168,98 @@ class AttachmentConsumer:
                 raise AttachmentConsumerError(
                     AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
                 )
-            return existing_ref
+            _validate_replayed_upload_content(chunks, request)
+            result = self._finalize_upload_result(
+                principal=principal,
+                reservation_id=reservation_id,
+                request=request,
+                object_id=object_id,
+            )
+            if (
+                result.disposition is not FinalizeDisposition.REPLAYED
+                or result.manifest.ref != existing_ref
+            ):
+                raise AttachmentConsumerError(
+                    AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+                )
+            return result
 
+        validated_chunks = _CompleteUploadContent(chunks, request)
         try:
             _store_call(
                 AttachmentStoreOperation.UPLOAD,
                 lambda: self._store.upload(
                     principal=principal,
                     reservation_id=reservation_id,
-                    chunks=_validated_chunks(chunks),
+                    chunks=validated_chunks,
                 ),
             )
+        except AttachmentConsumerError as failure:
+            validated_chunks.close()
+            if validated_chunks.digest_mismatch:
+                raise AttachmentStoreFailure(
+                    operation=AttachmentStoreOperation.UPLOAD,
+                    code=ArtifactErrorCode.DIGEST_MISMATCH,
+                ) from None
+            raise
         except AttachmentStoreFailure as failure:
             if failure.code is not ArtifactErrorCode.OBJECT_VERSION_CONFLICT:
+                validated_chunks.close()
                 raise
             # A prior finalize may have reached VERIFYING before its commit
-            # outcome became unknown. Upload cannot alter that recorded staged
-            # version; asking finalize again lets the store reconcile it or
-            # return the state-specific failure without copying another version.
-            manifest = _store_call(
-                AttachmentStoreOperation.FINALIZE_UPLOAD,
-                lambda: self._store.finalize_upload(
-                    principal=principal, reservation_id=reservation_id
-                ),
-            )
-        else:
-            manifest = _store_call(
-                AttachmentStoreOperation.FINALIZE_UPLOAD,
-                lambda: self._store.finalize_upload(
-                    principal=principal, reservation_id=reservation_id
-                ),
-            )
-        ref = self._validate_manifest(
-            principal=principal,
-            manifest=manifest,
-            expected_purpose=request.purpose,
-            expected_object_id=object_id,
-        )
-        if ref.sha256 != request.sha256 or ref.size_bytes != request.size_bytes:
+            # outcome became unknown, or another request may have published
+            # the object after our manifest read. An untouched or partially
+            # consumed body is still a replay and must be validated exactly once
+            # before asking the store for its authoritative finalize outcome.
+            validated_chunks.validate_complete()
+        if not validated_chunks.complete:
+            validated_chunks.close()
             raise AttachmentConsumerError(
                 AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
             )
-        return ref
+        result = self._finalize_upload_result(
+            principal=principal,
+            reservation_id=reservation_id,
+            request=request,
+            object_id=object_id,
+        )
+        return result
+
+    def _finalize_upload_result(
+        self,
+        *,
+        principal: ArtifactPrincipal,
+        reservation_id: UUID,
+        request: ReserveUpload,
+        object_id: UUID,
+    ) -> FinalizeResult:
+        result = _store_call(
+            AttachmentStoreOperation.FINALIZE_UPLOAD,
+            lambda: self._store.finalize_upload_result(
+                principal=principal, reservation_id=reservation_id
+            ),
+        )
+        if (
+            not isinstance(result, FinalizeResult)
+            or not isinstance(result.disposition, FinalizeDisposition)
+        ):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        self._validate_manifest(
+            principal=principal,
+            manifest=result.manifest,
+            expected_purpose=request.purpose,
+            expected_object_id=object_id,
+        )
+        if (
+            result.manifest.ref.sha256 != request.sha256
+            or result.manifest.ref.size_bytes != request.size_bytes
+        ):
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.STORE_CONTRACT_VIOLATION
+            )
+        return result
 
     def pin_attachment(
         self,
@@ -617,13 +686,94 @@ def _validate_intent_id(intent_id: UUID) -> None:
         raise AttachmentConsumerError(AttachmentConsumerErrorCode.INVALID_ATTACHMENT)
 
 
-def _validated_chunks(chunks: Iterable[bytes]) -> Iterable[bytes]:
-    for chunk in chunks:
+class _CompleteUploadContent(Iterator[bytes]):
+    """Hash one upload stream as the store consumes it; never replay the iterator."""
+
+    def __init__(self, chunks: Iterable[bytes], request: ReserveUpload) -> None:
+        self._source = iter(chunks)
+        self._request = request
+        self._digest = sha256()
+        self._size = 0
+        self._complete = False
+        self._closed = False
+        self._digest_mismatch = False
+
+    def __iter__(self) -> _CompleteUploadContent:
+        return self
+
+    def __next__(self) -> bytes:
+        if self._complete or self._closed:
+            raise StopIteration
+        try:
+            chunk = next(self._source)
+        except StopIteration:
+            self._complete = True
+            if (
+                self._size != self._request.size_bytes
+                or self._digest.hexdigest() != self._request.sha256
+            ):
+                self._digest_mismatch = True
+                self.close()
+                raise AttachmentConsumerError(
+                    AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+                )
+            raise
+        except AttachmentConsumerError:
+            self.close()
+            raise
+        except Exception:  # noqa: BLE001 -- redact request stream details.
+            self.close()
+            raise AttachmentStoreFailure(
+                operation=AttachmentStoreOperation.UPLOAD, code=None
+            ) from None
         if not isinstance(chunk, bytes):
+            self.close()
             raise AttachmentConsumerError(
                 AttachmentConsumerErrorCode.INVALID_ATTACHMENT
             )
-        yield chunk
+        self._size += len(chunk)
+        if self._size > self._request.size_bytes:
+            self._digest_mismatch = True
+            self.close()
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+            )
+        self._digest.update(chunk)
+        return chunk
+
+    @property
+    def complete(self) -> bool:
+        return self._complete
+
+    @property
+    def digest_mismatch(self) -> bool:
+        return self._digest_mismatch
+
+    def validate_complete(self) -> None:
+        for _ in self:
+            pass
+        if self._digest_mismatch:
+            raise AttachmentConsumerError(
+                AttachmentConsumerErrorCode.INVALID_ATTACHMENT
+            )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            close = getattr(self._source, "close", None)
+            if callable(close):
+                close()
+        except Exception:  # noqa: BLE001 -- do not leak request-stream details.
+            pass
+
+
+def _validate_replayed_upload_content(
+    chunks: Iterable[bytes], request: ReserveUpload
+) -> None:
+    """Require the complete retry body to match its immutable declared identity."""
+    _CompleteUploadContent(chunks, request).validate_complete()
 
 
 def _close_download_source(source: object, *, suppress: bool = False) -> None:

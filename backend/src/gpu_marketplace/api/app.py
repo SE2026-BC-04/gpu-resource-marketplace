@@ -12,8 +12,10 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from gpu_marketplace.api.admin_dashboard import create_admin_dashboard_router
+from gpu_marketplace.api.attachments import DownloadSpoolBudget, create_attachment_router
 from gpu_marketplace.api.callback_cleanup_owner import CallbackCleanupOwner
 from gpu_marketplace.api.disposable_callback_profile import DisposableCallbackProfile
+from gpu_marketplace.api.disposable_attachment_profile import DisposableAttachmentProfile
 from gpu_marketplace.api.dispute_filing import create_dispute_filing_router
 from gpu_marketplace.api.dispute_read import create_dispute_read_router
 from gpu_marketplace.api.network_explorer import create_network_explorer_router
@@ -76,6 +78,7 @@ def create_app(
     deployment_manifest_context: ValidatedDeploymentContext | None = None,
     network_explorer_manifest: PublicNetworkManifest | None = None,
     network_explorer_freshness_check: FreshnessCheck | None = None,
+    disposable_attachment_profile: DisposableAttachmentProfile | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     if resolved_settings.jwt_secret is None:
@@ -93,6 +96,10 @@ def create_app(
     }
     if len(signing_keys) != 3:
         raise ValueError("JWT, Listing cursor, and Jobs cursor secrets must be distinct")
+    if disposable_attachment_profile is not None and type(
+        disposable_attachment_profile
+    ) is not DisposableAttachmentProfile:
+        raise TypeError("disposable_attachment_profile must be a validated TEST_PROFILE")
     configure_logging(resolved_settings.log_level)
 
     engine: Engine | None = None
@@ -125,6 +132,17 @@ def create_app(
             callback_provider,
             max_in_flight=disposable_callback_profile.max_in_flight,
         )
+
+    attachment_consumer = (
+        disposable_attachment_profile.make_consumer(account_sessions)
+        if disposable_attachment_profile is not None
+        else None
+    )
+    attachment_budget = (
+        DownloadSpoolBudget(disposable_attachment_profile.download_policy)
+        if disposable_attachment_profile is not None
+        else None
+    )
 
     auth_service = AuthService(
         PostgresAccountReader(account_sessions),
@@ -169,15 +187,27 @@ def create_app(
             yield
         finally:
             logger.info("api_stopped")
-            if callback_owner is not None:
-                clean = await callback_owner.close_and_drain(
-                    disposable_callback_profile.shutdown_timeout_seconds
-                )
-                if not clean:
-                    logger.error("api_callback_cleanup_unresolved")
-                    raise RuntimeError("API callback cleanup ownership is unresolved")
-            if engine is not None:
-                engine.dispose()
+            try:
+                if callback_owner is not None:
+                    clean = await callback_owner.close_and_drain(
+                        disposable_callback_profile.shutdown_timeout_seconds
+                    )
+                    if not clean:
+                        logger.error("api_callback_cleanup_unresolved")
+                        raise RuntimeError("API callback cleanup ownership is unresolved")
+            finally:
+                try:
+                    if disposable_attachment_profile is not None:
+                        try:
+                            disposable_attachment_profile.close_storage()
+                        except Exception:  # noqa: BLE001 -- do not log provider detail.
+                            logger.error("api_attachment_storage_cleanup_unresolved")
+                            raise RuntimeError(
+                                "API attachment storage cleanup is unresolved"
+                            ) from None
+                finally:
+                    if engine is not None:
+                        engine.dispose()
 
     app = FastAPI(
         title="GPU Resource Marketplace API",
@@ -193,6 +223,7 @@ def create_app(
     app.state.jobs_cancel_service = jobs_cancel_service
     app.state.jobs_submit_service = jobs_submit_service
     app.state.callback_cleanup_owner = callback_owner
+    app.state.attachment_consumer = attachment_consumer
     app.include_router(create_auth_router(service=auth_service))
     app.include_router(
         create_network_explorer_router(
@@ -271,12 +302,30 @@ def create_app(
                 max_depth=disposable_callback_profile.max_depth,
             )
         )
+    if disposable_attachment_profile is not None:
+        assert attachment_consumer is not None
+        assert attachment_budget is not None
+        app.include_router(
+            create_attachment_router(
+                consumer=attachment_consumer,
+                principal_dependency=principal_dependency,
+                download_budget=attachment_budget,
+                max_file_bytes=disposable_attachment_profile.storage_limits.max_file_bytes,
+            )
+        )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_settings.cors_origins,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PATCH"],
-        allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Idempotency-Key",
+            "X-Artifact-Purpose",
+            "X-Artifact-SHA256",
+            "X-Request-ID",
+        ],
         expose_headers=["X-Request-ID"],
     )
 

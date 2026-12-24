@@ -29,8 +29,11 @@ function apiWith(listJobs: JobsApi["listJobs"]): JobsApi {
   return { listJobs, getJob: vi.fn(), getSignedResult: vi.fn(), submitJob: vi.fn(), cancelJob: vi.fn() };
 }
 
-function disputesApiWith(getForJob: DisputesApi["getForJob"] = vi.fn()): DisputesApi {
-  return { getForJob };
+function disputesApiWith(
+  getForJob: DisputesApi["getForJob"] = vi.fn(),
+  fileForJob: DisputesApi["fileForJob"] = vi.fn(),
+): DisputesApi {
+  return { getForJob, fileForJob };
 }
 
 function dispute(jobId: string, overrides: Partial<DisputeReadResponse> = {}): DisputeReadResponse {
@@ -180,7 +183,7 @@ describe("JobHistoryPage", () => {
     fireEvent.click(action);
     expect(await screen.findByText("Không có hồ sơ tranh chấp nào hiển thị cho Job này.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Tải lại trạng thái tranh chấp" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Trạng thái tranh chấp tạm thời chưa khả dụng.");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Dịch vụ tranh chấp tạm thời chưa khả dụng.");
     fireEvent.click(screen.getByRole("button", { name: "Thử lại tra cứu tranh chấp" }));
     expect(await screen.findByText("Đã giải quyết", { selector: "dd" })).toBeInTheDocument();
     expect(screen.getByText("Chấp nhận")).toBeInTheDocument();
@@ -300,5 +303,150 @@ describe("JobHistoryPage", () => {
     />);
     await screen.findByText("33333333-3333-4333-8333-333333333353");
     expect(screen.queryByRole("button", { name: "Xem trạng thái tranh chấp" })).not.toBeInTheDocument();
+  });
+
+  it("files an eligible Client dispute and shows only the returned persisted readback", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333381", "COMPLETED");
+    const getForJob = vi.fn();
+    const fileForJob = vi.fn().mockResolvedValue(dispute(completed.id, { reason: "Persisted reason" }));
+    const rowData = vi.fn().mockResolvedValue({ items: [completed], next_cursor: null });
+    const disputesApi = disputesApiWith(getForJob, fileForJob);
+    render(<JobHistoryPage api={apiWith(rowData)} disputesApi={disputesApi} user={CLIENT} />);
+    const row = await screen.findByRole("listitem");
+
+    fireEvent.click(within(row).getByRole("button", { name: "Mở tranh chấp" }));
+    fireEvent.change(within(row).getByRole("textbox", { name: "Lý do tranh chấp" }), { target: { value: "  My reason  " } });
+    fireEvent.click(within(row).getByRole("button", { name: "Gửi tranh chấp" }));
+
+    expect(await within(row).findByText(/Hồ sơ tranh chấp đã lưu/)).toBeInTheDocument();
+    expect(within(row).getByText("Persisted reason")).toBeInTheDocument();
+    expect(fileForJob).toHaveBeenCalledWith(completed.id, "My reason", expect.any(AbortSignal));
+    expect(getForJob).not.toHaveBeenCalled();
+  });
+
+  it("allows 600 emoji while enforcing the 1000 Unicode code point limit", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333385", "COMPLETED");
+    const reason = "🙂".repeat(600);
+    const fileForJob = vi.fn().mockResolvedValue(dispute(completed.id, { reason }));
+    render(<JobHistoryPage
+      api={apiWith(vi.fn().mockResolvedValue({ items: [completed], next_cursor: null }))}
+      disputesApi={disputesApiWith(vi.fn(), fileForJob)}
+      user={CLIENT}
+    />);
+    const row = await screen.findByRole("listitem");
+    fireEvent.click(within(row).getByRole("button", { name: "Mở tranh chấp" }));
+
+    const textbox = within(row).getByRole("textbox", { name: "Lý do tranh chấp" });
+    expect(textbox).not.toHaveAttribute("maxlength");
+    fireEvent.change(textbox, { target: { value: reason } });
+    expect(within(row).getByText("600 / 1000 ký tự")).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "Gửi tranh chấp" })).toBeEnabled();
+    fireEvent.click(within(row).getByRole("button", { name: "Gửi tranh chấp" }));
+
+    expect(await within(row).findByText("Hồ sơ tranh chấp đã lưu. Trạng thái: Đang mở.")).toBeInTheDocument();
+    expect(fileForJob).toHaveBeenCalledWith(completed.id, reason, expect.any(AbortSignal));
+  });
+
+  it("blocks dispute filing above 1000 Unicode code points", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333386", "COMPLETED");
+    const fileForJob = vi.fn();
+    render(<JobHistoryPage
+      api={apiWith(vi.fn().mockResolvedValue({ items: [completed], next_cursor: null }))}
+      disputesApi={disputesApiWith(vi.fn(), fileForJob)}
+      user={CLIENT}
+    />);
+    const row = await screen.findByRole("listitem");
+    fireEvent.click(within(row).getByRole("button", { name: "Mở tranh chấp" }));
+    fireEvent.change(within(row).getByRole("textbox", { name: "Lý do tranh chấp" }), {
+      target: { value: "🙂".repeat(1_001) },
+    });
+
+    expect(within(row).getByText("1001 / 1000 ký tự")).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "Gửi tranh chấp" })).toBeDisabled();
+    expect(fileForJob).not.toHaveBeenCalled();
+  });
+
+  it("does not offer filing for SYSTEM_FAULT, cancelled Jobs, or non-Client roles", async () => {
+    const systemFault = { ...job("33333333-3333-4333-8333-333333333382", "FAILED"), failure_reason: "SYSTEM_FAULT" as const };
+    const cancelled = job("33333333-3333-4333-8333-333333333383", "CANCELLED");
+    const listJobs = vi.fn<JobsApi["listJobs"]>().mockResolvedValue({ items: [systemFault, cancelled], next_cursor: null });
+    const disputesApi = disputesApiWith();
+    const clientView = render(<JobHistoryPage api={apiWith(listJobs)} disputesApi={disputesApi} user={CLIENT} />);
+    await screen.findByText(systemFault.id);
+    expect(screen.queryByRole("button", { name: "Mở tranh chấp" })).not.toBeInTheDocument();
+
+    clientView.rerender(<JobHistoryPage api={apiWith(listJobs)} disputesApi={disputesApi} user={{ ...CLIENT, role: "WORKER" }} />);
+    await screen.findByText(systemFault.id);
+    expect(screen.queryByRole("button", { name: "Mở tranh chấp" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Xem trạng thái tranh chấp" })).not.toBeInTheDocument();
+  });
+
+  it("does not blindly retry a filing after an ambiguous dependency outcome", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333384", "COMPLETED");
+    const getForJob = vi.fn().mockRejectedValue(new DisputesApiError("DISPUTE_NOT_FOUND", 404));
+    const fileForJob = vi.fn().mockRejectedValue(new DisputesApiError("DEPENDENCY_UNAVAILABLE", 503));
+    const rowData = vi.fn().mockResolvedValue({ items: [completed], next_cursor: null });
+    const disputesApi = disputesApiWith(getForJob, fileForJob);
+    render(<JobHistoryPage api={apiWith(rowData)} disputesApi={disputesApi} user={CLIENT} />);
+    const row = await screen.findByRole("listitem");
+
+    fireEvent.click(within(row).getByRole("button", { name: "Mở tranh chấp" }));
+    fireEvent.change(within(row).getByRole("textbox", { name: "Lý do tranh chấp" }), { target: { value: "My reason" } });
+    fireEvent.click(within(row).getByRole("button", { name: "Gửi tranh chấp" }));
+    expect(await within(row).findByText(/Hãy xem trạng thái tranh chấp trước khi thử lại/)).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "Ẩn trạng thái tranh chấp" })).toBeInTheDocument();
+    expect(within(row).queryByRole("button", { name: "Gửi tranh chấp" })).not.toBeInTheDocument();
+    await within(row).findByText("Không có hồ sơ tranh chấp nào hiển thị cho Job này.");
+    expect(getForJob).toHaveBeenCalledWith(completed.id, expect.any(AbortSignal));
+    expect(fileForJob).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads an existing dispute after a definitive duplicate refusal and blocks another POST", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333386", "COMPLETED");
+    const getForJob = vi.fn().mockResolvedValue(dispute(completed.id, { reason: "Earlier filing" }));
+    const fileForJob = vi.fn().mockRejectedValue(new DisputesApiError("DISPUTE_ALREADY_EXISTS", 409));
+    const rowData = vi.fn().mockResolvedValue({ items: [completed], next_cursor: null });
+    render(<JobHistoryPage api={apiWith(rowData)} disputesApi={disputesApiWith(getForJob, fileForJob)} user={CLIENT} />);
+    const row = await screen.findByRole("listitem");
+    fireEvent.click(within(row).getByRole("button", { name: "Mở tranh chấp" }));
+    fireEvent.change(within(row).getByRole("textbox", { name: "Lý do tranh chấp" }), { target: { value: "Retry reason" } });
+    fireEvent.click(within(row).getByRole("button", { name: "Gửi tranh chấp" }));
+
+    expect(await within(row).findByText("Earlier filing")).toBeInTheDocument();
+    expect(getForJob).toHaveBeenCalledWith(completed.id, expect.any(AbortSignal));
+    expect(within(row).queryByRole("button", { name: "Gửi tranh chấp" })).not.toBeInTheDocument();
+    expect(within(row).getByRole("textbox", { name: "Lý do tranh chấp" })).toBeDisabled();
+    expect(fileForJob).toHaveBeenCalledTimes(1);
+  });
+
+  it("suppresses a completed filing response after the Client session changes", async () => {
+    const completed = job("33333333-3333-4333-8333-333333333385", "COMPLETED");
+    let finishFiling!: (value: DisputeReadResponse) => void;
+    let sentSignal: AbortSignal | undefined;
+    const fileForJob = vi.fn((_jobId: string, _reason: string, signal?: AbortSignal) => {
+      sentSignal = signal;
+      return new Promise<DisputeReadResponse>((resolve) => { finishFiling = resolve; });
+    });
+    const listJobs = vi.fn<JobsApi["listJobs"]>()
+      .mockResolvedValueOnce({ items: [completed], next_cursor: null })
+      .mockResolvedValueOnce({ items: [], next_cursor: null });
+    const disputesApi = disputesApiWith(vi.fn(), fileForJob);
+    const view = render(<JobHistoryPage api={apiWith(listJobs)} disputesApi={disputesApi} user={CLIENT} />);
+    const row = await screen.findByRole("listitem");
+    fireEvent.click(within(row).getByRole("button", { name: "Mở tranh chấp" }));
+    fireEvent.change(within(row).getByRole("textbox", { name: "Lý do tranh chấp" }), { target: { value: "Private reason" } });
+    fireEvent.click(within(row).getByRole("button", { name: "Gửi tranh chấp" }));
+    await waitFor(() => expect(fileForJob).toHaveBeenCalledTimes(1));
+
+    view.rerender(<JobHistoryPage
+      api={apiWith(listJobs)}
+      disputesApi={disputesApi}
+      user={{ ...CLIENT, id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", loginName: "client-two" }}
+    />);
+    expect(sentSignal?.aborted).toBe(true);
+    await screen.findByText("Chưa có Job hoàn thành, thất bại hoặc đã hủy trong kết quả đã tải.");
+    await act(async () => finishFiling(dispute(completed.id, { reason: "Private reason" })));
+    expect(screen.queryByText("Private reason")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Hồ sơ tranh chấp đã lưu/)).not.toBeInTheDocument();
   });
 });

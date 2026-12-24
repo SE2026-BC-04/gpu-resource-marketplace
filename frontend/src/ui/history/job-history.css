@@ -23,6 +23,14 @@
 .job-history__dispute > button { justify-self: end; border-color: var(--fx-brand); color: var(--fx-brand-strong); background: transparent; }
 .job-history__footer button:disabled { cursor: not-allowed; opacity: .55; }
 .job-history__dispute-result { display: grid; gap: 10px; padding: 13px; border: 1px solid var(--fx-border); border-radius: var(--fx-radius-sm); background: var(--fx-surface-raised); overflow-wrap: anywhere; }
+.job-history__dispute-form { display: grid; gap: 8px; padding: 13px; border: 1px solid var(--fx-border); border-radius: var(--fx-radius-sm); background: var(--fx-surface-raised); overflow-wrap: anywhere; }
+.job-history__dispute-form label { font-size: .9rem; font-weight: 600; }
+.job-history__dispute-form p { margin: 0; color: var(--fx-muted); font-size: .84rem; line-height: 1.45; }
+.job-history__dispute-form textarea { width: 100%; min-width: 0; min-height: 100px; padding: 10px 13px; border: 1px solid var(--fx-border-strong); border-radius: var(--fx-radius-sm); color: var(--fx-text); background: var(--fx-surface); resize: vertical; }
+.job-history__dispute-form [role="alert"] { display: grid; gap: 6px; color: var(--fx-error); }
+.job-history__dispute-form [role="alert"] p { color: inherit; }
+.job-history__dispute-form button { max-width: 100%; min-height: 44px; padding: 8px 14px; border: 1px solid var(--fx-brand); border-radius: var(--fx-radius-sm); color: var(--fx-brand-strong); background: transparent; cursor: pointer; }
+.job-history__dispute-form button:disabled, .job-history__dispute-form textarea:disabled { cursor: not-allowed; opacity: .55; }
 .job-history__dispute-result[hidden] { display: none; }
 .job-history__dispute-result p { margin: 0; }
 .job-history__dispute-heading { font-weight: 650; }
