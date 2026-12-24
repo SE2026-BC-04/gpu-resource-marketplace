@@ -135,6 +135,9 @@ export function validateAccountsManifest(value, dataset) {
   if (!/^[0-9a-f]{64}$/.test(value.fixture_sha256 || "")) {
     throw new TypeError("account manifest must name the fixture snapshot hash");
   }
+  if (!/^[0-9a-f]{64}$/.test(value.fixture_plan_sha256 || "") || !/^[0-9a-f]{64}$/.test(value.fixture_attestation_sha256 || "") || typeof value.fixture_attestation_id !== "string" || !value.fixture_attestation_id) {
+    throw new TypeError("account manifest must bind the fixture plan and clean API launch attestation");
+  }
   for (const [role, expected] of Object.entries(PROFILE.roles)) {
     const accounts = value.accounts?.[role];
     if (!Array.isArray(accounts) || accounts.length !== expected) {

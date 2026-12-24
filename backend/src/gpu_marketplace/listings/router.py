@@ -31,7 +31,7 @@ from gpu_marketplace.identity.service import AuthService
 
 from .commercial_request import FundedPriceChange
 from .errors import ListingDependencyUnavailable, ListingError, invalid_fields
-from .models import TrustedPrincipal
+from .models import TrustedPrincipal, utc_timestamp
 from .policy import MUTABLE_FIELDS
 from .schemas import FundedPriceDTO, ListingCreate, ListingDTO, ListingPageDTO, ListingPatch
 from .service import ListingService, require_principal, require_worker
@@ -169,10 +169,37 @@ def create_listing_router(
     *,
     service: ListingService,
     principal_dependency: Callable[..., TrustedPrincipal],
+    readiness_reader: Callable[[list[UUID]], Any] | None = None,
 ) -> APIRouter:
     router = APIRouter(
         prefix="/api/v1/gpu-listings", tags=["Listings"], route_class=ListingRoute
     )
+
+    def project_readiness(records):
+        result = [ListingDTO.from_record(record) for record in records]
+        worker_ids = list(dict.fromkeys(record.worker.id for record in records))
+        if readiness_reader is None or not worker_ids or len(worker_ids) > 101:
+            return result
+        try:
+            page = readiness_reader(worker_ids)
+            if page.evaluated_at is None:
+                return result
+            timestamp = utc_timestamp(page.evaluated_at)
+            projections = []
+            for record in records:
+                worker_id = record.worker.id
+                state = page.states.get(worker_id)
+                projections.append(state if worker_id in page.evaluated and state in {"READY", "NOT_READY", "UNKNOWN"} else None)
+        except Exception:
+            # The baseline Listing transaction is already closed. Ancillary
+            # reader and cleanup failures must not expose details or hide it.
+            logger.warning("listing_readiness_unavailable")
+            return result
+        for dto, state in zip(result, projections, strict=True):
+            if state is not None:
+                dto.funded_catalog.provider_readiness = state
+                dto.funded_catalog.readiness_evaluated_at = timestamp
+        return result
 
     @router.get("", response_model=ListingPageDTO)
     async def browse(
@@ -201,8 +228,9 @@ def create_listing_router(
             limit=int(normalized_limit),
             cursor=params.get("cursor"),
         )
+        projected = await run_in_threadpool(project_readiness, page.items)
         return ListingPageDTO(
-            items=[ListingDTO.from_record(item) for item in page.items],
+            items=projected,
             next_cursor=page.next_cursor,
         )
 
@@ -211,7 +239,7 @@ def create_listing_router(
         listing_id: ListingId, principal=Depends(principal_dependency)
     ) -> ListingDTO:
         record = await run_in_threadpool(service.detail, principal, listing_id)
-        return ListingDTO.from_record(record)
+        return (await run_in_threadpool(project_readiness, [record]))[0]
 
     @router.post("", status_code=201, response_model=ListingDTO)
     async def create(

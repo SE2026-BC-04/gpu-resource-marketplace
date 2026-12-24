@@ -266,7 +266,8 @@ def decode_finalized_domain_log(
     elif isinstance(payload, _AnchorPayload):
         action_id, action_digest = payload.action_id, payload.action_digest
     else:
-        action_id = action_digest = None
+        # ComputeToken defines the claim id as the mintClaim action id.
+        action_id, action_digest = payload.claim_id, payload.action_digest
     event = FinalizedEvent(
         tx_hash=tx_hash,
         log_index=log_index,

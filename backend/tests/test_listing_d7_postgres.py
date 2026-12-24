@@ -76,7 +76,7 @@ def without_provisioning(acls):
     # 0012 grants the provisioning group, 0014 the recovery roles and 0015 the purge group CONNECT and schema USAGE, 0015
     # also DELETE on jobs; 0020 grants the indexer group CONNECT and schema USAGE and 0022 the relay group, 0026 the admission owner schema USAGE. The downgrades, passed here, take them back.
     relations, database, schema = acls
-    group = re.compile(r"gpm_(?:provision_rw|purge_rw|indexer_rw|relay_rw|admission_owner|recovery_\w+)=\w+/\w+")
+    group = re.compile(r"gpm_(?:provision_rw|purge_rw|indexer_rw|relay_rw|admission_owner|evidence_reader|recovery_\w+)=\w+/\w+")
 
     def strip(acl):  # an entry may be first in the sorted list, so no leading comma can be relied on
         if acl is None:

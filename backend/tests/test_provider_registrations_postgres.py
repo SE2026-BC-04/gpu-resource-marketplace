@@ -45,7 +45,7 @@ from test_schema_constraints import add_worker, violated
 PARENT_REVISION = "0024_listing_versions"
 REVISION = "0025_provider_registrations"
 HEAD = "0029_provider_quarantine_guard"  # the quarantine revision; the database fixture advances to 0030
-CURRENT_HEAD = "0030_c_faucet_store"
+CURRENT_HEAD = "0031_dispute_evidence_version"
 
 CHAIN = 11155111
 REGISTRY = b"\x66" * 20
@@ -511,7 +511,7 @@ def test_bp01_upgrade_is_empty_and_downgrade_refuses_evidence_then_removes_every
 ) -> None:
     owner = scene.owner
     script = ScriptDirectory.from_config(alembic_config)
-    assert script.get_heads() == ["0030_c_faucet_store"]
+    assert script.get_heads() == ["0031_dispute_evidence_version"]
     assert script.get_revision(HEAD).down_revision == "0028_dispute_authority"
     assert script.get_revision("0027_settlement_obligation").down_revision == "0026_b_admit_admission"
     assert script.get_revision("0026_b_admit_admission").down_revision == REVISION

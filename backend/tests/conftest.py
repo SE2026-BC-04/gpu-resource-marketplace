@@ -108,6 +108,15 @@ def reset_schema(engine: Engine, target: TestDatabase) -> None:
                 "WHERE datname = current_database() AND usename IN ('gpm_api_app', 'gpm_manager_app')"
             )
         )
+        # A schema reset does not undo a database-level privilege: drop the evidence reader's CONNECT (0031) so the next
+        # upgrade starts from the approved pre-install state instead of tolerating a leftover entry.
+        connection.execute(
+            text(
+                "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gpm_evidence_reader') THEN "
+                "EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM gpm_evidence_reader', current_database()); "
+                "END IF; END $$"
+            )
+        )
         connection.execute(text("DROP SCHEMA public CASCADE"))
         connection.execute(text("CREATE SCHEMA public"))
 

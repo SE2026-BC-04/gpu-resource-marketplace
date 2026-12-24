@@ -48,7 +48,7 @@ PHASE2_ROLLOUT_REVISION = "0015_job_purge"
 # Approved descendants of the Phase 2 pin. The pin and the Phase 2 matrix stay as they are: a descendant is accepted
 # only by its exact id, in an unbroken chain from the pin, and adds the ``RUNTIME_GRANTS`` of the chain so far (TV2 owner
 # decision for B-DIS-SCHEMA, 2026-12-09). Nothing here lets a later revision in without review.
-APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard", "0030_c_faucet_store")
+APPROVED_DESCENDANT_REVISIONS = ("0016_dispute_schema", "0017_admin_aggregate_grants", "0018_signed_result_read_grants", "0019_storage_schema", "0020_chain_index_schema", "0021_wallet_binding_schema", "0022_chain_relay_schema", "0023_escrow_intent_schema", "0024_listing_versions", "0025_provider_registrations", "0026_b_admit_admission", "0027_settlement_obligation", "0028_dispute_authority", "0029_provider_quarantine_guard", "0030_c_faucet_store", "0031_dispute_evidence_version")
 GRANT_DELTA_REVISION = "0013_worker_security_hold"  # the last revision that changes runtime privileges
 PROVISIONING_REVISION = "0012_key_provisioning_grants"  # owns the provisioning identity checks
 HOLD_REVISION = "0013_worker_security_hold"  # adds the fence columns and their provisioning grants
@@ -61,7 +61,7 @@ SUPPORTED_SERVER_MAJOR = 16
 MAX_PROBLEMS = 20
 
 # pg_trigger.tgtype bits: ROW = 1, BEFORE = 2, INSERT = 4, DELETE = 8, UPDATE = 16.
-_TRIGGER_TYPES = {"UPDATE": 19, "DELETE": 11, "INSERT_UPDATE": 23}
+_TRIGGER_TYPES = {"UPDATE": 19, "DELETE": 11, "INSERT_UPDATE": 23, "INSERT_UPDATE_DELETE": 31}
 # AFTER ROW constraint triggers, DEFERRABLE INITIALLY DEFERRED: INSERT = 5, UPDATE = 17.
 _DEFERRED_TYPES = {"DEFERRED_INSERT": 5, "DEFERRED_UPDATE": 17}
 
@@ -187,6 +187,23 @@ FAUCET_FINGERPRINTS = {
     "fn_chain_actions_mint_claim_reserved": "6d12b5316645a827e7517b5730ad9e34013afe74904b6eeb7385b4426935900d",
 }
 FAUCET_RESERVED_PREDICATE = "new.kind = 'mint_claim'"
+# Revision 0031: one generated, opaque evidence identity per reference row and per receipt row, and the inert protected
+# reader group. Its column, grant and group checks live in the migration module (``reader_findings``) and are read here.
+EVIDENCE_REVISION = "0031_dispute_evidence_version"
+EVIDENCE_GUARDS = (
+    (
+        "simulation_references",
+        "trg_simulation_references_evidence_guard",
+        "fn_simulation_references_evidence_guard",
+        "INSERT_UPDATE_DELETE",
+    ),
+    ("signed_results", "trg_signed_results_evidence_guard", "fn_signed_results_evidence_guard", "INSERT_UPDATE_DELETE"),
+)
+EVIDENCE_FINGERPRINTS = {
+    "fn_simulation_references_evidence_guard": "410312f534e0a70ddb55567a24fb2ad10b6cb18574a37afa9e51a288e5f2db25",
+    "fn_signed_results_evidence_guard": "1e8b7e70e7fb54e7cddd40b087ac33dc57a4c2d3ec02f8eb96f446e6ec7f32b9",
+}
+EVIDENCE_TABLES = ("simulation_references", "signed_results")
 LISTING_VERSION_FINGERPRINTS = {
     "fn_gpu_listings_versions": "c51511f5a9d016dc6243330bc88d298a90b919f22f543fd83f2ee1dade715520",
     "fn_escrow_intents_guard_listing": "330074dd2472b0f9ca4fa0fe27b84fbc0ba533fdcdc4d9177289d658fe4b5a91",
@@ -325,6 +342,9 @@ class ProblemCode(StrEnum):
     FAUCET_CONSTRAINT_SHAPE = "FAUCET_CONSTRAINT_SHAPE"
     FAUCET_INDEX_MISSING = "FAUCET_INDEX_MISSING"
     FAUCET_INDEX_SHAPE = "FAUCET_INDEX_SHAPE"
+    EVIDENCE_COLUMN_MISSING = "EVIDENCE_COLUMN_MISSING"
+    EVIDENCE_COLUMN_SHAPE = "EVIDENCE_COLUMN_SHAPE"
+    EVIDENCE_READER = "EVIDENCE_READER"
 
 
 @dataclass(frozen=True)
@@ -514,6 +534,7 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     admitted = _has_admission(deployed)
     authorized = _at_or_after(deployed, AUTHORITY_REVISION)
     faucet = _has_faucet(deployed)
+    evidenced = _has_evidence(deployed)
     guards = GUARDS + LISTING_VERSION_GUARDS + QUOTE_GUARDS if versioned else GUARDS
     guards = guards + PROVIDER_GUARDS if provider else guards
     guards = guards + ADMISSION_GUARDS if admitted else guards
@@ -521,11 +542,15 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     if faucet:
         # The deferred orphan guard is checked by name below because chain_actions already owns other triggers.
         guards += tuple(guard for guard in FAUCET_GUARDS if guard[0] == "faucet_claims")
+    if evidenced:
+        guards += EVIDENCE_GUARDS
     pins: dict[str, str] = {}
     if _has_provider_quarantine(deployed):
         pins.update(PROVIDER_QUARANTINE_FINGERPRINTS)
     if faucet:
         pins.update(FAUCET_FINGERPRINTS)
+    if evidenced:
+        pins.update(EVIDENCE_FINGERPRINTS)
     _guard_checks(connection, found, guards, pins or None)
     _unique_key_checks(connection, found)
     _hold_checks(connection, found)
@@ -547,6 +572,9 @@ def _inspect(connection: Connection, graph: RolloutGraph, budgets: ProbeBudgets,
     if faucet:
         found.extend(faucet_deferred_trigger_problems(connection))
         found.extend(faucet_claims_shape_problems(connection))
+    if evidenced:
+        found.extend(evidence_shape_problems(connection))
+        found.extend(evidence_reader_problems(connection, graph.script))
 
 
 def _has_provider_quarantine(deployed: str | None) -> bool:
@@ -572,6 +600,11 @@ def _has_admission(deployed: str | None) -> bool:
 def _has_faucet(deployed: str | None) -> bool:
     order = APPROVED_DESCENDANT_REVISIONS
     return deployed in order and order.index(deployed) >= order.index(FAUCET_REVISION)
+
+
+def _has_evidence(deployed: str | None) -> bool:
+    order = APPROVED_DESCENDANT_REVISIONS
+    return deployed in order and order.index(deployed) >= order.index(EVIDENCE_REVISION)
 
 
 def _at_or_after(deployed: str | None, revision: str) -> bool:
@@ -1158,6 +1191,7 @@ def _guard_problems(
         or LISTING_VERSION_FINGERPRINTS.get(function)
         or PROVIDER_FINGERPRINTS.get(function)
         or FAUCET_FINGERPRINTS.get(function)
+        or EVIDENCE_FINGERPRINTS.get(function)
         or ADMISSION_FINGERPRINTS[function]
     )
     if hashlib.sha256(row["body"].encode("utf-8")).hexdigest() != pinned:
@@ -1961,3 +1995,45 @@ def faucet_claims_shape_problems(connection: Connection) -> list[Problem]:
             found.append(Problem(ProblemCode.FAUCET_INDEX_SHAPE, name))
     found.extend(Problem(ProblemCode.FAUCET_INDEX_SHAPE, name) for name in sorted(indexes))
     return found
+
+
+_EVIDENCE_COLUMN_QUERY = text("""
+    SELECT c.relname AS table_name,
+           pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
+           a.attnotnull AS not_null,
+           pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default_expression,
+           a.attgenerated = '' AND a.attidentity = '' AS plain
+    FROM pg_catalog.pg_class AS c
+    JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attname = 'evidence_version' AND NOT a.attisdropped
+    LEFT JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE c.relnamespace = 'public'::pg_catalog.regnamespace AND c.relname = ANY(CAST(:tables AS text[]))
+""")
+
+
+def evidence_shape_problems(connection: Connection) -> list[Problem]:
+    """Revision 0031: ``evidence_version`` is ``uuid NOT NULL DEFAULT gen_random_uuid()`` on both tables. Read-only."""
+    found: list[Problem] = []
+    rows = {row["table_name"]: row for row in connection.execute(_EVIDENCE_COLUMN_QUERY, {"tables": list(EVIDENCE_TABLES)}).mappings()}
+    for table in EVIDENCE_TABLES:
+        row = rows.get(table)
+        if row is None:
+            found.append(Problem(ProblemCode.EVIDENCE_COLUMN_MISSING, table))
+        elif (row["type"], row["not_null"], row["default_expression"], row["plain"]) != (
+            "uuid",
+            True,
+            "gen_random_uuid()",
+            True,
+        ):
+            found.append(Problem(ProblemCode.EVIDENCE_COLUMN_SHAPE, table))
+    return found
+
+
+def evidence_reader_problems(connection: Connection, script: ScriptDirectory) -> list[Problem]:
+    """The protected reader group holds exactly the approved privileges and is empty or has its one reserved login.
+
+    The login is judged as strictly as the group; both by the 0031 module, which the Manager runs over catalogs only.
+
+    One problem is reported, whatever the number of findings, so that no role, column or ACL detail leaves this module.
+    """
+    findings = script.get_revision(EVIDENCE_REVISION).module.reader_findings(connection, script, granted=True)
+    return [Problem(ProblemCode.EVIDENCE_READER, RoleNames().evidence_reader)] if findings else []

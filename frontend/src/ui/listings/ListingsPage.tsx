@@ -30,10 +30,6 @@ function gpuAvailability(item: Listing): string {
   return `${item.available_gpu_count} GPU trống (ảnh chụp)`;
 }
 
-/** Shoppers and Providers cannot read either value from this API yet. */
-const FUNDED_PRICE_UNKNOWN = "Chưa có dữ liệu";
-const READINESS_UNKNOWN = "Chưa xác nhận";
-
 const scopeTitles: Record<ListingScope, { title: string; description: string }> = {
   marketplace: { title: "Chợ GPU", description: "So sánh tài nguyên cho Job mô phỏng." },
   mine: { title: "Listing của tôi", description: "Quản lý các GPU Listing bạn cung cấp cho hệ thống mô phỏng." },
@@ -42,6 +38,21 @@ const scopeTitles: Record<ListingScope, { title: string; description: string }> 
 
 function ListingStatusPill({ status }: { status: ListingStatus }) {
   return <StatusPill tone={status === "ACTIVE" ? "success" : "pending"} dot>{status === "ACTIVE" ? "Đang hoạt động" : "Đang tạm dừng"}</StatusPill>;
+}
+
+function fundedPriceLabel(item: Listing): string {
+  const price = item.funded_catalog?.price_per_gpu_second_base_units;
+  return price == null ? "Chưa có dữ liệu" : `${price} đơn vị cơ sở / GPU giây`;
+}
+
+function providerReadinessLabel(item: Listing): string {
+  const evaluated = item.funded_catalog?.readiness_evaluated_at;
+  const suffix = evaluated ? ` (ghi nhận ${evaluated}; có thể thay đổi)` : "";
+  switch (item.funded_catalog?.provider_readiness) {
+    case "READY": return `Sẵn sàng${suffix}`;
+    case "NOT_READY": return `Chưa sẵn sàng${suffix}`;
+    default: return `Chưa xác nhận${suffix}`;
+  }
 }
 
 function Workspace({ session, api, initialScope }: { session: ListingsSession; api: ListingsApi; initialScope: "mine" | "marketplace" }) {
@@ -224,7 +235,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
               </div>
               <div className="listings-card-side">
                 <p className="listings-provider-name"><Icon name="user" />Worker: {item.worker.display_name}</p>
-                <dl><dt>Uy tín (tỷ lệ thành công)</dt><dd>{formatSuccessRate(item.worker.reputation.success_rate)}</dd><dt>Giá mô phỏng/giờ</dt><dd>{item.mock_price_per_hour ?? "Chưa đặt"}</dd><dt>Giá thanh toán</dt><dd>{FUNDED_PRICE_UNKNOWN}</dd><dt>Nhà cung cấp sẵn sàng</dt><dd>{READINESS_UNKNOWN}</dd></dl>
+                <dl><dt>Uy tín (tỷ lệ thành công)</dt><dd>{formatSuccessRate(item.worker.reputation.success_rate)}</dd><dt>Giá mô phỏng/giờ</dt><dd>{item.mock_price_per_hour ?? "Chưa đặt"}</dd><dt>Giá thanh toán</dt><dd>{fundedPriceLabel(item)}</dd><dt>Nhà cung cấp sẵn sàng</dt><dd>{providerReadinessLabel(item)}</dd></dl>
               </div>
               <div className="listings-actions">
                 <button type="button" className="fx-button fx-button--primary" onClick={() => { revealDetail.current = true; changeSelection(item.id); }}>Xem chi tiết</button>
@@ -254,7 +265,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
           </div>
           <div className="listings-detail-price">
             <h3>Giá</h3>
-            <dl><dt>Giá mô phỏng/giờ</dt><dd>{detail.mock_price_per_hour ?? "Chưa đặt"}</dd><dt>Giá thanh toán</dt><dd>{FUNDED_PRICE_UNKNOWN}</dd><dt>Nhà cung cấp sẵn sàng</dt><dd>{READINESS_UNKNOWN}</dd></dl>
+            <dl><dt>Giá mô phỏng/giờ</dt><dd>{detail.mock_price_per_hour ?? "Chưa đặt"}</dd><dt>Giá thanh toán</dt><dd>{fundedPriceLabel(detail)}</dd><dt>Nhà cung cấp sẵn sàng</dt><dd>{providerReadinessLabel(detail)}</dd></dl>
             <p className="fx-hint">Giá mô phỏng chỉ dùng cho mô phỏng.</p>
             {session.role === "CLIENT" && detail.accepting_jobs && <a className="fx-action-link fx-action-link--primary" href="#/jobs">Tới trang gửi Job<Icon name="arrow" /></a>}
           </div>

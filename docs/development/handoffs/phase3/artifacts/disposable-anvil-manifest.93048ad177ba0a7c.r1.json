@@ -1,0 +1,310 @@
+{
+  "manifestVersion": 1,
+  "revision": 1,
+  "manifestClass": "anvil-verification",
+  "deploymentId": "0x93048ad177ba0a7c7e19f69ac21d18edb93a372971252dd55b071aabcb188f5d",
+  "previousDeploymentId": null,
+  "environment": "anvil",
+  "chainId": 31337,
+  "createdAt": "2026-12-21T11:27:11Z",
+  "governance": {
+    "kind": "eoa",
+    "address": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720"
+  },
+  "contracts": {
+    "ComputeToken": {
+      "address": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+      "version": "disposable-anvil-1",
+      "reused": false,
+      "provenance": {
+        "sourceCommit": "250170ada1bf5dc83fc7f51c8fcfe73965653231",
+        "build": {
+          "compiler": {
+            "name": "solc",
+            "version": "0.8.34+commit.80d5c536",
+            "evmVersion": "cancun",
+            "optimizer": {
+              "enabled": true,
+              "runs": 200
+            },
+            "viaIR": false,
+            "metadataBytecodeHash": "ipfs"
+          },
+          "dependencies": [
+            {
+              "name": "openzeppelin-contracts",
+              "version": "5.6.1",
+              "commit": "5fd1781b1454fd1ef8e722282f86f9293cacf256"
+            }
+          ],
+          "abiSha256": "0xab6af90f7170a2fe26a966f828351ff7d5c5d6ac95e058ce62518e80caad79c1",
+          "runtimeBytecodeKeccak256": "0x2879f439e1307810092a901113ff900bee14c44c652c2d7771ffd883dfeec7be"
+        },
+        "deployer": {
+          "address": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+          "rolesRenounced": true
+        },
+        "constructorArgs": {
+          "deploymentId_": "0x93048ad177ba0a7c7e19f69ac21d18edb93a372971252dd55b071aabcb188f5d",
+          "initialAdminDelay": 1,
+          "initialGovernance": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720"
+        },
+        "deployTxHash": "0x72f0772933da3b7317e7b82c84addb3a75dda75a14e6843290b53e6e8719f4b7",
+        "deployBlock": 1
+      },
+      "governanceState": {
+        "defaultAdmin": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      }
+    },
+    "GPURegistry": {
+      "address": "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512",
+      "version": "disposable-anvil-1",
+      "provenance": {
+        "sourceCommit": "250170ada1bf5dc83fc7f51c8fcfe73965653231",
+        "build": {
+          "compiler": {
+            "name": "solc",
+            "version": "0.8.34+commit.80d5c536",
+            "evmVersion": "cancun",
+            "optimizer": {
+              "enabled": true,
+              "runs": 200
+            },
+            "viaIR": false,
+            "metadataBytecodeHash": "ipfs"
+          },
+          "dependencies": [
+            {
+              "name": "openzeppelin-contracts",
+              "version": "5.6.1",
+              "commit": "5fd1781b1454fd1ef8e722282f86f9293cacf256"
+            }
+          ],
+          "abiSha256": "0x6fd013c232a0aeb37ebb3deaaff93e68c63b6d6e319d72a163c9f88047c7d64d",
+          "runtimeBytecodeKeccak256": "0x68e8588ef0cd28842afa62b65b647181001e2ee454de72f80c2d8578e8fd6d0e"
+        },
+        "deployer": {
+          "address": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+          "rolesRenounced": true
+        },
+        "constructorArgs": {
+          "deploymentId_": "0x93048ad177ba0a7c7e19f69ac21d18edb93a372971252dd55b071aabcb188f5d",
+          "initialAdminDelay": 1,
+          "initialGovernance": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720"
+        },
+        "deployTxHash": "0xecb07806ec2738e260c3c33b27a5810cddf3baab12fbc7e6bf0217f6d6753333",
+        "deployBlock": 2
+      },
+      "governanceState": {
+        "defaultAdmin": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      }
+    },
+    "JobEscrow": {
+      "address": "0xcf7ed3acca5a467e9e704c703e8d87f634fb0fc9",
+      "version": "disposable-anvil-1",
+      "provenance": {
+        "sourceCommit": "250170ada1bf5dc83fc7f51c8fcfe73965653231",
+        "build": {
+          "compiler": {
+            "name": "solc",
+            "version": "0.8.34+commit.80d5c536",
+            "evmVersion": "cancun",
+            "optimizer": {
+              "enabled": true,
+              "runs": 200
+            },
+            "viaIR": false,
+            "metadataBytecodeHash": "ipfs"
+          },
+          "dependencies": [
+            {
+              "name": "openzeppelin-contracts",
+              "version": "5.6.1",
+              "commit": "5fd1781b1454fd1ef8e722282f86f9293cacf256"
+            }
+          ],
+          "abiSha256": "0x3dd77bd5b1f3d65c11f0f8a641ea2d453d12540b6d3a9eff809f714654902660",
+          "runtimeBytecodeKeccak256": "0x2f587a3245bc9da20c7f37ea95670da1e75978322f6139d2fe9de9eb1df7d8e8"
+        },
+        "deployer": {
+          "address": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+          "rolesRenounced": true
+        },
+        "constructorArgs": {
+          "deploymentId_": "0x93048ad177ba0a7c7e19f69ac21d18edb93a372971252dd55b071aabcb188f5d",
+          "initialAdminDelay": 1,
+          "initialGovernance": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720"
+        },
+        "deployTxHash": "0x00c06b5e266b18b66c264d91704186105806749adb37f97e1cf3e50273cf9ed6",
+        "deployBlock": 4
+      },
+      "governanceState": {
+        "defaultAdmin": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      }
+    },
+    "ResultAnchor": {
+      "address": "0x9fe46736679d2d9a65f0992f2272de9f3c7fa6e0",
+      "version": "disposable-anvil-1",
+      "provenance": {
+        "sourceCommit": "250170ada1bf5dc83fc7f51c8fcfe73965653231",
+        "build": {
+          "compiler": {
+            "name": "solc",
+            "version": "0.8.34+commit.80d5c536",
+            "evmVersion": "cancun",
+            "optimizer": {
+              "enabled": true,
+              "runs": 200
+            },
+            "viaIR": false,
+            "metadataBytecodeHash": "ipfs"
+          },
+          "dependencies": [
+            {
+              "name": "openzeppelin-contracts",
+              "version": "5.6.1",
+              "commit": "5fd1781b1454fd1ef8e722282f86f9293cacf256"
+            }
+          ],
+          "abiSha256": "0xe7489cf5f43360fef153e07c0191d026d4a4d1980c1be401a4a802a0da59f76b",
+          "runtimeBytecodeKeccak256": "0x0f7bcc2398524d21da74973c8940b48245bd214c006ddb7c21fb6e2ea12ddedf"
+        },
+        "deployer": {
+          "address": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+          "rolesRenounced": true
+        },
+        "constructorArgs": {
+          "deploymentId_": "0x93048ad177ba0a7c7e19f69ac21d18edb93a372971252dd55b071aabcb188f5d",
+          "initialAdminDelay": 1,
+          "initialGovernance": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720"
+        },
+        "deployTxHash": "0xc4eec0ac1ae9400d515b2246e7d20b9af7e8393d9c17cdccfced1a3a880cbfda",
+        "deployBlock": 3
+      },
+      "governanceState": {
+        "defaultAdmin": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      }
+    }
+  },
+  "config": {
+    "token": {
+      "name": "Foxism Test Credit",
+      "symbol": "FXTC",
+      "decimals": 18,
+      "supplyCapBaseUnits": "1000000000000000000000000"
+    },
+    "faucet": {
+      "claimAmountBaseUnits": "100000000000000000000",
+      "dailyCapBaseUnits": "500000000000000000000",
+      "backendCooldownSeconds": 86400
+    },
+    "escrow": {
+      "token": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+      "registry": "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512",
+      "maxQuoteTtlSeconds": 3600
+    }
+  },
+  "eip712": {
+    "name": "Foxism Job Escrow",
+    "version": "1",
+    "domainSeparator": "0xbd52a8279fca686d11a325abb6006d2ebc0accd04bec1b31c7bae928346a6cd6",
+    "quoteTypeHash": "0x241b0d7102c2c91a1a4371d419320863f254fe4a3ad9745598bf98c0be7a52c8"
+  },
+  "commitment": {
+    "domain": "0x0a9baef3d3f005b25319ac120ed9de248c53a3ce907699ae8b113e4042efe563",
+    "schemeVersion": 1,
+    "anchorContract": "0x9fe46736679d2d9a65f0992f2272de9f3c7fa6e0",
+    "deploymentId": "0x93048ad177ba0a7c7e19f69ac21d18edb93a372971252dd55b071aabcb188f5d"
+  },
+  "roles": [
+    {
+      "role": "DEFAULT_ADMIN_ROLE",
+      "contract": "ComputeToken",
+      "holder": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720",
+      "holderKind": "eoa"
+    },
+    {
+      "role": "DEFAULT_ADMIN_ROLE",
+      "contract": "GPURegistry",
+      "holder": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720",
+      "holderKind": "eoa"
+    },
+    {
+      "role": "DEFAULT_ADMIN_ROLE",
+      "contract": "JobEscrow",
+      "holder": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720",
+      "holderKind": "eoa"
+    },
+    {
+      "role": "DEFAULT_ADMIN_ROLE",
+      "contract": "ResultAnchor",
+      "holder": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720",
+      "holderKind": "eoa"
+    },
+    {
+      "role": "FAUCET_MINTER_ROLE",
+      "contract": "ComputeToken",
+      "holder": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+      "holderKind": "eoa",
+      "lane": "faucet-lane"
+    },
+    {
+      "role": "REGISTRAR_ROLE",
+      "contract": "GPURegistry",
+      "holder": "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+      "holderKind": "eoa",
+      "lane": "registry-lane"
+    },
+    {
+      "role": "QUOTE_SIGNER_ROLE",
+      "contract": "JobEscrow",
+      "holder": "0x90f79bf6eb2c4f870365e785982e1f101e93b906",
+      "holderKind": "eoa"
+    },
+    {
+      "role": "BINDER_ROLE",
+      "contract": "JobEscrow",
+      "holder": "0x15d34aaf54267db7d7c367839aaf71a00a2c6a65",
+      "holderKind": "eoa",
+      "lane": "binder-lane"
+    },
+    {
+      "role": "SETTLEMENT_ROLE",
+      "contract": "JobEscrow",
+      "holder": "0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc",
+      "holderKind": "eoa",
+      "lane": "settlement-lane"
+    },
+    {
+      "role": "PAUSER_ROLE",
+      "contract": "JobEscrow",
+      "holder": "0x976ea74026e726554db657fa54763abd0c3a0aa9",
+      "holderKind": "eoa",
+      "lane": "pauser-lane"
+    },
+    {
+      "role": "ANCHOR_PUBLISHER_ROLE",
+      "contract": "ResultAnchor",
+      "holder": "0x14dc79964da2c08b23698b3d3cc7ca32193d9955",
+      "holderKind": "eoa",
+      "lane": "anchor-lane"
+    }
+  ],
+  "quoteSigners": {
+    "outgoing": [],
+    "retired": []
+  },
+  "governanceChanges": []
+}

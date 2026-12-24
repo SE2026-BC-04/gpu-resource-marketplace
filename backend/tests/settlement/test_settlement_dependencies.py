@@ -7,8 +7,9 @@ the accepted interface and the skip is removed in the same change.
 DEC-P3-BSETTLE-PREPARATION-01 answered Q1 to Q12. DEC-P3-BSETTLE-G3-02 and DEC-P3-BSETTLE-HANDOFF-03 granted scoped G3
 implementation. The store, the provisional delta, the backstop, replay, lost-acknowledgement, evidence, hold fence and
 fair discovery tests are now native in ``tests/test_settlement_store_postgres.py`` (BSET-N-21 to 33) and no longer appear
-here. What remains is blocked by code that is not on main: a B-DIS adapter and resolver, the B-ADMIT writer, TV3's builder,
-the terminal-writer and anchor alignment, and B-CLEAN.
+here, as are BSET-N-06 (dispute hold, corrected category and provenance) and BSET-N-01 (lock order against filing and
+resolution). What remains is blocked by code that is not on main: TV3's builder, the terminal-writer and anchor
+alignment, B-CLEAN, and the races that need a clock or the B-ADMIT writer.
 """
 
 import pytest
@@ -33,12 +34,6 @@ def test_bset_a_01_settle_action_matches_the_action_digest_vectors():
 
 
 @blocked(B_ADMIT, B_DIS, G3)
-def test_bset_n_01_decide_takes_the_locks_in_the_agreed_order_against_filing_and_resolution():
-    """Native, real manager login: stream fence, Listing, Job, Dispute order; both commit orders against TX-OPEN-DISPUTE
-    and TX-RESOLVE-DISPUTE, joined by a barrier."""
-
-
-@blocked(B_ADMIT, B_DIS, G3)
 def test_bset_n_03_dispute_filing_races_the_decision_at_the_exact_cutoff():
     """Filing and decision at terminal_at + 168 elapsed hours across a daylight-saving offset change: the database clock
     sampled after the last lock decides, never both."""
@@ -47,12 +42,6 @@ def test_bset_n_03_dispute_filing_races_the_decision_at_the_exact_cutoff():
 @blocked(B_ADMIT, G3)
 def test_bset_n_05_unfunded_legacy_job_gets_no_settle_action_and_no_anchor_obligation():
     """NOT_FUNDED: no chain_actions row; Phase 2 terminal behaviour unchanged."""
-
-
-@blocked(B_DIS, G3)
-def test_bset_n_06_open_dispute_blocks_and_resolution_releases_with_validated_correction_provenance():
-    """HELD while OPEN; after TX-RESOLVE-DISPUTE the decision uses the corrected category once; a wrong
-    corrected_by_dispute_id, correction_version or Job is refused (R290-04)."""
 
 
 @blocked(B_ADMIT, G3)

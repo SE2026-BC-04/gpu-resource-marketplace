@@ -62,7 +62,7 @@ STREAM_KEY = DeploymentKey(CHAIN, REGISTRY, DEPLOYMENT)
 REASON = "TEST_QUARANTINE"
 PARENT = "0025_provider_registrations"
 HEAD = "0029_provider_quarantine_guard"
-CURRENT_HEAD = "0030_c_faucet_store"
+CURRENT_HEAD = "0031_dispute_evidence_version"
 
 
 @pytest.fixture

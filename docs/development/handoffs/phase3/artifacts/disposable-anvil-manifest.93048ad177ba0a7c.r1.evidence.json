@@ -1,0 +1,203 @@
+{
+  "evidenceVersion": 1,
+  "classification": "SYNTHETIC_DISPOSABLE_NOT_REAL_NOT_PRODUCTION",
+  "notice": "Synthetic disposable Anvil deployment. Not a real, release or production manifest; never promote it.",
+  "producer": "disposable-manifest-producer-1",
+  "manifestFile": "disposable-anvil-manifest.93048ad177ba0a7c.r1.json",
+  "manifestFileSha256": "427d07f2f2d079c2f5be3ffa99f693477a64f8866160b333976a671fb8b4a2d2",
+  "deploymentId": "0x93048ad177ba0a7c7e19f69ac21d18edb93a372971252dd55b071aabcb188f5d",
+  "deploymentIdDerivation": {
+    "domain": "FOXISM:DISPOSABLE-DEPLOYMENT:V1",
+    "chainId": 31337,
+    "genesisHash": "0x06baab093dd3ac222671b2f37c2771d4e4a7b6f34fdbef7eb45d33add2ad9b19",
+    "headHash": "0x06baab093dd3ac222671b2f37c2771d4e4a7b6f34fdbef7eb45d33add2ad9b19",
+    "headNumber": 0,
+    "nonce": "0xbb3446d1b62d73521a074581485fe039",
+    "unixMs": 1797852431436
+  },
+  "chain": {
+    "clientVersion": "anvil/v1.10.1",
+    "genesisHash": "0x06baab093dd3ac222671b2f37c2771d4e4a7b6f34fdbef7eb45d33add2ad9b19",
+    "genesisTimestamp": 1797852424
+  },
+  "toolchain": {
+    "forge": "forge Version: 1.10.1 Commit SHA: 7c15a1dd0ca75f2b4d6d7961ac55aacbe5cf6378",
+    "pinnedCompiler": "0.8.34+commit.80d5c536",
+    "openzeppelin": "5.6.1"
+  },
+  "accounts": {
+    "deployer": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+    "governance": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720",
+    "serviceHolders": {
+      "ComputeToken:FAUCET_MINTER_ROLE": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+      "GPURegistry:REGISTRAR_ROLE": "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+      "JobEscrow:QUOTE_SIGNER_ROLE": "0x90f79bf6eb2c4f870365e785982e1f101e93b906",
+      "JobEscrow:BINDER_ROLE": "0x15d34aaf54267db7d7c367839aaf71a00a2c6a65",
+      "JobEscrow:SETTLEMENT_ROLE": "0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc",
+      "JobEscrow:PAUSER_ROLE": "0x976ea74026e726554db657fa54763abd0c3a0aa9",
+      "ResultAnchor:ANCHOR_PUBLISHER_ROLE": "0x14dc79964da2c08b23698b3d3cc7ca32193d9955"
+    }
+  },
+  "contracts": {
+    "ComputeToken": {
+      "address": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+      "artifactSha256": "c5187a1eb9beda97a53a7e50aa432f7a5fef07c732bc3d22390f4a7a193b653d",
+      "compiledRuntimeKeccak256OutsideImmutables": "0x1755516cb5db1be8ab824603665e83a2b956006a8b251e5e54462f2fcd191391",
+      "onChainRuntimeKeccak256": "0x2879f439e1307810092a901113ff900bee14c44c652c2d7771ffd883dfeec7be",
+      "deployTxHash": "0x72f0772933da3b7317e7b82c84addb3a75dda75a14e6843290b53e6e8719f4b7",
+      "deployBlock": 1,
+      "deployBlockHash": "0xf2e4d90b433c014330f29ad512a6d810466e66d3d0e7475b09279781bcb0ccdf"
+    },
+    "GPURegistry": {
+      "address": "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512",
+      "artifactSha256": "b3ba3090f17d2b54e5541b85f92baa948175860958c27a2758aa023644fd1838",
+      "compiledRuntimeKeccak256OutsideImmutables": "0xd3ca67577fb2fbbf87ffafba7ca01c6024a8adab1a6e57d52852166eb35a056c",
+      "onChainRuntimeKeccak256": "0x68e8588ef0cd28842afa62b65b647181001e2ee454de72f80c2d8578e8fd6d0e",
+      "deployTxHash": "0xecb07806ec2738e260c3c33b27a5810cddf3baab12fbc7e6bf0217f6d6753333",
+      "deployBlock": 2,
+      "deployBlockHash": "0xdb88579144f33ad8069101d816e0e2824ac2760fc0c480f33deb497e1e2f08ee"
+    },
+    "JobEscrow": {
+      "address": "0xcf7ed3acca5a467e9e704c703e8d87f634fb0fc9",
+      "artifactSha256": "84cbe5fa947f645ca5cf37327dfda351e6a87a8326a0e7a82f5b69facd2abee2",
+      "compiledRuntimeKeccak256OutsideImmutables": "0xdf21009f07bb056ff1feb506a79cc17290e6feaae680f307f2fef0a55367eaa3",
+      "onChainRuntimeKeccak256": "0x2f587a3245bc9da20c7f37ea95670da1e75978322f6139d2fe9de9eb1df7d8e8",
+      "deployTxHash": "0x00c06b5e266b18b66c264d91704186105806749adb37f97e1cf3e50273cf9ed6",
+      "deployBlock": 4,
+      "deployBlockHash": "0xc5d8ebcf762ef751f41fa1824377950477a32b7313d3806b58ceab9aceb8b94e"
+    },
+    "ResultAnchor": {
+      "address": "0x9fe46736679d2d9a65f0992f2272de9f3c7fa6e0",
+      "artifactSha256": "55c613e8b0eb6765eaf69c706ce5e7ccbbc2a1ab481e5599130a173e8de26435",
+      "compiledRuntimeKeccak256OutsideImmutables": "0x0eed02294d76207e82c406c7784a782616e80157afdb3cc04ef22812eaf1e676",
+      "onChainRuntimeKeccak256": "0x0f7bcc2398524d21da74973c8940b48245bd214c006ddb7c21fb6e2ea12ddedf",
+      "deployTxHash": "0xc4eec0ac1ae9400d515b2246e7d20b9af7e8393d9c17cdccfced1a3a880cbfda",
+      "deployBlock": 3,
+      "deployBlockHash": "0x2197b2f9faf4a57a09bfa8ce2c2e6758eeef7451516c05fa9c43c71cbb0ab7bc"
+    }
+  },
+  "roleGrants": [
+    {
+      "contract": "ComputeToken",
+      "role": "FAUCET_MINTER_ROLE",
+      "holder": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+      "txHash": "0x2d053cbfd53916714157ece74e63e19aeb942f5fd7e01c35d037eab0970e13d4",
+      "blockNumber": 5
+    },
+    {
+      "contract": "GPURegistry",
+      "role": "REGISTRAR_ROLE",
+      "holder": "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+      "txHash": "0x1acb8b28663453222da698c78833205ceb40095162ac9efcce0c768531168f50",
+      "blockNumber": 6
+    },
+    {
+      "contract": "JobEscrow",
+      "role": "QUOTE_SIGNER_ROLE",
+      "holder": "0x90f79bf6eb2c4f870365e785982e1f101e93b906",
+      "txHash": "0xbc1ea431944dcde3938a4730040017664ef9e128e58fe5359f3581adfb32d249",
+      "blockNumber": 7
+    },
+    {
+      "contract": "JobEscrow",
+      "role": "BINDER_ROLE",
+      "holder": "0x15d34aaf54267db7d7c367839aaf71a00a2c6a65",
+      "txHash": "0x5bf4b9afa08ad48bbb6a0bff9cfdce631e60925f1a62d29fe3e8ad27e635b58c",
+      "blockNumber": 8
+    },
+    {
+      "contract": "JobEscrow",
+      "role": "SETTLEMENT_ROLE",
+      "holder": "0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc",
+      "txHash": "0x2070b92a3ad67fb4896297e7db796f3978accf3b282d9ebd06feff7d0b9467ed",
+      "blockNumber": 9
+    },
+    {
+      "contract": "JobEscrow",
+      "role": "PAUSER_ROLE",
+      "holder": "0x976ea74026e726554db657fa54763abd0c3a0aa9",
+      "txHash": "0xa64a056fca63d12a1410c96e10077bdfd149717284ff62308342e632f5421210",
+      "blockNumber": 10
+    },
+    {
+      "contract": "ResultAnchor",
+      "role": "ANCHOR_PUBLISHER_ROLE",
+      "holder": "0x14dc79964da2c08b23698b3d3cc7ca32193d9955",
+      "txHash": "0x32f02968a18f364900d4038786ec6866bb487881c41c8c78343fc632321bf1e7",
+      "blockNumber": 11
+    }
+  ],
+  "readback": {
+    "blockNumber": 11,
+    "blockHash": "0xc6e1551c9e59271b8c75ac8689f811492111420f06205b04ee171b5dc8c1ba67",
+    "roleMembers": {
+      "ComputeToken": {
+        "DEFAULT_ADMIN_ROLE": [
+          "0xa0ee7a142d267c1f36714e4a8f75612f20a79720"
+        ],
+        "FAUCET_MINTER_ROLE": [
+          "0x70997970c51812dc3a010c7d01b50e0d17dc79c8"
+        ]
+      },
+      "GPURegistry": {
+        "DEFAULT_ADMIN_ROLE": [
+          "0xa0ee7a142d267c1f36714e4a8f75612f20a79720"
+        ],
+        "REGISTRAR_ROLE": [
+          "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc"
+        ]
+      },
+      "JobEscrow": {
+        "DEFAULT_ADMIN_ROLE": [
+          "0xa0ee7a142d267c1f36714e4a8f75612f20a79720"
+        ],
+        "QUOTE_SIGNER_ROLE": [
+          "0x90f79bf6eb2c4f870365e785982e1f101e93b906"
+        ],
+        "BINDER_ROLE": [
+          "0x15d34aaf54267db7d7c367839aaf71a00a2c6a65"
+        ],
+        "SETTLEMENT_ROLE": [
+          "0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc"
+        ],
+        "PAUSER_ROLE": [
+          "0x976ea74026e726554db657fa54763abd0c3a0aa9"
+        ]
+      },
+      "ResultAnchor": {
+        "DEFAULT_ADMIN_ROLE": [
+          "0xa0ee7a142d267c1f36714e4a8f75612f20a79720"
+        ],
+        "ANCHOR_PUBLISHER_ROLE": [
+          "0x14dc79964da2c08b23698b3d3cc7ca32193d9955"
+        ]
+      }
+    },
+    "governanceState": {
+      "ComputeToken": {
+        "defaultAdmin": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      },
+      "GPURegistry": {
+        "defaultAdmin": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      },
+      "JobEscrow": {
+        "defaultAdmin": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      },
+      "ResultAnchor": {
+        "defaultAdmin": "0xa0ee7a142d267c1f36714e4a8f75612f20a79720",
+        "pendingDefaultAdmin": null,
+        "defaultAdminDelaySeconds": 1,
+        "pendingDefaultAdminDelay": null
+      }
+    }
+  }
+}

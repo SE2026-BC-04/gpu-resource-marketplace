@@ -126,3 +126,28 @@ def test_the_category_rule_is_unchanged() -> None:
         subject(), Comparison.MISMATCH, ReputationCategory.WORKER_FAULT, evidence, COMPARISON_RULE_REVISION
     )
     assert ok.evidence == evidence
+
+
+def test_the_pair_form_of_a_version_is_equal_only_to_the_same_pair() -> None:
+    reference, receipt = uuid4(), uuid4()
+    pair = EvidenceVersion(reference, receipt)
+    assert pair == EvidenceVersion(UUID(str(reference)), UUID(str(receipt)))
+    assert hash(pair) == hash(EvidenceVersion(reference, receipt))
+    assert pair != EvidenceVersion(reference)  # the single form and the pair form never mix
+    assert pair != EvidenceVersion(reference, uuid4())  # a changed receipt version
+    assert pair != EvidenceVersion(uuid4(), receipt)  # a changed reference version
+    assert EvidenceVersion(reference) == EvidenceVersion(reference)
+    assert repr(pair) == "EvidenceVersion()" and str(receipt) not in f"{pair!r}{pair}"
+
+
+@pytest.mark.parametrize("wrong", ["x", 1, b"", object()])
+def test_the_receipt_version_of_a_pair_is_a_uuid(wrong: object) -> None:
+    with pytest.raises(TypeError):
+        EvidenceVersion(uuid4(), wrong)  # type: ignore[arg-type]
+
+
+def test_a_pair_version_survives_pickle_through_the_constructor_and_stays_equal() -> None:
+    pair = EvidenceVersion(uuid4(), uuid4())
+    assert pickle.loads(pickle.dumps(pair)) == pair
+    single = EvidenceVersion(uuid4())
+    assert pickle.loads(pickle.dumps(single)) == single

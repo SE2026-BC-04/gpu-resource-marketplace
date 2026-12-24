@@ -583,6 +583,16 @@ def test_reputation_and_snapshot_are_exact_public_projections(env):
         "success_rate": "0.7000",
     }
     assert data["available_gpu_count"] == 5
+    assert data["funded_catalog"] == {
+        "price_per_gpu_second_base_units": None,
+        "listing_version": None,
+        "price_version": None,
+        "provider_readiness": "UNKNOWN",
+        "readiness_evaluated_at": None,
+    }
+    page = env.client.get(BASE, params={"scope": "marketplace"}).json()
+    item = next(item for item in page["items"] if item["id"] == str(env.store.l1.id))
+    assert item["funded_catalog"] == data["funded_catalog"]
     assert set(data) == {
         "id",
         "worker",
@@ -594,9 +604,59 @@ def test_reputation_and_snapshot_are_exact_public_projections(env):
         "status",
         "accepting_jobs",
         "mock_price_per_hour",
+        "funded_catalog",
         "created_at",
         "updated_at",
     }
+
+
+def test_funded_catalog_converts_exact_record_integers_and_preserves_unpriced_versions(env):
+    from gpu_marketplace.listings.schemas import ListingDTO
+
+    projected = replace(
+        env.store.l1,
+        price_per_gpu_second_base_units=9007199254740993,
+        listing_version=2**63 - 1,
+        price_version=2,
+    )
+    catalog = ListingDTO.from_record(projected).funded_catalog
+    assert catalog.model_dump() == {
+        "price_per_gpu_second_base_units": "9007199254740993",
+        "listing_version": str(2**63 - 1),
+        "price_version": "2",
+        "provider_readiness": "UNKNOWN",
+        "readiness_evaluated_at": None,
+    }
+
+    projected = replace(projected, price_per_gpu_second_base_units=None)
+    catalog = ListingDTO.from_record(projected).funded_catalog
+    assert catalog.price_per_gpu_second_base_units is None
+    assert catalog.listing_version == str(2**63 - 1)
+    assert catalog.price_version == "2"
+
+
+def test_funded_catalog_fails_closed_for_partial_or_malformed_record(env):
+    from gpu_marketplace.listings.schemas import ListingDTO
+
+    for price, listing_version, price_version in [
+        (12, None, 1),
+        (True, 1, 1),
+        (12, 0, 1),
+        (12, 1, 2**63),
+    ]:
+        record = replace(
+            env.store.l1,
+            price_per_gpu_second_base_units=price,
+            listing_version=listing_version,
+            price_version=price_version,
+        )
+        assert ListingDTO.from_record(record).funded_catalog.model_dump() == {
+            "price_per_gpu_second_base_units": None,
+            "listing_version": None,
+            "price_version": None,
+            "provider_readiness": "UNKNOWN",
+            "readiness_evaluated_at": None,
+        }
 
 
 def test_keyset_paging_ties_tampering_and_context(env):

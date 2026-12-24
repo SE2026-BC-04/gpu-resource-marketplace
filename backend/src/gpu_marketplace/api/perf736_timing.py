@@ -7,13 +7,17 @@ from __future__ import annotations
 import re
 import time
 
-_ID = re.compile(rb"perf736-SCA-[15]X-[123]-[1-9][0-9]*-(?:0|[1-9][0-9]*)\Z")
+_ID = re.compile(rb"perf736-SCA-[15]X-[123]-[1-9][0-9]*-(?:0|[1-9][0-9]*)(?:-r(?:0|[1-9][0-9]*))?\Z")
 
 def _operation_for_request(scope):
     method, path = scope.get("method"), scope.get("path", "")
     if method == "GET" and path.startswith("/api/v1/"):
         return b"read"
     if method == "POST" and path == "/api/v1/jobs":
+        return b"submit"
+    if method == "POST" and re.fullmatch(
+        r"/api/v1/escrow-intents/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/admit", path
+    ):
         return b"submit"
     if method == "PATCH" and re.fullmatch(r"/api/v1/gpu-listings/[^/]+", path):
         return b"write"

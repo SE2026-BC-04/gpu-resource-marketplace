@@ -279,11 +279,13 @@ def test_scheduler_requires_one_attested_unresolved_operation(recovery, change):
     assert not starts
 
 
+@pytest.mark.parametrize("stale_root_handler", [False, True])
 @pytest.mark.parametrize("peer", ["idle", "running", "missing_report", "second_failure"])
 def test_trace_links_real_checkout_translation_and_independent_counters(
-    monkeypatch, capsys, peer, tmp_path, recovery
+    monkeypatch, capsys, peer, tmp_path, recovery, stale_root_handler
 ):
     import asyncio
+    import io
     import logging
     import threading
 
@@ -301,16 +303,27 @@ def test_trace_links_real_checkout_translation_and_independent_counters(
     from tools.r11_manager_trace import BoundedExecutor, JsonFormatter, uow
 
     trace = r11_manager_trace
+    monkeypatch.setattr(trace, "_active_db", set())
+    monkeypatch.setattr(trace, "_snapshot_active_db", {})
     monkeypatch.setattr(ManagerResourceAdmission, "submit_db", trace._traced_submit_db)
+    monkeypatch.setattr(ManagerResourceAdmission, "snapshot", trace._traced_snapshot)
     monkeypatch.setattr(BoundedExecutor, "_complete_on_loop", trace._traced_completion)
     monkeypatch.setattr(JsonFormatter, "format", trace._trace_format)
     monkeypatch.setattr(uow, "_check_out", trace._traced_checkout)
     logger = logging.getLogger(BoundedExecutor.__module__)
-    handler = logging.StreamHandler()
+    trace_stream = io.StringIO()
+    handler = logging.StreamHandler(trace_stream)
     handler.setFormatter(JsonFormatter())
     logger.addHandler(handler)
     supervisor_logger = logging.getLogger(ManagerSupervisor.__module__)
     supervisor_logger.addHandler(handler)
+    root_logger = logging.getLogger()
+    stale_handler = None
+    if stale_root_handler:
+        closed_stream = io.StringIO()
+        closed_stream.close()
+        stale_handler = logging.StreamHandler(closed_stream)
+        root_logger.addHandler(stale_handler)
     monkeypatch.setattr(ManagerSupervisor, "_record_failure", trace._traced_failure)
     monkeypatch.setattr(trace, "_arm", tmp_path / "not-armed")
 
@@ -372,12 +385,24 @@ def test_trace_links_real_checkout_translation_and_independent_counters(
     finally:
         supervisor_logger.removeHandler(handler)
         logger.removeHandler(handler)
+        if stale_handler is not None:
+            root_logger.removeHandler(stale_handler)
         engine.dispose()
     captured = capsys.readouterr()
-    logs = [json.loads(line) for line in captured.err.splitlines()]
+    logs = [json.loads(line) for line in trace_stream.getvalue().splitlines()]
     fatal, = [log for log in logs if log["event"] == "manager_group_fatal"]
     if peer in {"missing_report", "second_failure"}:
         assert "manager_operation_id" not in fatal
+        diagnostics = [
+            json.loads(line)
+            for line in captured.out.splitlines()
+            if json.loads(line).get("event") == "r11_scheduler_failure_unattributed"
+        ]
+        diagnostic, = diagnostics
+        assert diagnostic["reason"] == "peer_not_attributable"
+        assert diagnostic["failed_manager_operation_id"] == 2
+        assert diagnostic["peers"]
+        assert len(diagnostics) == 1
         return
     assert fatal["manager_operation_id"] == 2
     assert fatal["ownership_lane"] == "scheduler"
@@ -398,3 +423,255 @@ def test_trace_links_real_checkout_translation_and_independent_counters(
     recover(runtime, record)
     assert len(starts) == record["replacement_count"] == 1
     assert (record["manager_operation_id"], record["executor_operation_id"]) == (2, 1)
+
+
+def _synthetic_scheduler_ownership_error(
+    owner_id,
+    *,
+    cause_owner_id=None,
+    cause_operation_id=2,
+    peer_disposition=None,
+    peer_evidence=frozenset(),
+    peer_conflict=False,
+    duplicate_failed=False,
+):
+    from gpu_marketplace.common.uow_cleanup import (
+        CleanupDisposition,
+    )
+    from gpu_marketplace.manager.resource_admission import (
+        ManagerResourceDbOwnershipSnapshot,
+        ManagerResourceLane,
+        ManagerResourceOwnershipError,
+        ManagerResourceVector,
+        OutstandingManagerOperation,
+    )
+    from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
+
+    def item(operation_id, lane, disposition, evidence=frozenset(), conflict=False):
+        operation = OutstandingManagerOperation(
+            operation_id, lane, ManagerResourceVector(1, 1, 1)
+        )
+        return ManagerResourceDbOwnershipSnapshot(
+            operation, disposition, evidence, conflict
+        )
+
+    peer = item(
+        1,
+        ManagerResourceLane.OUTBOX,
+        peer_disposition,
+        peer_evidence,
+        peer_conflict,
+    )
+    failed = item(
+        2,
+        ManagerResourceLane.SCHEDULER,
+        CleanupDisposition.UNRESOLVED,
+    )
+    unresolved = (peer, failed, failed) if duplicate_failed else (peer, failed)
+    try:
+        raise DependencyUnavailable(sqlstate="08006")
+    except DependencyUnavailable as cause:
+        cause._r11_manager_id = cause_operation_id
+        cause._r11_owner = owner_id if cause_owner_id is None else cause_owner_id
+        try:
+            raise ManagerResourceOwnershipError(unresolved)
+        except ManagerResourceOwnershipError as error:
+            return error, failed, peer
+
+
+def _install_synthetic_snapshot(monkeypatch, owner, error, active):
+    from types import SimpleNamespace
+
+    trace = r11_manager_trace
+    unresolved = error.unresolved_ownership
+    snapshot = SimpleNamespace(
+        owner_id=id(owner),
+        unresolved=unresolved,
+        active_operation_ids=frozenset(
+            operation_id for admission_owner, operation_id in active
+            if admission_owner == id(owner)
+        ),
+        captured_at="2026-12-21T00:00:00+00:00",
+    )
+    monkeypatch.setattr(trace, "_active_db", set(active))
+    monkeypatch.setattr(
+        trace, "_snapshot_active_db", {id(unresolved): snapshot}, raising=False
+    )
+    return snapshot
+
+
+def test_peer_finishing_after_ownership_snapshot_stays_correlated(monkeypatch, capsys):
+    owner = object()
+    error, failed, peer = _synthetic_scheduler_ownership_error(id(owner))
+    active_peer = (id(owner), peer.operation.operation_id)
+    _install_synthetic_snapshot(monkeypatch, owner, error, {active_peer})
+
+    # The owner snapshot froze peer 1 as active. Its clean worker completion
+    # before formatting must not erase that phase-boundary evidence.
+    r11_manager_trace._active_db.remove(active_peer)
+
+    assert r11_manager_trace._scheduler_failure_record(error) is failed
+    assert capsys.readouterr().out == ""
+
+
+def test_scheduler_failure_diagnostic_reports_snapshot_peer_facts_once(
+    monkeypatch, capsys
+):
+    owner = object()
+    error, _, peer = _synthetic_scheduler_ownership_error(id(owner))
+    _install_synthetic_snapshot(monkeypatch, owner, error, set())
+
+    assert r11_manager_trace._scheduler_failure_record(error) is None
+    assert r11_manager_trace._scheduler_failure_record(error) is None
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    diagnostic, = [event for event in events if event["event"] == "r11_scheduler_failure_unattributed"]
+    assert diagnostic["reason"] == "peer_not_attributable"
+    assert diagnostic["failed_manager_operation_id"] == 2
+    assert diagnostic["peers"] == [
+        {
+            "manager_operation_id": peer.operation.operation_id,
+            "lane": "outbox",
+            "active_at_snapshot": False,
+            "active_at_diagnostic": False,
+            "active": False,
+            "disposition": None,
+            "evidence": [],
+            "has_evidence": False,
+            "conflict": False,
+        }
+    ]
+    assert diagnostic["snapshot_at"]
+    assert diagnostic["timestamp"]
+    assert set(diagnostic) == {
+        "timestamp",
+        "event",
+        "instrumentation",
+        "reason",
+        "failed_manager_operation_id",
+        "snapshot_at",
+        "peers",
+    }
+    assert len(events) == 1
+
+
+def test_scheduler_failure_refuses_snapshot_owner_identity_mismatch(monkeypatch, capsys):
+    owner = object()
+    other_owner = object()
+    error, _, _ = _synthetic_scheduler_ownership_error(
+        id(owner), cause_owner_id=id(other_owner)
+    )
+    _install_synthetic_snapshot(monkeypatch, owner, error, set())
+
+    assert r11_manager_trace._scheduler_failure_record(error) is None
+    diagnostic = json.loads(capsys.readouterr().out)
+    assert diagnostic["reason"] == "snapshot_owner_mismatch"
+    assert diagnostic["peers"]
+
+
+def test_scheduler_failure_refuses_missing_causal_identity(monkeypatch, capsys):
+    owner = object()
+    error, _, _ = _synthetic_scheduler_ownership_error(id(owner))
+    error.__context__ = None
+    _install_synthetic_snapshot(monkeypatch, owner, error, set())
+
+    assert r11_manager_trace._scheduler_failure_record(error) is None
+    diagnostic = json.loads(capsys.readouterr().out)
+    assert diagnostic["reason"] == "cause_not_dependency_unavailable"
+    assert diagnostic["failed_manager_operation_id"] is None
+
+
+def test_scheduler_failure_refuses_duplicate_failed_operation_identity(
+    monkeypatch, capsys
+):
+    owner = object()
+    error, _, _ = _synthetic_scheduler_ownership_error(
+        id(owner), duplicate_failed=True
+    )
+    _install_synthetic_snapshot(monkeypatch, owner, error, set())
+
+    assert r11_manager_trace._scheduler_failure_record(error) is None
+    diagnostic = json.loads(capsys.readouterr().out)
+    assert diagnostic["reason"] == "failed_operation_not_unique"
+
+
+def test_scheduler_failure_refuses_unknown_failed_operation_id(monkeypatch, capsys):
+    owner = object()
+    error, _, _ = _synthetic_scheduler_ownership_error(
+        id(owner), cause_operation_id=9
+    )
+    _install_synthetic_snapshot(monkeypatch, owner, error, set())
+
+    assert r11_manager_trace._scheduler_failure_record(error) is None
+    diagnostic = json.loads(capsys.readouterr().out)
+    assert diagnostic["reason"] == "failed_operation_not_unique"
+
+
+def test_scheduler_failure_refuses_conflicting_peer_cleanup_reports(
+    monkeypatch, capsys
+):
+    owner = object()
+    error, _, _ = _synthetic_scheduler_ownership_error(
+        id(owner), peer_conflict=True
+    )
+    peer_active = (id(owner), 1)
+    _install_synthetic_snapshot(monkeypatch, owner, error, {peer_active})
+
+    assert r11_manager_trace._scheduler_failure_record(error) is None
+    diagnostic = json.loads(capsys.readouterr().out)
+    assert diagnostic["reason"] == "peer_conflicting_reports"
+    assert diagnostic["peers"][0]["active_at_snapshot"] is True
+    assert diagnostic["peers"][0]["conflict"] is True
+
+
+def test_scheduler_failure_refuses_incomplete_settled_peer_evidence(
+    monkeypatch, capsys
+):
+    from gpu_marketplace.common.uow_cleanup import CleanupDisposition
+
+    owner = object()
+    error, _, _ = _synthetic_scheduler_ownership_error(
+        id(owner), peer_disposition=CleanupDisposition.CLEAN
+    )
+    _install_synthetic_snapshot(monkeypatch, owner, error, set())
+
+    assert r11_manager_trace._scheduler_failure_record(error) is None
+    diagnostic = json.loads(capsys.readouterr().out)
+    assert diagnostic["reason"] == "peer_cleanup_evidence_invalid"
+    assert diagnostic["peers"][0]["disposition"] == "clean"
+    assert diagnostic["peers"][0]["evidence"] == []
+
+
+@pytest.mark.parametrize(
+    "disposition,evidence",
+    [
+        (
+            "clean",
+            {"session_closed", "checkout_ended"},
+        ),
+        (
+            "invalidated",
+            {"session_closed", "checkout_ended", "physical_discard"},
+        ),
+        (
+            "no_ownership_acquired",
+            {"no_acquisition"},
+        ),
+    ],
+)
+def test_scheduler_failure_accepts_only_exact_settled_peer_cleanup(
+    monkeypatch, capsys, disposition, evidence
+):
+    from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence
+
+    owner = object()
+    expected_disposition = CleanupDisposition(disposition)
+    expected_evidence = frozenset(CleanupEvidence(item) for item in evidence)
+    error, failed, _ = _synthetic_scheduler_ownership_error(
+        id(owner),
+        peer_disposition=expected_disposition,
+        peer_evidence=expected_evidence,
+    )
+    _install_synthetic_snapshot(monkeypatch, owner, error, set())
+
+    assert r11_manager_trace._scheduler_failure_record(error) is failed
+    assert capsys.readouterr().out == ""

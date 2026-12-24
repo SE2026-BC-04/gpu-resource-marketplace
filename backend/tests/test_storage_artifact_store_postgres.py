@@ -19,7 +19,13 @@ from botocore.exceptions import ClientError, EndpointConnectionError
 from sqlalchemy import text
 
 from gpu_marketplace.storage.artifact_store import S3ArtifactStore
-from gpu_marketplace.storage.ports import ArtifactErrorCode, ArtifactPurpose, ArtifactState, ReserveUpload
+from gpu_marketplace.storage.ports import (
+    ArtifactErrorCode,
+    ArtifactPurpose,
+    ArtifactState,
+    FinalizeDisposition,
+    ReserveUpload,
+)
 from gpu_marketplace.storage.s3_store import S3ObjectStore, StoreRejected, StoreUnknown, s3_client
 from test_storage_repository_postgres import (  # noqa: F401 - fixtures
     LIMITS,
@@ -158,6 +164,19 @@ def finalize(store: S3ArtifactStore, client: Principal, reservation):  # noqa: A
 
 def download(store: S3ArtifactStore, client: Principal, object_id: UUID) -> bytes:
     return b"".join(store.download(principal=client, object_id=object_id))
+
+
+def test_finalize_result_is_created_once_then_replayed_with_the_same_manifest(database, store, client) -> None:  # noqa: ANN001, F811
+    reservation = reserve(store, client)
+    upload(store, client, reservation)
+
+    first = store.finalize_upload_result(principal=client, reservation_id=reservation.reservation_id)
+    second = store.finalize_upload_result(principal=client, reservation_id=reservation.reservation_id)
+
+    assert first.disposition is FinalizeDisposition.CREATED
+    assert second.disposition is FinalizeDisposition.REPLAYED
+    assert first.manifest == second.manifest == finalize(store, client, reservation)  # the old method still answers
+    assert ledger(database, client.user_id) == (100, 0, 0)
 
 
 def test_upload_finalize_and_download(database, store, client) -> None:  # noqa: ANN001, F811
