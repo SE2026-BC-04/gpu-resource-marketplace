@@ -718,6 +718,9 @@ class _CompleteUploadContent(Iterator[bytes]):
                     AttachmentConsumerErrorCode.INVALID_ATTACHMENT
                 )
             raise
+        except AttachmentConsumerError:
+            self.close()
+            raise
         except Exception:  # noqa: BLE001 -- redact request stream details.
             self.close()
             raise AttachmentStoreFailure(

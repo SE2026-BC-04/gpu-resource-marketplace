@@ -29,6 +29,7 @@ from gpu_marketplace.attachments.consumer import (
 )
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from gpu_marketplace.storage.artifact_store import S3ArtifactStore
+from http_test_support import loopback_http_client
 from gpu_marketplace.storage.ports import (
     DOWNLOAD_CHUNK_BYTES,
     DOWNLOAD_PROVIDER_PEAK_BYTES,
@@ -221,15 +222,14 @@ def _budget(**overrides) -> DownloadSpoolBudget:
     )
 
 
-def _client(
+def _app(
     store: MemoryArtifactStore,
     *,
     principal: AuthenticatedPrincipal | None = None,
     unauthenticated: bool = False,
-    raise_stream_errors: bool = True,
     budget: DownloadSpoolBudget | None = None,
     max_file_bytes: int = _UPLOAD_MAX_BYTES,
-) -> TestClient:
+) -> FastAPI:
     app = FastAPI()
     identity = principal or AuthenticatedPrincipal(_OWNER, "CLIENT")
 
@@ -246,7 +246,28 @@ def _client(
             max_file_bytes=max_file_bytes,
         )
     )
-    return TestClient(app, raise_server_exceptions=raise_stream_errors)
+    return app
+
+
+def _client(
+    store: MemoryArtifactStore,
+    *,
+    principal: AuthenticatedPrincipal | None = None,
+    unauthenticated: bool = False,
+    raise_stream_errors: bool = True,
+    budget: DownloadSpoolBudget | None = None,
+    max_file_bytes: int = _UPLOAD_MAX_BYTES,
+) -> TestClient:
+    return TestClient(
+        _app(
+            store,
+            principal=principal,
+            unauthenticated=unauthenticated,
+            budget=budget,
+            max_file_bytes=max_file_bytes,
+        ),
+        raise_server_exceptions=raise_stream_errors,
+    )
 
 
 def _upload_headers(*, content: bytes = _BODY, digest: str = _SHA256) -> dict[str, str]:
@@ -336,11 +357,12 @@ def test_upload_short_body_with_content_length_mismatch_keeps_validation_error(
         raise ClientDisconnect()
 
     monkeypatch.setattr(Request, "stream", truncated_stream)
-    response = _client(store).post(
-        "/api/v1/artifacts/uploads", content=_BODY, headers=_upload_headers()
-    )
+    with loopback_http_client(_app(store)) as client:
+        response = client.post(
+            "/api/v1/artifacts/uploads", content=_BODY, headers=_upload_headers()
+        )
 
-    assert response.status_code == 422
+    assert response.status_code == 422, response.text
     assert response.json()["error"]["code"] == "VALIDATION_ERROR"
     assert store.finalize_calls == 0
 

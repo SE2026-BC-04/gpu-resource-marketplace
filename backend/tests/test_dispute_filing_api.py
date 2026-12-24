@@ -11,6 +11,7 @@ from gpu_marketplace.api.dispute_filing import _valid_reason, create_dispute_fil
 from gpu_marketplace.common.config import Settings
 from gpu_marketplace.disputes.filing_ports import Filed, FilingRefused, FilingRequest
 from gpu_marketplace.disputes.policy import FilingRefusal
+from http_test_support import loopback_http_client
 from gpu_marketplace.identity.principal import AuthenticatedPrincipal
 from gpu_marketplace.jobs.cancel_ports import CommitOutcomeUnknown
 from gpu_marketplace.repositories.disputes import (
@@ -76,11 +77,11 @@ class FakeReader:
         return self.record  # type: ignore[return-value]
 
 
-def client_for(
+def app_for(
     filer: FakeFiler,
     reader: FakeReader,
     principal: AuthenticatedPrincipal | None = _DEFAULT_PRINCIPAL,
-) -> TestClient:
+) -> FastAPI:
     def provide_principal() -> AuthenticatedPrincipal:
         if principal is None:
             raise HTTPException(status_code=401, headers={"WWW-Authenticate": "Bearer"})
@@ -94,7 +95,15 @@ def client_for(
             principal_provider=provide_principal,
         )
     )
-    return TestClient(app)
+    return app
+
+
+def client_for(
+    filer: FakeFiler,
+    reader: FakeReader,
+    principal: AuthenticatedPrincipal | None = _DEFAULT_PRINCIPAL,
+) -> TestClient:
+    return TestClient(app_for(filer, reader, principal))
 
 
 def test_filing_uses_authenticated_owner_and_returns_authoritative_readback() -> None:
@@ -324,8 +333,9 @@ def test_reason_limit_counts_astral_emoji_as_unicode_codepoints() -> None:
     assert not _valid_reason("🙂" * 1_001)
 
 
-def test_route_accepts_600_emoji_dispute_reason() -> None:
+def test_http_route_enforces_1000_unicode_codepoints_for_emoji() -> None:
     reason = "🙂" * 600
+    too_long = "🙂" * 1_001
     filer = FakeFiler()
     reader = FakeReader(
         record=DisputeReadRecord(
@@ -340,12 +350,16 @@ def test_route_accepts_600_emoji_dispute_reason() -> None:
         )
     )
 
-    with client_for(filer, reader) as client:
+    with loopback_http_client(app_for(filer, reader)) as client:
         response = client.post(f"/api/v1/jobs/{JOB_ID}/dispute", json={"reason": reason})
+        rejected = client.post(f"/api/v1/jobs/{JOB_ID}/dispute", json={"reason": too_long})
 
     assert response.status_code == 201
     assert response.json()["reason"] == reason
     assert filer.calls[0].reason == reason
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert len(filer.calls) == 1
 
 
 @pytest.mark.parametrize("error", [CommitOutcomeUnknown(), DependencyUnavailable()])
