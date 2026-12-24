@@ -13,12 +13,35 @@ from inspect import signature
 from uuid import uuid4
 
 import pytest
-
-from gpu_marketplace.chain_accounts.ports import ClaimState, ClaimStatus, FaucetStore, FinishResult
+from gpu_marketplace.chain_accounts.ports import (
+    ClaimState,
+    ClaimStatus,
+    FaucetStore,
+    FinishResult,
+)
 from gpu_marketplace.common.chain_values import ChainValueError, CommitOutcomeUnknown
+from gpu_marketplace.common.uow_cleanup import (
+    CleanupDisposition,
+    CleanupEvidence,
+    UowCleanupReport,
+)
 from gpu_marketplace.faucet import finish as finish_module
-from gpu_marketplace.faucet.finish import ClaimFinisher, ClaimFinishStore, FinishRefusal
-from gpu_marketplace.faucet.service import FaucetService, FaucetStoreConflict, FaucetUnavailable
+from gpu_marketplace.faucet.finish import (
+    ClaimFinisher,
+    ClaimFinishStore,
+    FinishAttemptReport,
+    FinishCallDisposition,
+    FinishDbCallEvidence,
+    FinishReadbackDisposition,
+    FinishReconciliationResolution,
+    FinishRefusal,
+    UnknownFinishOutcome,
+)
+from gpu_marketplace.faucet.service import (
+    FaucetService,
+    FaucetStoreConflict,
+    FaucetUnavailable,
+)
 
 CLAIM_ID = b"\xc1" * 32
 
@@ -42,13 +65,46 @@ class StubFaucetStore:
         self.before_finish: Callable[[], None] | None = None  # another finish commits here
         self.unknown_commit: str | None = None  # "applied" or "lost"
         self.read_failure: Exception | None = None
+        self.read_failure_after_finish: Exception | None = None
         self.finish_failure: Exception | None = None
         self.view_override: object = None
+        self.last_call: FinishDbCallEvidence | None = None
+        self.readback_call_disposition = FinishCallDisposition.SETTLED
+        self.cleanup_unresolved_on_finish = False
+
+    def last_uow_call(self) -> FinishDbCallEvidence | None:
+        return self.last_call
+
+    @staticmethod
+    def _cleanup_report(disposition: CleanupDisposition = CleanupDisposition.CLEAN) -> UowCleanupReport:
+        evidence = {
+            CleanupDisposition.CLEAN: frozenset(
+                {CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED}
+            ),
+            CleanupDisposition.INVALIDATED: frozenset(
+                {
+                    CleanupEvidence.SESSION_CLOSED,
+                    CleanupEvidence.CHECKOUT_ENDED,
+                    CleanupEvidence.PHYSICAL_DISCARD,
+                }
+            ),
+        }
+        return UowCleanupReport(disposition, evidence[disposition])
+
+    def _call(self, kind: str, disposition: FinishCallDisposition, outcome_type: str) -> None:
+        report = (
+            None
+            if disposition is not FinishCallDisposition.SETTLED
+            else self._cleanup_report()
+        )
+        self.last_call = FinishDbCallEvidence(uuid4(), kind, disposition, report, outcome_type)
 
     def read_claim_by_id(self, claim_id: bytes) -> ClaimState | None:
         self.reads += 1
         if self.read_failure is not None:
+            self._call("read", self.readback_call_disposition, type(self.read_failure).__name__)
             raise self.read_failure
+        self._call("read", FinishCallDisposition.SETTLED, "ClaimState")
         if self.view_override is not None:
             return self.view_override  # type: ignore[return-value]
         return self.row if claim_id == self.row.claim_id else None
@@ -56,7 +112,13 @@ class StubFaucetStore:
     def finish_claim(self, claim_id: bytes, expected_version: int) -> FinishResult:
         self.finish_calls.append((claim_id, expected_version))
         if self.finish_failure is not None:
+            self._call("write", FinishCallDisposition.SETTLED, type(self.finish_failure).__name__)
             raise self.finish_failure
+        if self.cleanup_unresolved_on_finish:
+            self.last_call = FinishDbCallEvidence(
+                uuid4(), "write", FinishCallDisposition.UNRESOLVED, None, "CommitUnknown"
+            )
+            raise RuntimeError("settlement unresolved")
         if self.before_finish is not None:
             self.before_finish()
         if self.row.state is not ClaimStatus.RESERVED:
@@ -70,7 +132,11 @@ class StubFaucetStore:
             self.row = replace(self.row, state=ClaimStatus(target.value), version=self.row.version + 1)
         if self.unknown_commit is not None:
             self.unknown_commit = None
+            self._call("write", FinishCallDisposition.SETTLED, "CommitOutcomeUnknown")
+            if self.read_failure_after_finish is not None:
+                self.read_failure = self.read_failure_after_finish
             raise CommitOutcomeUnknown
+        self._call("write", FinishCallDisposition.SETTLED, "FinishResult")
         return target
 
     def finish_elsewhere(self, state: ClaimStatus) -> None:
@@ -198,6 +264,61 @@ def test_an_unknown_commit_that_applied_is_concluded_by_one_readback(bench: Benc
     assert bench.store.reads == 2  # the first read and one readback
 
 
+@pytest.mark.parametrize(
+    ("unknown_commit", "decision", "expected_result", "expected_resolution", "expected_state", "expected_version"),
+    [
+        (
+            "applied",
+            FinishResult.MINTED,
+            FinishResult.MINTED,
+            FinishReconciliationResolution.COMMITTED,
+            ClaimStatus.MINTED,
+            4,
+        ),
+        (
+            "lost",
+            FinishResult.RELEASED,
+            FinishResult.STILL_OPEN,
+            FinishReconciliationResolution.ROLLED_BACK,
+            ClaimStatus.RESERVED,
+            3,
+        ),
+    ],
+    ids=["committed-readback", "rolled-back-readback"],
+)
+def test_successful_unknown_commit_readback_retains_typed_provenance(
+    bench: Bench,
+    unknown_commit: str,
+    decision: FinishResult,
+    expected_result: FinishResult,
+    expected_resolution: FinishReconciliationResolution,
+    expected_state: ClaimStatus,
+    expected_version: int,
+) -> None:
+    bench.store.decision = decision
+    bench.store.unknown_commit = unknown_commit
+
+    attempt = bench.finisher.finish_with_evidence(CLAIM_ID, 3)
+
+    assert isinstance(attempt, FinishAttemptReport)
+    assert attempt.result is expected_result
+    evidence = attempt.reconciliation
+    assert evidence is not None
+    assert evidence.claim_id == CLAIM_ID
+    assert evidence.resolution is expected_resolution
+    assert evidence.result is expected_result
+    assert evidence.observed_state is expected_state
+    assert evidence.observed_version == expected_version
+    assert evidence.close_outcome_type == "CommitOutcomeUnknown"
+    assert evidence.readback_disposition is FinishReadbackDisposition.AUTHORITATIVE
+    assert evidence.close_operation_id != evidence.readback_operation_id
+    assert evidence.close_cleanup is CleanupDisposition.CLEAN
+    assert evidence.readback_cleanup is CleanupDisposition.CLEAN
+    assert CLAIM_ID.hex() not in repr(evidence)
+    assert len(bench.store.finish_calls) == 1
+    assert bench.store.reads == 2
+
+
 def test_an_unknown_commit_that_was_lost_keeps_the_reservation_and_closes_once(bench: Bench) -> None:
     bench.store.decision = FinishResult.RELEASED
     bench.store.unknown_commit = "lost"
@@ -211,6 +332,7 @@ def _unknown_then(bench: Bench, change: Callable[[], None]) -> None:
     def finish_claim(claim_id: bytes, expected_version: int) -> FinishResult:
         bench.store.finish_calls.append((claim_id, expected_version))
         change()
+        bench.store._call("write", FinishCallDisposition.SETTLED, "CommitOutcomeUnknown")
         raise CommitOutcomeUnknown
 
     bench.store.finish_claim = finish_claim  # type: ignore[method-assign]
@@ -221,13 +343,17 @@ def _unknown_then(bench: Bench, change: Callable[[], None]) -> None:
     [(ClaimStatus.RELEASED, 3), (ClaimStatus.MINTED, 3)],
     ids=["released", "minted"],
 )
-def test_a_terminal_readback_without_a_version_step_is_a_conflict(
+def test_a_terminal_readback_without_a_version_step_stays_unknown(
     bench: Bench, state: ClaimStatus, version: int
 ) -> None:
     _unknown_then(bench, lambda: setattr(bench.store, "row", claim_row(state, version)))
-    with pytest.raises(FaucetStoreConflict):
+    with pytest.raises(UnknownFinishOutcome) as caught:
         bench.finish()
+    assert caught.value.evidence.outcome == "UNRESOLVED"
+    assert caught.value.evidence.readback is FinishReadbackDisposition.UNRESOLVED
+    assert caught.value.evidence.readback_outcome == "claim_state_conflict"
     assert len(bench.store.finish_calls) == 1
+    assert bench.store.reads == 2
 
 
 def test_a_reserved_readback_under_another_version_is_stale(bench: Bench) -> None:
@@ -235,12 +361,195 @@ def test_a_reserved_readback_under_another_version_is_stale(bench: Bench) -> Non
     assert bench.finish() is FinishRefusal.STALE_VERSION
 
 
-def test_an_unknown_commit_with_a_failing_readback_is_unavailable_and_closes_once(bench: Bench) -> None:
+def test_a_reserved_readback_with_a_regressed_version_stays_unknown(bench: Bench) -> None:
+    _unknown_then(bench, lambda: setattr(bench.store, "row", claim_row(version=2)))
+
+    with pytest.raises(UnknownFinishOutcome) as caught:
+        bench.finish()
+
+    assert caught.value.evidence.outcome == "UNRESOLVED"
+    assert caught.value.evidence.readback is FinishReadbackDisposition.UNRESOLVED
+    assert caught.value.evidence.readback_outcome == "claim_state_conflict"
+    assert len(bench.store.finish_calls) == 1
+    assert bench.store.reads == 2
+
+
+def test_an_unknown_commit_with_a_failing_readback_is_typed_and_closes_once(bench: Bench) -> None:
     # A readback waits on the claim lock; a lock timeout there is unavailable, never a rollback.
     _unknown_then(bench, lambda: setattr(bench.store, "read_failure", RuntimeError("driver detail")))
-    with pytest.raises(FaucetUnavailable) as caught:
+    with pytest.raises(UnknownFinishOutcome) as caught:
         bench.finish()
-    assert "driver" not in str(caught.value)
+    evidence = caught.value.evidence
+    assert evidence.claim_id == CLAIM_ID
+    assert evidence.operation_id and evidence.close_operation_id and evidence.readback_operation_id
+    assert evidence.outcome == "COMMIT_UNKNOWN"
+    assert evidence.cleanup is CleanupDisposition.CLEAN
+    assert evidence.readback is FinishReadbackDisposition.FAILED
+    assert "driver" not in str(caught.value) and "driver" not in repr(evidence)
+    assert len(bench.store.finish_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("disposition", "expected"),
+    [
+        (FinishCallDisposition.REFUSED, FinishReadbackDisposition.REFUSED),
+        (FinishCallDisposition.UNRESOLVED, FinishReadbackDisposition.UNRESOLVED),
+    ],
+    ids=["refused-readback", "unresolved-readback"],
+)
+def test_unknown_commit_refused_or_unresolved_readback_stays_typed_unknown(
+    bench: Bench,
+    disposition: FinishCallDisposition,
+    expected: FinishReadbackDisposition,
+) -> None:
+    bench.store.decision = FinishResult.MINTED
+    bench.store.unknown_commit = "applied"
+    bench.store.read_failure_after_finish = RuntimeError("readback unavailable")
+    bench.store.readback_call_disposition = disposition
+
+    with pytest.raises(UnknownFinishOutcome) as caught:
+        bench.finisher.finish_with_evidence(CLAIM_ID, 3)
+
+    evidence = caught.value.evidence
+    assert evidence.readback is expected
+    assert evidence.close_outcome_type == "CommitOutcomeUnknown"
+    assert evidence.readback_operation_id is not None
+    assert len(bench.store.finish_calls) == 1
+    assert bench.store.reads == 2
+
+
+def test_committed_terminal_with_failed_readback_stays_unknown_and_is_not_replayed(bench: Bench) -> None:
+    def apply_terminal_then_fail_readback() -> None:
+        bench.store.row = replace(bench.store.row, state=ClaimStatus.MINTED, version=4)
+        bench.store.read_failure = RuntimeError("readback transport detail")
+
+    _unknown_then(bench, apply_terminal_then_fail_readback)
+    with pytest.raises(UnknownFinishOutcome) as caught:
+        bench.finish()
+    assert caught.value.evidence.outcome == "COMMIT_UNKNOWN"
+    assert caught.value.evidence.readback is FinishReadbackDisposition.FAILED
+    assert bench.store.row.state is ClaimStatus.MINTED
+    assert bench.store.finish_calls == [(CLAIM_ID, 3)]
+    assert bench.store.reads == 2
+
+
+def test_invalidated_close_needs_full_cleanup_evidence_before_one_readback(bench: Bench) -> None:
+    bench.store.decision = FinishResult.MINTED
+    bench.store.unknown_commit = "applied"
+    clean = bench.store._cleanup_report
+    bench.store._cleanup_report = lambda disposition=CleanupDisposition.CLEAN: StubFaucetStore._cleanup_report(
+        CleanupDisposition.INVALIDATED
+    )
+    assert bench.finish() is FinishResult.MINTED
+    assert bench.store.reads == 2 and len(bench.store.finish_calls) == 1
+    bench.store._cleanup_report = clean
+
+
+def test_invalidated_cleanup_evidence_is_retained_on_unknown_readback_failure(bench: Bench) -> None:
+    bench.store._cleanup_report = lambda disposition=CleanupDisposition.CLEAN: StubFaucetStore._cleanup_report(
+        CleanupDisposition.INVALIDATED
+    )
+    _unknown_then(bench, lambda: setattr(bench.store, "read_failure", RuntimeError("readback busy")))
+
+    with pytest.raises(UnknownFinishOutcome) as caught:
+        bench.finish()
+
+    evidence = caught.value.evidence
+    assert evidence.cleanup is CleanupDisposition.INVALIDATED
+    assert CleanupEvidence.PHYSICAL_DISCARD in evidence.cleanup_evidence
+    assert evidence.readback is FinishReadbackDisposition.FAILED
+    assert evidence.readback_cleanup is CleanupDisposition.INVALIDATED
+    assert evidence.readback_cleanup_evidence == StubFaucetStore._cleanup_report(
+        CleanupDisposition.INVALIDATED
+    ).evidence
+
+
+def test_unresolved_close_cleanup_fails_closed_without_readback(bench: Bench) -> None:
+    bench.store.cleanup_unresolved_on_finish = True
+    with pytest.raises(UnknownFinishOutcome) as caught:
+        bench.finish()
+    assert caught.value.evidence.outcome == "UNRESOLVED"
+    assert caught.value.evidence.close_outcome_type == "CommitUnknown"
+    assert caught.value.evidence.cleanup is None
+    assert caught.value.evidence.readback is FinishReadbackDisposition.NOT_RUN
+    assert bench.store.reads == 1
+    assert len(bench.store.finish_calls) == 1
+
+
+def test_rollback_readback_failure_does_not_queue_or_reuse_the_old_operation(bench: Bench) -> None:
+    original_finish = bench.store.finish_claim
+    _unknown_then(bench, lambda: setattr(bench.store, "read_failure", RuntimeError("busy")))
+    with pytest.raises(UnknownFinishOutcome) as caught:
+        bench.finish()
+    old_close_operation = caught.value.evidence.close_operation_id
+    assert bench.store.row.state is ClaimStatus.RESERVED
+    assert len(bench.store.finish_calls) == 1
+
+    bench.store.read_failure = None
+    bench.store.finish_claim = original_finish  # type: ignore[method-assign]
+    bench.store.decision = FinishResult.MINTED
+    assert bench.finish() is FinishResult.MINTED
+    assert len(bench.store.finish_calls) == 2
+    assert bench.store.reads == 3  # fresh authoritative state read before the new close
+    assert bench.store.last_call is not None
+    assert bench.store.last_call.operation_id != old_close_operation
+
+
+@pytest.mark.parametrize(
+    ("disposition", "expected"),
+    [
+        (FinishCallDisposition.REFUSED, FinishReadbackDisposition.REFUSED),
+        (FinishCallDisposition.UNRESOLVED, FinishReadbackDisposition.UNRESOLVED),
+    ],
+)
+def test_refused_or_unresolved_readback_keeps_unknown_provenance(
+    bench: Bench,
+    disposition: FinishCallDisposition,
+    expected: FinishReadbackDisposition,
+) -> None:
+    _unknown_then(bench, lambda: setattr(bench.store, "read_failure", RuntimeError("readback unavailable")))
+    bench.store.readback_call_disposition = disposition
+    with pytest.raises(UnknownFinishOutcome) as caught:
+        bench.finish()
+    assert caught.value.evidence.readback is expected
+    assert caught.value.evidence.cleanup is CleanupDisposition.CLEAN
+    assert caught.value.evidence.close_operation_id != caught.value.evidence.readback_operation_id
+    assert len(bench.store.finish_calls) == 1
+
+
+def test_initial_read_unresolved_preserves_manager_call_and_never_closes_claim(bench: Bench) -> None:
+    bench.store.read_failure = RuntimeError("private driver detail")
+    bench.store.readback_call_disposition = FinishCallDisposition.UNRESOLVED
+
+    unresolved_type = getattr(finish_module, "FinishOwnerUnresolved", FaucetUnavailable)
+    with pytest.raises(unresolved_type) as caught:
+        bench.finish()
+
+    evidence = caught.value.evidence
+    assert evidence.claim_id == CLAIM_ID
+    assert evidence.call.operation_kind == "read"
+    assert evidence.call.disposition is FinishCallDisposition.UNRESOLVED
+    assert evidence.call.outcome_type == "RuntimeError"
+    assert bench.store.finish_calls == []
+    assert "private driver detail" not in str(caught.value)
+
+
+def test_unresolved_readback_marks_the_whole_unknown_cycle_unresolved(bench: Bench) -> None:
+    def make_readback_unresolved() -> None:
+        bench.store.read_failure = RuntimeError("private readback detail")
+        bench.store.readback_call_disposition = FinishCallDisposition.UNRESOLVED
+
+    bench.store.before_finish = make_readback_unresolved
+    bench.store.decision = FinishResult.MINTED
+    bench.store.unknown_commit = "applied"
+
+    with pytest.raises(UnknownFinishOutcome) as caught:
+        bench.finish()
+
+    assert caught.value.evidence.outcome == "UNRESOLVED"
+    assert caught.value.evidence.readback is FinishReadbackDisposition.UNRESOLVED
+    assert caught.value.evidence.readback_operation_id is not None
+    assert caught.value.evidence.close_operation_id != caught.value.evidence.readback_operation_id
     assert len(bench.store.finish_calls) == 1
 
 
@@ -253,6 +562,7 @@ def _unknown_replay(bench: Bench, state: ClaimStatus, after: Callable[[ClaimStat
         bench.store.view_override = after(bench.store.row)
         if bench.store.view_override is None:
             bench.store.row = claim_row(claim_id=b"\xc2" * 32)  # the claim is gone
+        bench.store._call("write", FinishCallDisposition.SETTLED, "CommitOutcomeUnknown")
         raise CommitOutcomeUnknown
 
     bench.store.finish_claim = finish_claim  # type: ignore[method-assign]
@@ -274,7 +584,7 @@ def test_a_terminal_replay_survives_an_unknown_commit(bench: Bench, state: Claim
     ids=["minted", "released"],
 )
 @pytest.mark.parametrize("change", ["other_state", "reserved", "version_up", "version_down", "other_field", "gone"])
-def test_a_readback_that_contradicts_a_terminal_claim_is_a_conflict(
+def test_a_readback_that_contradicts_a_terminal_claim_stays_unknown(
     bench: Bench, state: ClaimStatus, other: ClaimStatus, expected_version: int, change: str
 ) -> None:
     changes: dict[str, Callable[[ClaimState], ClaimState | None]] = {
@@ -286,8 +596,13 @@ def test_a_readback_that_contradicts_a_terminal_claim_is_a_conflict(
         "gone": lambda row: None,
     }
     _unknown_replay(bench, state, changes[change])
-    with pytest.raises(FaucetStoreConflict):
+    with pytest.raises(UnknownFinishOutcome) as caught:
         bench.finish(expected_version)
+    assert caught.value.evidence.outcome == "UNRESOLVED"
+    assert caught.value.evidence.readback is FinishReadbackDisposition.UNRESOLVED
+    assert caught.value.evidence.readback_outcome == (
+        "claim_missing" if change == "gone" else "claim_state_conflict"
+    )
     assert len(bench.store.finish_calls) == 1
     assert bench.store.reads == 2
 
