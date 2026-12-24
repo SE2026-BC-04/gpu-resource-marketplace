@@ -773,3 +773,19 @@ No test was rerun, no acceptance or ACK state changed, no legal or release accep
 | C-ACC | NOT_RUN as a composed system | disposable E2E (TV5), NV47 CSV (TV5), license and vulnerability disposition (TV1) |
 
 **Provider recovery port (asked by TV5, `8008878643`).** The Manager-owned chain-index adapter satisfies the port when bound to the GPURegistry key: stream refusal and separate operations were already tested with a stub unit of work; on PostgreSQL, with a test-provisioned `gpm_indexer_rw` login, it refuses an apply before observation, applies once and then no-ops. Not proven: a production login, a live GPURegistry indexer loop.
+
+## Checkpoint after TV1 decision `8016505558`, 2026-12-24 (agent-assisted, no acceptance)
+
+`#338` stays `cc8051a6` (tree `5bbeaf30`), Draft/HOLD. Nothing below is merged, mounted or activated.
+
+| Item | Ref | State | Evidence | Open |
+|---|---|---|---|---|
+| Recovery candidate | `tv3/recovery-candidate-review-20261224` `3c5f73f1` (tree `35508e3b`) | published for review | Full CI `51521773690`, result in the checkpoint comment | independent review |
+| D1 finalized-height source | local, on top of the candidate | code and tests; report version 2 | 47 PASS, 0 skip, including the T3-T5 drill on Anvil with a simulated checkpoint | TV2 inventory read contract; positive `finalized` tag path only against a fake endpoint |
+| D2 finish-tail `00af3379` (tree `ee4476ed`) | local ordinary merge `8346e93f` (tree `b9e3fc38`) | source-reviewed, unmounted | 511 PASS, 0 skip, on Windows with a test-only shim for one POSIX mode check (11 cases refuse without it) | fresh reservation verdict before a `MINT_CLAIM` send, `test_4b`, TV2 store follow-ups: all remain mount gates |
+| D3 order-(b) races | `tv3/reader-order-b-race-tests-20261224` `36e115d9` on `#337` `84408a07` | handed to TV2 | 6 PASS native; protected verdict is an in-process fake | independent review and replay; Reader P1 OPEN |
+| D4 finding register | CSV outside Git, SHA-256 `6f5c06b2d92ff4aa008e50ddda764eaf6d348bab4d9aeaa55978dccc3a921804` | proposals only | 136 image, 54 bundled-library, 6 license rows, NV47 and NV48 | NV47 CSV (TV5); disposition (TV1); not reconciled with the earlier 174+8 row count |
+| TV5 N=4 `45deee43` (tree `973efeee`) | TV5 ref | earlier findings 1 and 2 closed; one new finding | 116 PASS native, 0 skip; four real Indexers quarantine independently, no transient degradation when healthy | a non-retryable RPC answer on one stream stops the whole Manager |
+
+C-row statuses above are unchanged: C-ESCROW / C04C has the finality source implemented locally and stays BLOCKED on the
+inventory contract and G3; C-ACC stays NOT_RUN as a composed system.
