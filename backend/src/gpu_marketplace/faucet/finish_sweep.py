@@ -176,6 +176,12 @@ class _Track:
     seen_pass: int
 
 
+@dataclass
+class _UnknownRun:
+    closes: int = 0
+    alarmed: bool = False
+
+
 class FinishSweeper:
     def __init__(
         self,
@@ -209,7 +215,7 @@ class FinishSweeper:
         self._cursor: bytes | None = None
         self._pass = 0
         self._tracks: dict[bytes, _Track] = {}
-        self._unknown_closes: dict[bytes, int] = {}  # consecutive per claim; only raises the alarm, schedules nothing
+        self._unknown_closes: dict[bytes, _UnknownRun] = {}  # consecutive per claim; alarm only, schedules nothing
 
     @property
     def tracked_count(self) -> int:
@@ -388,9 +394,10 @@ class FinishSweeper:
             return True  # still counts toward the consecutive limit, so a full lane ends the cycle
         except Exception:  # noqa: BLE001 - one claim's failure never stops the sweep for the others
             counts["failed"] += 1
-            self._reschedule(claim_id, expires_at, counts)
+            run = self._unknown_closes.get(claim_id)
+            self._reschedule(claim_id, expires_at, counts, alarmed=run is not None and run.alarmed)
             return True
-        self._unknown_closes.pop(claim_id, None)
+        run = self._unknown_closes.pop(claim_id, None)  # any answer ends the run of unknown closes
         if answer is FinishResult.MINTED:
             counts["minted"] += 1
             self._tracks.pop(claim_id, None)
@@ -403,10 +410,11 @@ class FinishSweeper:
         else:
             # STILL_OPEN and STALE_VERSION: the next discovery supplies the exact version, so neither is a failure.
             counts["still_open"] += 1
-            self._reschedule(claim_id, expires_at, counts)
+            self._reschedule(claim_id, expires_at, counts, alarmed=run is not None and run.alarmed)
         return False
 
-    def _reschedule(self, claim_id: bytes, expires_at: int, counts: dict[str, int]) -> None:
+    def _reschedule(self, claim_id: bytes, expires_at: int, counts: dict[str, int], *, alarmed: bool) -> None:
+        """``alarmed`` carries an alarm already raised for this claim by its unknown closes."""
         cfg = self._config
         track = self._tracks.get(claim_id)
         if track is None:
@@ -414,6 +422,7 @@ class FinishSweeper:
             track = _Track(0, 0, False, self._pass)
             self._tracks[claim_id] = track
         track.attempts += 1
+        track.alarmed = track.alarmed or alarmed
         track.seen_pass = self._pass
         now = self._clock.monotonic_ms()
         expired = self._clock.unix_seconds() >= expires_at + cfg.close_margin_s
@@ -439,17 +448,24 @@ class FinishSweeper:
             pass
 
     def _count_unknown_close(self, claim_id: bytes, expires_at: int, counts: dict[str, int]) -> None:
-        """A close that keeps ending unknown raises the stuck alarm once, on the thresholds of any stuck claim."""
+        """A close that keeps ending unknown raises the stuck alarm on the thresholds of any stuck claim.
+
+        One alarm per claim, whichever of expiry, this run or the retry schedule reaches it first.
+        """
         cfg = self._config
         if claim_id not in self._unknown_closes and len(self._unknown_closes) >= cfg.max_tracked:
             del self._unknown_closes[min(self._unknown_closes)]
-        seen = self._unknown_closes.get(claim_id, 0) + 1
-        self._unknown_closes[claim_id] = seen
+        run = self._unknown_closes.get(claim_id)
+        if run is None:
+            track = self._tracks.get(claim_id)
+            run = self._unknown_closes[claim_id] = _UnknownRun(alarmed=track is not None and track.alarmed)
+        run.closes += 1
         threshold = cfg.fast_attempts + cfg.slow_attempts + 1
         expired = self._clock.unix_seconds() >= expires_at + cfg.close_margin_s
-        if seen == threshold or (expired and seen == 1):
+        if not run.alarmed and (expired or run.closes >= threshold):
+            run.alarmed = True
             counts["alarms"] += 1
-            self._alarm_stuck(claim_id, seen)
+            self._alarm_stuck(claim_id, run.closes)
 
     def _make_room(self) -> None:
         if len(self._tracks) < self._config.max_tracked:

@@ -553,6 +553,73 @@ def test_an_expired_claim_alarms_on_its_first_unknown_close(world: FakeWorld) ->
     assert alarm.calls == [(claim[:4], 1)]
 
 
+def _cycles(sweeper: FinishSweeper, world: FakeWorld, outcomes: list[FinishResult | Exception], claim: bytes) -> int:
+    """One cycle per outcome, far enough apart that the claim is always due again; returns the reported alarms."""
+    alarms = 0
+    for outcome in outcomes:
+        world.outcome[claim] = outcome
+        alarms += sweeper.run_cycle().stuck_alarms
+        world.clock.ms += 10_000
+        world.clock.s += 10
+    return alarms
+
+
+def test_repeated_unknown_closes_after_expiry_alarm_exactly_once(world: FakeWorld) -> None:
+    claim = world.add(1, expires_in=-1000)
+    alarm = FakeAlarm()
+    sweeper = build(world, alarm=alarm)  # past the fifth close, where the attempt threshold would raise it again
+    assert _cycles(sweeper, world, [_unknown(claim)] * 8, claim) == 1
+    assert alarm.calls == [(claim[:4], 1)]
+    assert world.asks == [claim] * 8 and sweeper.tracked_count == 0  # authoritative discovery still asks every time
+
+
+def test_a_claim_that_expires_during_unknown_closes_alarms_once(world: FakeWorld) -> None:
+    claim = world.add(1, expires_in=-40)  # past the close margin on the third cycle, before the fifth close
+    alarm = FakeAlarm()
+    sweeper = build(world, alarm=alarm)
+    assert _cycles(sweeper, world, [_unknown(claim)] * 8, claim) == 1
+    assert alarm.calls == [(claim[:4], 3)]
+
+
+@pytest.mark.parametrize("later", [FinishResult.STILL_OPEN, RuntimeError("store failed")], ids=["answer", "failure"])
+def test_an_unknown_alarm_is_not_repeated_by_the_retry_schedule(world: FakeWorld, later: object) -> None:
+    claim = world.add(1, expires_in=-1000)
+    alarm = FakeAlarm()
+    sweeper = build(world, alarm=alarm)
+    assert _cycles(sweeper, world, [_unknown(claim)] * 2 + [later] * 8 + [_unknown(claim)] * 8, claim) == 1
+    assert len(alarm.calls) == 1
+
+
+def test_a_claim_already_reported_stuck_is_not_reported_again_by_unknown_closes(world: FakeWorld) -> None:
+    claim = world.add(1)
+    alarm = FakeAlarm()
+    sweeper = build(world, alarm=alarm)
+    assert _cycles(sweeper, world, [FinishResult.STILL_OPEN] * 6 + [_unknown(claim)] * 8, claim) == 1
+    assert alarm.calls == [(claim[:4], 5)]
+
+
+def test_a_terminal_answer_forgets_the_alarm(world: FakeWorld) -> None:
+    claim = world.add(1, expires_in=-1000)
+    alarm = FakeAlarm()
+    sweeper = build(world, alarm=alarm)
+    _cycles(sweeper, world, [_unknown(claim), FinishResult.RELEASED], claim)
+    world.add(1, expires_in=-1000)  # the same identity reserved again is a new claim to watch
+    assert _cycles(sweeper, world, [_unknown(claim)], claim) == 1
+    assert len(alarm.calls) == 2
+
+
+def test_the_unknown_close_memory_is_bounded(world: FakeWorld) -> None:
+    claims = [world.add(n) for n in range(1, 6)]
+    for claim in claims:  # an authoritative readback lets the cycle go on to the next claim
+        evidence = replace(_unknown(claim).evidence, readback=FinishReadbackDisposition.AUTHORITATIVE)
+        world.outcome[claim] = UnknownFinishOutcome(evidence)
+    sweeper = build(world, config(max_tracked=2))
+    for _ in range(12):
+        sweeper.run_cycle()
+        assert len(sweeper._unknown_closes) <= 2
+    assert set(world.asks) == set(claims)
+
+
 def test_an_admission_refusal_is_not_a_failure_of_the_claim(world: FakeWorld) -> None:
     claims = [world.add(n) for n in range(1, 6)]
     for claim in claims:
