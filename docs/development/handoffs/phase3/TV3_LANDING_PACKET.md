@@ -30,6 +30,7 @@ The final HEAD and its CI runs are reported on #338, because a document cannot n
 | Concurrency CI `51580984293` | `421aa557` | SUCCESS |
 | Faucet unit and native PostgreSQL | `048436d6` | 164 unit PASS; 8 of 8 native PASS |
 | Pin derivation, stream, composition and boundary tests | `3bc09b4c` | 103 PASS, 3 SKIP (one POSIX file-mode case, two PostgreSQL cases NOT_RUN locally) |
+| Inert checks with the built API app, and API auth mount tests | this revision | 27 PASS |
 | Real reader with 0031, approved `gpm_evidence_app`, real rollout inspection | local `fe722d36`, tree `d5850a6f` (#338 + #337 `e2635919` + TV3 reader cases) | 60 of 60 PASS on PostgreSQL 16.15, cluster cleanup PASS, log SHA-256 prefix `f6939676bdfe1538` |
 
 The reader cases need migration 0031, so they are **not** in #338. They are merged with an ordinary merge after #337 lands, and CI
@@ -44,9 +45,11 @@ runs again then. Until then this is local evidence on a combined tree, not CI ev
 - `FinishSweeper` and the reader application are built only inside their own modules;
 - the Manager process passes `phase3_runner_factories=None`;
 - no API module imports Faucet, reader, resolver or pin modules, and the two runtime compose files start none of them;
-- with no evidence source the verdict provider answers `CAPABILITY_UNAVAILABLE`, not a verdict.
+- with no evidence source the verdict provider answers `CAPABILITY_UNAVAILABLE`, not a verdict;
+- the API application, built the way the service builds it, serves no Faucet or evidence-reader route;
+- no Dockerfile or compose file launches the reader or Faucet.
 
-These are static and default-value checks. They are not a runtime proof of the deployed system.
+These are source, application-object and default-value checks. They are not a proof about a deployed system.
 
 | Deferred | State | Owner |
 |---|---|---|
@@ -64,19 +67,39 @@ The images CI built for `421aa557` were inspected (checksum of the transport arc
 - npm, npx, corepack and yarn are in no layer of any image;
 - the matched scan has 291 Critical/High rows before and 190 after (185 High, 5 Critical); every remaining row was already in the
   baseline scan, so **this PR introduces none**;
-- all 190 remaining rows name a package that is in the built image at the scanned version. This is a package join, **not a new
+- all 190 remaining rows (33 CVEs) name a package that is in the built image at the scanned version. This is a package join, **not a new
   scan**: the scan covers tree `9036f7ce`, and findings published later are not covered;
 - the Critical rows are `CVE-2023-45853` (zlib1g, three images) and `CVE-2025-7458` (libsqlite3-0, backend and simulator);
   `CVE-2026-146838` stays High and open in all three images;
 - the private register now has a row for every open identity (8 rows added for `CVE-2026-144713` and `CVE-2026-144715`, krb5);
 - the eight historical High rows without a name stay unresolved.
 
-No row is marked NOT_AFFECTED. Two proposals in the register need TV1's confirmation. The rest are open in Debian base packages of
-the running backend, simulator and frontend images, on main as well as here. TV3 cannot show they are unreachable.
+### Can anything be fixed now?
 
-**Decision needed:** D10 blocks landing for findings that affect the existing runtime. Read literally, that covers these
-pre-existing base-image findings, which this PR reduces and does not add to. TV3 proposes: they do not block code landing; they stay
-on the public-image release gate with individual disposition.
+No open finding has a fixed version in Debian bookworm, including `bookworm-security` (public Debian tracker, read on
+2026-12-24), so no version change within the current base closes one. 19 of the 33 CVEs are marked resolved in trixie. Moving the
+base distribution is a larger change than the NV47 remediation and is not in this PR; TV3 proposes it before a public release.
+
+### Individual proposed disposition (33 CVEs)
+
+Evidence is static: installed packages and files of the images of `421aa557`, the `DT_NEEDED` links of their ELF files, import
+statements and the launch commands. It does not see `dlopen`, an operator running a tool inside a container, or a future code path.
+The services run only `python` (which starts only `python` children) and `node`. Nothing here is a confirmed disposition; TV1
+decides. The per-row file is private.
+
+| Group | Proposal | CVEs |
+|---|---|---|
+| 1. Debian states the flawed code is not built (1 Critical) | NOT_AFFECTED | `CVE-2023-45853` (contrib/minizip) |
+| 2. The configuration the flaw needs is absent (1 High) | NOT_AFFECTED | `CVE-2026-146838` (glibc): needs a CP1255 or CP1258 locale; images carry only `C.utf8` |
+| 3. The flawed program is not installed (17 High) | NOT_AFFECTED | krb5 KDC and kadmind: `CVE-2026-112315` to `-112323`, `-118380`, `-137717`, `-71200`, `-144715`; sqlite3 shell `-119586`; systemd-homed `-16742`; `Archive::Tar` `-9538`; `dpkg-source` `-91094` |
+| 4. Present, but nothing running uses it (1 Critical, 13 High) | DEFER to public release, stays OPEN | libkrb5 (only via the unimported `nis` module): `CVE-2026-107364`, `-119079`, `-71199`, `-144713`; libsqlite3 (only via `_sqlite3`, not imported by first-party code): `CVE-2025-7458`, `CVE-2026-11822`, `-11824`, `-119373`, `-119379`, `-154739`, `-154740`; `infocmp` `CVE-2025-69720`; gzip `-41992`; libacl `-54369` |
+
+Not covered by the Debian package scan: the libraries `psycopg-binary` bundles inside its wheel (libpq, OpenSSL, krb5, LDAP and
+others). The wheel version is the same as on main.
+
+**Decision needed (D10):** confirm groups 1 to 3 as NOT_AFFECTED and group 4 as deferred to the public-release gate. All 33 exist on
+main already, this PR removes others and adds none, and no fix exists to apply in bookworm. The eight historical unnamed High rows
+stay unresolved.
 
 ## 6. Licences and SBOM
 

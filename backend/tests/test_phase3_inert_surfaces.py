@@ -12,8 +12,11 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from test_api_auth_mount import app_settings
 
+from gpu_marketplace.api.app import create_app
 from gpu_marketplace.disputes.comparison_ports import DisputeSubject, Refusal, Refused
+from gpu_marketplace.disputes.reader_service import ROUTE as READER_ROUTE
 from gpu_marketplace.disputes.verdict_provider import ProtectedVerdictProvider
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -114,9 +117,31 @@ def test_the_api_imports_no_unmounted_part() -> None:
                 ], module
 
 
-@pytest.mark.parametrize("compose", ["compose.yaml", "compose.deploy.yaml"])
-def test_the_compose_files_start_no_reader_or_faucet(compose: str) -> None:
-    text = (ROOT / compose).read_text(encoding="utf-8").lower()
+def test_the_built_api_serves_no_faucet_or_reader_route() -> None:
+    paths = {
+        getattr(route, "path", "")
+        for route in create_app(app_settings(), database_probe=lambda: True).routes
+    }
+    assert "/health/ready" in paths  # the application really was built
+    assert not [
+        path
+        for path in paths
+        if path == READER_ROUTE or "faucet" in path or "evidence-reader" in path
+    ]
+
+
+@pytest.mark.parametrize(
+    "launcher",
+    [
+        "compose.yaml",
+        "compose.deploy.yaml",
+        "backend/Dockerfile",
+        "simulator/Dockerfile",
+        "frontend/Dockerfile",
+    ],
+)
+def test_nothing_that_starts_a_service_starts_a_reader_or_faucet(launcher: str) -> None:
+    text = (ROOT / launcher).read_text(encoding="utf-8").lower()
     assert not [
         word for word in ("reader_entrypoint", "gpm_evidence", "faucet") if word in text
     ]
