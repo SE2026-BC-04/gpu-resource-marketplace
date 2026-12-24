@@ -35,7 +35,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -86,8 +86,18 @@ from gpu_marketplace.chain_relay.transaction_validation import (
 )
 from gpu_marketplace.common.chain_values import DeploymentKey
 from gpu_marketplace.faucet.eligibility import decide
-from gpu_marketplace.faucet.finish import ClaimFinisher, FinishRefusal
-from gpu_marketplace.faucet.service import ClaimOutcomeStatus, FaucetConfig, FaucetService
+from gpu_marketplace.faucet.finish import (
+    ClaimFinisher,
+    FinishReadbackDisposition,
+    FinishRefusal,
+    UnknownFinishOutcome,
+)
+from gpu_marketplace.faucet.service import (
+    ClaimOutcomeStatus,
+    FaucetConfig,
+    FaucetService,
+    mint_claim_action,
+)
 from gpu_marketplace.repositories.chain_relay import PostgresRelayStore
 from gpu_marketplace.repositories.faucet import PostgresFaucetStore
 from gpu_marketplace.repositories.unit_of_work import (
@@ -909,6 +919,58 @@ def test_4_only_the_faucet_minter_can_mint(harness: Harness) -> None:
     assert chain.nonce_of(chain.stranger.address) == stranger_nonce and chain.balance_of(account.address) == 0
 
 
+def test_4b_mint_destination_is_compute_token_not_the_valid_minter_address(harness: Harness) -> None:
+    chain = harness.chain
+    account, claim_id = reserved(harness)
+    action, ref = harness.action_of(claim_id)
+    binding = harness.binding()
+    minter = binding.role_holders[p.SignerRole.FAUCET_MINTER]
+
+    assert action.kind is p.ActionKind.MINT_CLAIM
+    assert action.deployment.contract == binding.contracts["ComputeToken"] == chain.token.contract
+    assert binding.lanes[p.SignerRole.FAUCET_MINTER].signer == minter == chain.minter.address
+    assert chain.token.contract != minter
+
+    store = harness.relay_store()
+    pending = store.read_pending(ref)
+    assert pending is not None
+    wrong_deployment = DeploymentKey(CHAIN_ID, minter, action.deployment.deployment_id)
+    calldata = action.calldata
+    wrong_action = mint_claim_action(
+        wrong_deployment,
+        action.action_id,
+        account.address,
+        int.from_bytes(calldata[4 + 32 + 32 : 4 + 32 + 64], "big"),
+        int.from_bytes(calldata[4 + 32 + 64 : 4 + 32 + 96], "big"),
+        action.obligation_id,
+    )
+    wrong_pending = replace(pending, action=wrong_action)
+
+    sent: list[bytes] = []
+
+    def capture_send(raw: bytes) -> bytes:
+        sent.append(raw)
+        return chain.send_raw(raw)
+
+    relay = harness.relay(store, send=capture_send)
+    assert relay.lane.signer == minter and relay.role is p.SignerRole.FAUCET_MINTER
+    assert relay.step(wrong_pending, harness.observe(store, wrong_pending)) == "VALIDATION_REFUSED"
+    assert store.read_attempts(ref) == () and sent == []
+    assert chain.nonce_of(minter) == 0 and not chain.is_minted(claim_id)
+    assert chain.balance_of(account.address) == 0 and chain.total_supply() == 0
+
+    valid_pending = store.read_pending(ref)
+    assert valid_pending is not None
+    assert relay.step(valid_pending, harness.observe(store, valid_pending)) == "SUBMITTED"
+    saved_attempts = store.read_attempts(ref)
+    assert len(saved_attempts) == 1
+    valid_tx = _decode_type2(saved_attempts[0].signed_tx)
+    assert _sender(valid_tx) == minter and valid_tx.target == chain.token.contract
+    assert len(sent) == 1
+    assert chain.nonce_of(minter) == 1 and chain.is_minted(claim_id)
+    assert len(chain.minted_logs(claim_id, int(chain.head()["number"], 16))) == 1
+
+
 # --- 5. unknown COMMIT: mined, but the caller never learned of it ----------------------------------------------------------
 
 
@@ -964,15 +1026,20 @@ def test_5b_an_attempt_stored_but_never_sent_is_sent_once_by_the_restarted_relay
     assert chain.balance_of(account.address) == LIMITS.amount == chain.total_supply()
 
 
-def test_5c_a_finish_whose_commit_was_lost_reads_back_minted_and_changes_nothing_on_the_chain(harness: Harness) -> None:
+def test_5c_unknown_finish_without_manager_cleanup_evidence_does_not_read_back(harness: Harness) -> None:
     chain, database = harness.chain, harness.database
     account, claim_id = reserved(harness)
     harness.mint(claim_id)
     supply = chain.total_supply()
-    lost = harness.finisher(_LostAfterCommit)  # the finish commits, the caller hears nothing
-    assert lost.finish(claim_id, 1) is FinishResult.MINTED
+    lost = harness.finisher(_LostAfterCommit)  # the commit is real but Manager cleanup evidence is absent
+    with pytest.raises(UnknownFinishOutcome) as unknown:
+        lost.finish(claim_id, 1)
+    assert unknown.value.evidence.claim_id == claim_id
+    assert unknown.value.evidence.readback is FinishReadbackDisposition.NOT_RUN
+    assert unknown.value.evidence.readback_operation_id is None
+    assert unknown.value.evidence.readback_outcome == "cleanup_or_ownership_unresolved"
+    # Inspecting the disposable row here is test evidence only; ClaimFinisher did not use it as authority.
     assert state_of(database, claim_id) == (ClaimStatus.MINTED.value, 2)
-    assert harness.finisher().finish(claim_id, 1) is FinishResult.MINTED
     assert chain.total_supply() == supply == LIMITS.amount and chain.balance_of(account.address) == LIMITS.amount
 
 
