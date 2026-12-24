@@ -12,8 +12,8 @@ import pytest
 import rfc8785
 
 from gpu_marketplace.chain_relay.manifest_authority import ManifestAuthorityRefusal
+from gpu_marketplace.chain_relay.pinned_manifest import read_pinned_manifest
 from gpu_marketplace.common.a_rpc_manifest import ManifestPurpose
-from gpu_marketplace.common.pinned_manifest import read_pinned_manifest
 
 FIXTURE = (
     Path(__file__).parent / "fixtures/a02a/manifest_synthetic_anvil_verification.json"

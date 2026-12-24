@@ -62,8 +62,8 @@ def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return value
 
 
-def _read_current_pin(path: Path) -> Mapping[str, object]:
-    """Read the external pin file; it must be a regular, non-group-writable file."""
+def read_current_pin(path: Path) -> Mapping[str, object]:
+    """The one reader of the deployment pin file (D11): a regular, non-group-writable file, or a refusal."""
     try:
         metadata = path.lstat()
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o022:
@@ -162,7 +162,7 @@ async def build_disposable_relay_manifest_binding(
     independent of the manifest/evidence/ledger. The function deliberately
     accepts no validation result, RPC observation, or caller digest.
     """
-    pin = _read_current_pin(Path(current_pin_file))
+    pin = read_current_pin(Path(current_pin_file))
     manifest_path = Path(manifest_file)
     try:
         raw = manifest_path.read_bytes()

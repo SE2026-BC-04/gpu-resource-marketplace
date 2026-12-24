@@ -15,7 +15,7 @@ from pathlib import Path
 
 from gpu_marketplace.chain_relay.manifest_authority import (
     ManifestAuthorityRefusal,
-    _read_current_pin,
+    read_current_pin,
 )
 from gpu_marketplace.common.a_rpc_manifest import (
     ManifestPurpose,
@@ -44,7 +44,7 @@ def read_pinned_manifest(
     ``current_pin_file`` is deployment-controlled composition configuration, independent of the manifest. ``purpose`` is
     the composition's own environment and has no default.
     """
-    pin = _read_current_pin(Path(current_pin_file))
+    pin = read_current_pin(Path(current_pin_file))
     try:
         raw = Path(manifest_file).read_bytes()
     except OSError:
