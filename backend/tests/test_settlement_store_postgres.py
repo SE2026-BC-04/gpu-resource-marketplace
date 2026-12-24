@@ -453,6 +453,35 @@ def test_bset_n_27_r290_05_a_quarantined_stream_refuses_a_new_decision_but_not_t
     assert len(actions(database)) == 1
 
 
+def test_t8_a_quarantined_unrelated_stream_does_not_refuse_a_decision(database, store) -> None:  # noqa: ANN001
+    one = world(database)
+    other = {"chain": one.stream.chain_id, "contract": b"\x99" * 20, "deployment": one.stream.deployment_id}
+    other |= {"hash": h(10), "parent": h(9)}
+    with database.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO chain_blocks (chain_id, contract, deployment_id, block_number, block_hash, parent_hash,"
+                " block_timestamp) VALUES (:chain, :contract, :deployment, 10, :hash, :parent, 1000)"
+            ),
+            other,
+        )
+        connection.execute(
+            text(
+                "INSERT INTO indexer_checkpoints (chain_id, contract, deployment_id, deploy_block_number,"
+                " block_number, block_hash) VALUES (:chain, :contract, :deployment, 10, 10, :hash)"
+            ),
+            other,
+        )
+        connection.execute(
+            text(
+                "UPDATE indexer_checkpoints SET quarantine_reason = 'FIXTURE_QUARANTINE', generation = generation + 1"
+                " WHERE contract = :contract"
+            ),
+            other,
+        )
+    assert store.decide(intent_id=one.intent_id, proposed_action_id=new_id()).outcome is SettleOutcome.ENQUEUED
+
+
 # --- Worker hold ----------------------------------------------------------------------
 
 

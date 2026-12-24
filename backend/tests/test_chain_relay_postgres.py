@@ -766,3 +766,40 @@ def test_r_b1_a_quarantined_stream_refuses_a_close_that_the_healthy_stream_accep
         c.exec_driver_sql("SET LOCAL session_replication_role = replica")  # fixture authority: quarantine is final
         c.execute(text("UPDATE indexer_checkpoints SET quarantine_reason = NULL"))
     assert relay.close_action(item.action_ref, ClosedState.SUCCEEDED, good, 1) is CloseResult.CLOSED
+
+
+def test_t8_a_quarantined_unrelated_stream_refuses_no_send_and_no_close(  # noqa: ANN001
+    relay, manager, database: Engine
+) -> None:
+    """Design R-C3 / T8: only the streams an action depends on may gate it; today that is its own stream."""
+    item = pending(relay, manager)
+    index(database, item.action)
+    other = _KEY | {"contract": b"\x99" * 20, "hash": w(10), "parent": w(9)}
+    with database.begin() as c:
+        c.execute(
+            text(
+                "INSERT INTO chain_blocks (chain_id, contract, deployment_id, block_number, block_hash, parent_hash,"
+                " block_timestamp) VALUES (:chain, :contract, :deployment, 10, :hash, :parent, 1000)"
+            ),
+            other,
+        )
+        c.execute(
+            text(
+                "INSERT INTO indexer_checkpoints (chain_id, contract, deployment_id, deploy_block_number,"
+                " block_number, block_hash) VALUES (:chain, :contract, :deployment, 10, 10, :hash)"
+            ),
+            other,
+        )
+        c.execute(
+            text(
+                "UPDATE indexer_checkpoints SET quarantine_reason = 'FINALIZED_REORG', generation = 1"
+                " WHERE contract = :contract"
+            ),
+            other,
+        )
+    claim, of, attempt_id = opened(relay, item.action_ref)
+    authorization = relay.authorize_send(claim, attempt_id)
+    assert authorization.refusal is None and authorization.signed_tx is not None
+    relay.record_outcome(claim, attempt_id, mined(of, success=True, block=10))
+    good = proof(item.action, event=(w(900), 0))
+    assert relay.close_action(item.action_ref, ClosedState.SUCCEEDED, good, 1) is CloseResult.CLOSED
