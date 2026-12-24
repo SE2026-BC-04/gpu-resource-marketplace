@@ -37,6 +37,7 @@ from test_relay_indexer_reorg_native import (
 )
 from test_rollout_readiness_postgres import logins, owner, rolled_out, script  # noqa: F401 - fixtures
 
+from gpu_marketplace.chain_accounts.siwe_v1 import keccak256
 from gpu_marketplace.chain_index.finality_source import FinalitySource
 from gpu_marketplace.chain_index.reconciler import reconcile_quarantined_escrow_stream
 from gpu_marketplace.common.a_rpc_manifest import (
@@ -75,6 +76,19 @@ def test_the_reconciler_reads_the_contract_inventory_and_writes_nothing(
     rig.mine()
     rig.step(relay, ref)
     escrow = rig.chain.addresses["JobEscrow"]
+    # What the node itself says about the branch the reorg will drop: the expected values below come from here.
+    logs = rig.chain.rpc(
+        "eth_getLogs",
+        {"fromBlock": "0x0", "toBlock": "latest", "address": "0x" + escrow.hex()},
+    )
+    head = int(rig.chain.rpc("eth_blockNumber"), 16)
+    node_blocks = {
+        number: rig.chain.rpc("eth_getBlockByNumber", hex(number), False)
+        for number in range(head + 1)
+    }
+    settle_hash = "0x" + keccak256(rig.sent[-1]).hex()
+    settle_tx = rig.chain.rpc("eth_getTransactionByHash", settle_hash)
+    settle_receipt = rig.chain.rpc("eth_getTransactionReceipt", settle_hash)
     escrow_only = [
         config for config in rig.configs() if config.stream.contract == escrow
     ]
@@ -132,21 +146,96 @@ def test_the_reconciler_reads_the_contract_inventory_and_writes_nothing(
         return asyncio.run(scenario())
 
     image, sent = _database_image(rig), len(rig.sent)
-    report = run()
+    asked: list[int] = []
+    real_read = JsonRpcReadClient.get_block_by_number
+
+    async def counted(client, number):
+        asked.append(number)
+        return await real_read(client, number)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(JsonRpcReadClient, "get_block_by_number", counted)
+        report = run()
+    asked = [number for number in asked if number != height]  # the finality observation reads the checkpoint itself
     document = json.loads(report.canonical_bytes)
     assert document["summary"] == {"MATCH": 0, "MISMATCH": 1, "UNKNOWN": 0}
     assert document["canonicalProof"]["status"] == "DIVERGED"
     assert (
         document["inventoryScope"] == "PROJECTION_UP_TO_CHECKPOINT"
-        and len(document["limits"]) == 3
+        and len(document["limits"]) == 5
     )
     assert document["finality"]["simulated"] is True
     assert document["events"] and "0x" + action.action_id.hex() in {
         row["action_id"] for row in document["actions"]
     }
     (stored,) = document["projectionEscrows"]
-    assert {"funding_tx_hash", "binding_tx_hash", "terminal_tx_hash", "version"} <= set(stored)
-    assert all(row["parent_hash"] for row in document["projectionBlocks"])
+    (row,) = document["escrows"]
+    assert stored["escrow_id"] == row["escrowId"] == "0x" + escrow_id.hex()
+    # Funding, binding and terminal links are exactly the three node logs of this escrow, in order.
+    own = [log for log in logs if "0x" + escrow_id.hex() in log["topics"][1:2]]
+    own.sort(key=lambda log: (int(log["blockNumber"], 16), int(log["logIndex"], 16)))
+    links = [(log["transactionHash"], int(log["logIndex"], 16)) for log in own]
+    assert links == [
+        (stored[f"{name}_tx_hash"], stored[f"{name}_log_index"])
+        for name in ("funding", "binding", "terminal")
+    ]
+    assert stored["version"] == 3 and links[2][0] == settle_hash
+    # Every stored event is that node log at that block; every stored block has the node's hash and parent.
+    node_events = {
+        (log["transactionHash"], int(log["logIndex"], 16)): (
+            int(log["blockNumber"], 16),
+            log["blockHash"],
+        )
+        for log in logs
+    }
+    for event in document["events"]:
+        assert node_events[event["tx_hash"], event["log_index"]] == (
+            event["block_number"],
+            event["block_hash"],
+        )
+    blocks = document["projectionBlocks"]
+    assert blocks
+    for block in blocks:
+        node = node_blocks[block["block_number"]]
+        assert (block["block_hash"], block["parent_hash"]) == (node["hash"], node["parentHash"])
+    # The proof reads nothing after the first block the node no longer confirms.
+    proof = document["canonicalProof"]
+    assert asked == [
+        block["block_number"]
+        for block in blocks
+        if block["block_number"] <= proof["firstDivergentBlock"]
+    ]
+    assert proof["firstDivergentBlock"] == int(settle_receipt["blockNumber"], 16)
+    # Attempt provenance of the settle action, against the transaction and receipt the node returned.
+    (attempt,) = [
+        item
+        for item in document["actions"]
+        if item["action_id"] == "0x" + action.action_id.hex()
+    ]
+    assert (attempt["replaces"], attempt["action_ref"]) == (None, str(ref))
+    # ``seq`` orders attempts across the table: the bind was sent before the settle.
+    assert all(
+        item["attempt_seq"] < attempt["attempt_seq"]
+        for item in document["actions"]
+        if item["action_id"] != attempt["action_id"]
+    )
+    assert attempt["tx_hash"] == settle_hash
+    assert (attempt["signer"], attempt["nonce"]) == (settle_tx["from"].lower(), int(settle_tx["nonce"], 16))
+    assert (
+        attempt["attempt_block_number"],
+        attempt["attempt_block_hash"],
+        attempt["receipt_status"],
+    ) == (int(settle_receipt["blockNumber"], 16), settle_receipt["blockHash"], 1)
+    assert (attempt["attempt_event_tx_hash"], attempt["attempt_event_log_index"]) == links[2]
+    # The action was not closed before the reorg: the attempt carries the event link, the action does not.
+    assert (attempt["event_tx_hash"], attempt["event_log_index"], attempt["close_block_number"]) == (None, None, None)
+    assert attempt["state"] != "SUCCEEDED" and attempt["outcome"] is not None
+    bind = [
+        (item["event_tx_hash"], item["event_log_index"])
+        for item in document["actions"]
+        if item["action_id"] != attempt["action_id"] and item["event_tx_hash"]
+    ]
+    assert links[1] in bind
     assert not {"signed_tx", "calldata"} & {
         column for row in document["actions"] for column in row
     }

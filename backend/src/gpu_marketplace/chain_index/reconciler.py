@@ -2,6 +2,10 @@
 
 The database unit of work ends before the first RPC call. Nothing is written, sent, lifted or authorized. The same
 database content and chain answers give the same bytes.
+
+RPC work is sequential and has no total deadline: one block read per stored block below the finalized height, stopping
+at the first divergent or unreadable one, then one ``getEscrow`` per stored escrow. A healthy prefix is therefore as
+long as the projection, so this is meant for the disposable profile only.
 """
 
 from __future__ import annotations
@@ -79,13 +83,18 @@ async def reconcile_quarantined_escrow_stream(
     if finality.number is not None:
         at = BlockRef(finality.number, finality.block_hash)
         canonical[at.number] = at.block_hash
+        # Ascending order: the proof ends at the first block it cannot confirm, so no later block is asked for.
         for block in blocks:
-            if block.number < at.number:
-                try:
-                    seen = await rpc.get_block_by_number(block.number)
-                    canonical[block.number] = bytes.fromhex(seen.block_hash[2:])
-                except RpcFailure:
-                    canonical[block.number] = None
+            if block.number >= at.number:
+                break
+            try:
+                seen = await rpc.get_block_by_number(block.number)
+            except RpcFailure:
+                canonical[block.number] = None
+                break
+            canonical[block.number] = bytes.fromhex(seen.block_hash[2:])
+            if canonical[block.number] != block.block_hash:
+                break
         pinned = RpcBlockRef(at.number, "0x" + at.block_hash.hex())
         for escrow_id in escrows:
             try:

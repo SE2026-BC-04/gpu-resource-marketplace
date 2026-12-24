@@ -158,6 +158,14 @@ _INVENTORY_LIMITS = (
     "Projection up to the checkpoint block only: not a complete on-chain inventory and not a conservation proof.",
     "No escrow intent, job, settlement obligation, dispute, wallet or provider registration is included.",
     "Actions and attempts are not frozen by the stream fence: they are as observed at the read.",
+    (
+        "Chain values are read at the finalized block, the projection ends at the checkpoint block: when the two "
+        "differ, a MISMATCH can be ordinary later progress. It is not evidence of a reorg and authorizes nothing."
+    ),
+    (
+        "The block proof stops at the first divergent or unreadable block. RPC work grows with the stored blocks and "
+        "escrows, sequential and without a total deadline: disposable profile only."
+    ),
 )
 
 
