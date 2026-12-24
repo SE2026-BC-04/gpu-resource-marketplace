@@ -16,6 +16,16 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from gpu_marketplace.chain_accounts.ports import ClaimStatus, FinishResult
+from gpu_marketplace.chain_relay.ports import ClosedState, CloseResult, PreconditionCode
+from gpu_marketplace.faucet.finish import (
+    ClaimFinisher,
+    FinishReadbackDisposition,
+    FinishRefusal,
+    UnknownFinishOutcome,
+)
+from gpu_marketplace.faucet.service import FaucetUnavailable
+from gpu_marketplace.repositories.unit_of_work import PostgresUnitOfWork
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from test_chain_relay_postgres import engines, index, make_relay, proof, relay, w  # noqa: F401 - fixtures
@@ -34,12 +44,6 @@ from test_faucet_store_postgres import (  # noqa: F401 - fixtures
     wait_until_blocked,
 )
 from test_rollout_readiness_postgres import logins, owner, rolled_out, script  # noqa: F401 - fixtures
-
-from gpu_marketplace.chain_accounts.ports import ClaimStatus, FinishResult
-from gpu_marketplace.chain_relay.ports import ClosedState, CloseResult, PreconditionCode
-from gpu_marketplace.faucet.finish import ClaimFinisher, FinishRefusal
-from gpu_marketplace.faucet.service import FaucetUnavailable
-from gpu_marketplace.repositories.unit_of_work import PostgresUnitOfWork
 
 CLOSES = [("SUCCEEDED", FinishResult.MINTED), ("NOT_APPLICABLE", FinishResult.RELEASED)]
 
@@ -67,6 +71,18 @@ def state_of(database: Engine, claim: bytes) -> tuple[str, int]:
     with database.connect() as c:
         row = c.execute(text("SELECT state, version FROM faucet_claims WHERE claim_id = :c"), {"c": claim}).one()
     return row.state, row.version
+
+
+def assert_unknown_without_manager_evidence(error: UnknownFinishOutcome, claim: bytes) -> None:
+    evidence = error.evidence
+    assert evidence.claim_id == claim
+    assert evidence.outcome == "COMMIT_UNKNOWN"
+    assert evidence.close_operation_id is None
+    assert evidence.close_outcome_type == "evidence_missing"
+    assert evidence.readback is FinishReadbackDisposition.NOT_RUN
+    assert evidence.readback_operation_id is None
+    assert evidence.readback_outcome == "cleanup_or_ownership_unresolved"
+    assert claim.hex() not in repr(evidence)
 
 
 def close(relay, database: Engine, made, state: str, *, quarantine: bool = False) -> None:
@@ -206,7 +222,7 @@ def test_3_two_concurrent_finishes_write_once(store, make_finisher, database, re
 
 @pytest.mark.parametrize(("action_state", "expected"), CLOSES)
 @pytest.mark.parametrize("committed", [True, False])
-def test_4_unknown_commit_reads_back_once_and_never_writes_again(
+def test_4_unknown_commit_without_manager_evidence_stays_unresolved(
     store, make_finisher, database, relay, action_state, expected, committed
 ) -> None:
     made = reserved(store, database)
@@ -215,15 +231,18 @@ def test_4_unknown_commit_reads_back_once_and_never_writes_again(
     updates: list[str] = []
     base = _LostAfterCommit if committed else _LostWithRollback
     watched = Counted(make_finisher(recording(updates, base)))
-    result = ClaimFinisher(watched).finish(claim, 1)
+    with pytest.raises(UnknownFinishOutcome) as caught:
+        ClaimFinisher(watched).finish(claim, 1)
     after = (expected.value, 2) if committed else ("RESERVED", 1)
-    assert result is (expected if committed else FinishResult.STILL_OPEN)
-    assert (watched.finishes, watched.reads, len(updates)) == (1, [("RESERVED", 1), after], 1)
+    assert_unknown_without_manager_evidence(caught.value, claim)
+    assert (watched.finishes, watched.reads, len(updates)) == (1, [("RESERVED", 1)], 1)
     assert state_of(database, claim) == after
 
 
 @pytest.mark.parametrize(("action_state", "expected"), CLOSES)
-def test_4_unknown_commit_on_a_terminal_replay(store, make_finisher, database, relay, action_state, expected) -> None:
+def test_4_unknown_commit_on_terminal_replay_without_manager_evidence_stays_unresolved(
+    store, make_finisher, database, relay, action_state, expected
+) -> None:
     made = reserved(store, database)
     claim = made.action.action_id
     close(relay, database, made, action_state)
@@ -231,8 +250,10 @@ def test_4_unknown_commit_on_a_terminal_replay(store, make_finisher, database, r
     before = claim_row(database, claim)
     updates: list[str] = []
     watched = Counted(make_finisher(recording(updates, _LostAfterCommit)))
-    assert ClaimFinisher(watched).finish(claim, 1) is expected
-    assert (watched.finishes, watched.reads, updates) == (1, [(expected.value, 2)] * 2, [])
+    with pytest.raises(UnknownFinishOutcome) as caught:
+        ClaimFinisher(watched).finish(claim, 1)
+    assert_unknown_without_manager_evidence(caught.value, claim)
+    assert (watched.finishes, watched.reads, updates) == (1, [(expected.value, 2)], [])
     assert claim_row(database, claim) == before
 
 
@@ -308,7 +329,7 @@ def test_6a_a_closed_action_cannot_be_quarantined(
 
 
 @pytest.mark.parametrize(("action_state", "expected"), CLOSES)
-def test_6b_an_action_quarantined_before_its_close_keeps_the_reservation(
+def test_6b_quarantined_action_keeps_reservation_when_close_unknown_without_evidence(
     store, make_finisher, database, relay, action_state, expected
 ) -> None:
     made = reserved(store, database)
@@ -321,8 +342,12 @@ def test_6b_an_action_quarantined_before_its_close_keeps_the_reservation(
     finisher = ClaimFinisher(make_finisher(recording(updates)))
     assert finisher.finish(claim, 1) is FinishResult.STILL_OPEN
     assert finisher.finish(claim, 1) is FinishResult.STILL_OPEN
-    lost = ClaimFinisher(make_finisher(recording(updates, _LostAfterCommit)))
-    assert lost.finish(claim, 1) is FinishResult.STILL_OPEN
+    lost_store = Counted(make_finisher(recording(updates, _LostAfterCommit)))
+    lost = ClaimFinisher(lost_store)
+    with pytest.raises(UnknownFinishOutcome) as caught:
+        lost.finish(claim, 1)
+    assert_unknown_without_manager_evidence(caught.value, claim)
+    assert (lost_store.finishes, lost_store.reads) == (1, [("RESERVED", 1)])
     assert updates == []
     assert claim_row(database, claim) == before
     assert state_of(database, claim) == (ClaimStatus.RESERVED.value, 1)
