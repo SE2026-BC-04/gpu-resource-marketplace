@@ -144,6 +144,9 @@ def test_the_reconciler_reads_the_contract_inventory_and_writes_nothing(
     assert document["events"] and "0x" + action.action_id.hex() in {
         row["action_id"] for row in document["actions"]
     }
+    (stored,) = document["projectionEscrows"]
+    assert {"funding_tx_hash", "binding_tx_hash", "terminal_tx_hash", "version"} <= set(stored)
+    assert all(row["parent_hash"] for row in document["projectionBlocks"])
     assert not {"signed_tx", "calldata"} & {
         column for row in document["actions"] for column in row
     }

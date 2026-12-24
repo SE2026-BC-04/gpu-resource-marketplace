@@ -180,6 +180,8 @@ def _inventory_section(inventory: RecoveryInventory) -> dict[str, object]:
         "inventoryScope": "PROJECTION_UP_TO_CHECKPOINT",
         "limits": list(_INVENTORY_LIMITS),
         "checkpoint": table((inventory.checkpoint,))[0],
+        "projectionBlocks": table(inventory.blocks),
+        "projectionEscrows": table(inventory.escrows),
         "events": table(inventory.events),
         "actions": table(inventory.actions),
     }

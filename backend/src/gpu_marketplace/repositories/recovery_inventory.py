@@ -44,7 +44,7 @@ _EVENTS = text(
 _ACTIONS = text(
     "SELECT a.id, a.action_id, a.kind, a.state, a.quarantine_reason, a.obligation_id, a.expected_digest,"
     " a.close_block_number, a.close_block_hash, a.event_tx_hash, a.event_log_index, a.version,"
-    " t.seq AS attempt_seq, t.id AS attempt_id, t.signer, t.nonce, t.tx_hash, t.replaces, t.outcome,"
+    " t.seq AS attempt_seq, t.id AS attempt_id, t.action_ref, t.signer, t.nonce, t.tx_hash, t.replaces, t.outcome,"
     " t.block_number AS attempt_block_number, t.block_hash AS attempt_block_hash, t.receipt_status,"
     " t.event_tx_hash AS attempt_event_tx_hash, t.event_log_index AS attempt_event_log_index"
     " FROM chain_actions AS a LEFT JOIN chain_tx_attempts AS t ON t.action_ref = a.id"
