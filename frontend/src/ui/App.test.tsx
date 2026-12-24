@@ -23,6 +23,7 @@ function setup(overrides: Partial<AuthApi> = {}, role: UserRole = "CLIENT") {
     ...overrides,
   };
   const session = createSessionStore(api);
+  if (window.location.hash === "") window.location.hash = "#/login";
   render(<App session={session} />);
   return { api, session, user };
 }
@@ -42,11 +43,13 @@ afterEach(() => {
 });
 
 describe("App shell with Login", () => {
-  it("keeps the foundation page and starts at Login", () => {
+  it("masks the password on the Login page until the visitor asks to see it", () => {
     setup();
-    expect(screen.getByRole("heading", { name: "GPU Resource Marketplace" })).toBeInTheDocument();
-    expect(screen.getByText("Development preview", { selector: ".status" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Đăng nhập" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Mật khẩu")).toHaveAttribute("type", "password");
+    fireEvent.click(screen.getByRole("button", { name: "Hiện mật khẩu" }));
+    expect(screen.getByLabelText("Mật khẩu")).toHaveAttribute("type", "text");
+    fireEvent.click(screen.getByRole("button", { name: "Ẩn mật khẩu" }));
     expect(screen.getByLabelText("Mật khẩu")).toHaveAttribute("type", "password");
   });
 
@@ -88,10 +91,10 @@ describe("App shell with Login", () => {
 
     fillAndSubmit(user.loginName);
 
-    expect(await screen.findByRole("heading", { name: "Client Dashboard" })).toBeInTheDocument();
-    expect(await screen.findByText("No Jobs are available in this view yet.")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "View Jobs" })).toHaveAttribute("href", "#/jobs");
-    expect(screen.getByRole("link", { name: "Browse GPU Listings" })).toHaveAttribute("href", "#/listings");
+    expect(await screen.findByRole("heading", { name: "Tổng quan" })).toBeInTheDocument();
+    expect(await screen.findByText("Bạn chưa có Job nào")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Xem tất cả Job" })).toHaveAttribute("href", "#/jobs");
+    expect(screen.getByRole("link", { name: "Khám phá Chợ GPU" })).toHaveAttribute("href", "#/listings");
     await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
     const requests = fetcher.mock.calls;
     const urls = requests.map(([input]) => String(input));
@@ -149,9 +152,9 @@ describe("App shell with Login", () => {
     const { user } = setup({}, "CLIENT");
 
     fillAndSubmit(user.loginName);
-    expect(await screen.findByRole("heading", { name: "Client Dashboard" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("link", { name: "View Jobs" }));
-    const selector = await screen.findByRole("combobox", { name: "Accepting Listings" });
+    expect(await screen.findByRole("heading", { name: "Tổng quan" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Xem tất cả Job" }));
+    const selector = await screen.findByRole("combobox", { name: "Listing đang nhận Job" });
     expect(fetcher).toHaveBeenCalledWith(expect.stringContaining(
       "/api/v1/gpu-listings?scope=marketplace&limit=20&status=ACTIVE",
     ), expect.objectContaining({
@@ -161,8 +164,8 @@ describe("App shell with Login", () => {
     }));
 
     fireEvent.change(selector, { target: { value: listingId } });
-    fireEvent.click(screen.getByRole("button", { name: "Submit Job" }));
-    expect(await screen.findByText(new RegExp(`Job ${jobId} submitted`))).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Gửi Job" }));
+    expect(await screen.findByText(new RegExp(`Đã gửi Job ${jobId}`))).toBeInTheDocument();
     const post = fetcher.mock.calls.find(([input, init]) => String(input).includes("/api/v1/jobs") && init?.method === "POST");
     const headers = new Headers(post?.[1]?.headers);
     expect(headers.get("Authorization")).toBe(`Bearer ${TOKEN}`);
@@ -199,9 +202,9 @@ describe("App shell with Login", () => {
 
     fillAndSubmit(user.loginName);
 
-    expect(await screen.findByRole("heading", { name: "Admin Dashboard" })).toBeInTheDocument();
-    expect(await screen.findByText("11,998")).toBeInTheDocument();
-    expect(await screen.findByText("API reports ready.")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Tổng quan" })).toBeInTheDocument();
+    expect(await screen.findByText("11.998")).toBeInTheDocument();
+    expect(await screen.findByText("API báo sẵn sàng.")).toBeInTheDocument();
     expect(fetcher).toHaveBeenCalledWith(
       expect.stringContaining("/api/v1/dashboard/admin"),
       expect.objectContaining({ method: "GET", cache: "no-store", credentials: "omit" }),
@@ -248,10 +251,10 @@ describe("App shell with Login", () => {
     const { user } = setup({}, "CLIENT");
 
     fillAndSubmit(user.loginName);
-    expect(await screen.findByRole("heading", { name: "Client Dashboard" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("link", { name: "View Job History" }));
-    expect(await screen.findByRole("heading", { name: "Job History" })).toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("button", { name: "Check dispute status" }));
+    expect(await screen.findByRole("heading", { name: "Tổng quan" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Xem lịch sử Job" }));
+    expect(await screen.findByRole("heading", { name: "Lịch sử Job" })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Xem trạng thái tranh chấp" }));
 
     expect(await screen.findByText("Persisted reviewer reason")).toBeInTheDocument();
     const disputeRequest = fetcher.mock.calls.find(([input]) => String(input).includes(`/api/v1/jobs/${jobId}/dispute`));
@@ -286,9 +289,9 @@ describe("App shell with Login", () => {
     const { user } = setup({}, "CLIENT");
     fillAndSubmit(user.loginName);
 
-    expect(await screen.findByRole("heading", { name: "Job details" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Chi tiết Job" })).toBeInTheDocument();
     expect(await screen.findByText(jobId, { selector: ".job-detail code" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Job History" })).toHaveAttribute("href", "#/history");
+    expect(screen.getByRole("link", { name: "Lịch sử Job" })).toHaveAttribute("href", "#/history");
   });
 
   it("asks for both fields without calling the API", () => {

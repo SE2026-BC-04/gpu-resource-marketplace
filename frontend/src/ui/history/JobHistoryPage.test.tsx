@@ -56,27 +56,27 @@ describe("JobHistoryPage", () => {
       .mockResolvedValueOnce({ items: [failed], next_cursor: null });
     render(<JobHistoryPage api={apiWith(listJobs)} disputesApi={disputesApiWith()} user={CLIENT} />);
 
-    expect(await screen.findByRole("heading", { name: "Job History" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Lịch sử Job" })).toBeInTheDocument();
     expect(listJobs).toHaveBeenNthCalledWith(1, { scope: "mine", limit: 20 }, expect.any(AbortSignal));
     expect(screen.getByText(failed.id)).toBeInTheDocument();
     expect(screen.queryByText("33333333-3333-4333-8333-333333333342")).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "View details for Job 33333333-3333-4333-8333-333333333341" })).toHaveAttribute("href", `#/jobs/${failed.id}`);
+    expect(screen.getByRole("link", { name: "Xem chi tiết Job 33333333-3333-4333-8333-333333333341" })).toHaveAttribute("href", `#/jobs/${failed.id}`);
 
-    fireEvent.change(screen.getByLabelText("Search loaded Job IDs"), { target: { value: "999" } });
+    fireEvent.change(screen.getByLabelText("Tìm mã Job đã tải"), { target: { value: "999" } });
     expect(screen.queryByText(failed.id)).not.toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Search loaded Job IDs"), { target: { value: "" } });
-    fireEvent.click(screen.getByRole("button", { name: "Load more history" }));
+    fireEvent.change(screen.getByLabelText("Tìm mã Job đã tải"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Tải thêm lịch sử" }));
     expect(await screen.findByText("33333333-3333-4333-8333-333333333343")).toBeInTheDocument();
     expect(listJobs).toHaveBeenNthCalledWith(2, { scope: "mine", limit: 20, cursor: "cursor-2" }, expect.any(AbortSignal));
 
-    fireEvent.change(screen.getByLabelText("Filter history by status"), { target: { value: "FAILED" } });
+    fireEvent.change(screen.getByLabelText("Lọc lịch sử theo trạng thái"), { target: { value: "FAILED" } });
     await waitFor(() => expect(listJobs).toHaveBeenNthCalledWith(3, { scope: "mine", limit: 20, status: "FAILED" }, expect.any(AbortSignal)));
   });
 
   it("shows an explicit loaded-dataset search scope and an empty history state", async () => {
     render(<JobHistoryPage api={apiWith(vi.fn().mockResolvedValue({ items: [job("33333333-3333-4333-8333-333333333344", "QUEUED")], next_cursor: null } satisfies JobCollectionResponse))} disputesApi={disputesApiWith()} user={CLIENT} />);
-    expect(await screen.findByText("No completed, failed or cancelled Jobs are in the loaded results.")).toBeInTheDocument();
-    expect(screen.getByText(/Search and the All history view apply to loaded results/i)).toBeInTheDocument();
+    expect(await screen.findByText("Chưa có Job hoàn thành, thất bại hoặc đã hủy trong kết quả đã tải.")).toBeInTheDocument();
+    expect(screen.getByText(/Tìm kiếm chỉ áp dụng trên dữ liệu đã tải/)).toBeInTheDocument();
   });
 
   it("keeps the current page while an old identity response resolves late", async () => {
@@ -103,19 +103,19 @@ describe("JobHistoryPage", () => {
     const disputesApi = disputesApiWith(getForJob);
     const view = render(<JobHistoryPage api={apiWith(listJobs)} disputesApi={disputesApi} user={CLIENT} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Check dispute status" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Xem trạng thái tranh chấp" }));
     await waitFor(() => expect(getForJob).toHaveBeenCalledWith(completed.id, expect.any(AbortSignal)));
     view.rerender(<JobHistoryPage
       api={apiWith(listJobs)}
       disputesApi={disputesApi}
       user={{ ...CLIENT, id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", loginName: "client-two" }}
     />);
-    await screen.findByText("No completed, failed or cancelled Jobs are in the loaded results.");
+    await screen.findByText("Chưa có Job hoàn thành, thất bại hoặc đã hủy trong kết quả đã tải.");
 
     await act(async () => finishDispute(dispute(completed.id)));
-    expect(screen.queryByText("Persisted dispute record")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Hồ sơ tranh chấp đã lưu/)).not.toBeInTheDocument();
     expect(screen.queryByText("Capacity was not available")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Check dispute status" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Xem trạng thái tranh chấp" })).not.toBeInTheDocument();
   });
 
   it("loads and displays only the persisted dispute projection for a Client-owned history Job", async () => {
@@ -127,10 +127,10 @@ describe("JobHistoryPage", () => {
       user={CLIENT}
     />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Check dispute status" }));
-    expect(await screen.findByText(/Persisted dispute record/)).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Xem trạng thái tranh chấp" }));
+    expect(await screen.findByText(/Hồ sơ tranh chấp đã lưu/)).toBeInTheDocument();
     expect(screen.getByText("Capacity was not available")).toBeInTheDocument();
-    expect(screen.getByText("No decision recorded")).toBeInTheDocument();
+    expect(screen.getByText("Chưa có quyết định")).toBeInTheDocument();
     expect(getForJob).toHaveBeenCalledWith(completed.id, expect.any(AbortSignal));
   });
 
@@ -148,18 +148,18 @@ describe("JobHistoryPage", () => {
       user={CLIENT}
     />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Check dispute status" }));
-    expect(await screen.findByText(/Persisted dispute record/)).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Xem trạng thái tranh chấp" }));
+    expect(await screen.findByText(/Hồ sơ tranh chấp đã lưu/)).toBeInTheDocument();
     const jobRow = screen.getByRole("listitem");
     expect(jobRow.querySelector(".job-status")).toHaveClass("job-status--completed");
-    expect(within(jobRow).getByText("Resolved", { selector: "dd" })).toBeInTheDocument();
-    expect(within(jobRow).getByText("Rejected", { selector: "dd" })).toBeInTheDocument();
-    expect(within(jobRow).getByRole("link", { name: `View details for Job ${completed.id}` })).toHaveAttribute("href", `#/jobs/${completed.id}`);
-    const collapse = screen.getByRole("button", { name: "Hide dispute status" });
+    expect(within(jobRow).getByText("Đã giải quyết", { selector: "dd" })).toBeInTheDocument();
+    expect(within(jobRow).getByText("Bác bỏ", { selector: "dd" })).toBeInTheDocument();
+    expect(within(jobRow).getByRole("link", { name: `Xem chi tiết Job ${completed.id}` })).toHaveAttribute("href", `#/jobs/${completed.id}`);
+    const collapse = screen.getByRole("button", { name: "Ẩn trạng thái tranh chấp" });
     expect(collapse).toHaveAttribute("aria-expanded", "true");
     fireEvent.click(collapse);
 
-    expect(screen.getByRole("button", { name: "Check dispute status" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Xem trạng thái tranh chấp" })).toHaveAttribute("aria-expanded", "false");
     expect(document.getElementById(`job-dispute-${completed.id}`)).toHaveAttribute("hidden");
     expect(getForJob).toHaveBeenCalledTimes(1);
   });
@@ -176,14 +176,14 @@ describe("JobHistoryPage", () => {
       user={CLIENT}
     />);
 
-    const action = await screen.findByRole("button", { name: "Check dispute status" });
+    const action = await screen.findByRole("button", { name: "Xem trạng thái tranh chấp" });
     fireEvent.click(action);
-    expect(await screen.findByText("No visible dispute record exists for this Job.")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Refresh dispute status" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Dispute status is temporarily unavailable.");
-    fireEvent.click(screen.getByRole("button", { name: "Retry dispute lookup" }));
-    expect(await screen.findByText("Resolved", { selector: "dd" })).toBeInTheDocument();
-    expect(screen.getByText("Upheld")).toBeInTheDocument();
+    expect(await screen.findByText("Không có hồ sơ tranh chấp nào hiển thị cho Job này.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Tải lại trạng thái tranh chấp" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Trạng thái tranh chấp tạm thời chưa khả dụng.");
+    fireEvent.click(screen.getByRole("button", { name: "Thử lại tra cứu tranh chấp" }));
+    expect(await screen.findByText("Đã giải quyết", { selector: "dd" })).toBeInTheDocument();
+    expect(screen.getByText("Chấp nhận")).toBeInTheDocument();
     expect(getForJob).toHaveBeenCalledTimes(3);
   });
 
@@ -200,11 +200,11 @@ describe("JobHistoryPage", () => {
       user={CLIENT}
     />);
 
-    const firstRow = (await screen.findByRole("link", { name: `View details for Job ${firstJob.id}` })).closest("li")!;
-    const secondRow = (await screen.findByRole("link", { name: `View details for Job ${secondJob.id}` })).closest("li")!;
-    fireEvent.click(await within(firstRow).findByRole("button", { name: "Check dispute status" }));
+    const firstRow = (await screen.findByRole("link", { name: `Xem chi tiết Job ${firstJob.id}` })).closest("li")!;
+    const secondRow = (await screen.findByRole("link", { name: `Xem chi tiết Job ${secondJob.id}` })).closest("li")!;
+    fireEvent.click(await within(firstRow).findByRole("button", { name: "Xem trạng thái tranh chấp" }));
     await waitFor(() => expect(pending.has(firstJob.id)).toBe(true));
-    fireEvent.click(within(secondRow).getByRole("button", { name: "Check dispute status" }));
+    fireEvent.click(within(secondRow).getByRole("button", { name: "Xem trạng thái tranh chấp" }));
     await waitFor(() => expect(pending.has(secondJob.id)).toBe(true));
 
     await act(async () => pending.get(secondJob.id)!(dispute(secondJob.id, { reason: "Current Job dispute" })));
@@ -226,20 +226,20 @@ describe("JobHistoryPage", () => {
       disputesApi={disputesApiWith(getForJob)}
       user={CLIENT}
     />);
-    const row = (await screen.findByRole("link", { name: `View details for Job ${completed.id}` })).closest("li")!;
+    const row = (await screen.findByRole("link", { name: `Xem chi tiết Job ${completed.id}` })).closest("li")!;
     const panel = document.getElementById(`job-dispute-${completed.id}`)!;
 
-    fireEvent.click(within(row).getByRole("button", { name: "Check dispute status" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Xem trạng thái tranh chấp" }));
     await waitFor(() => expect(pending).toHaveLength(1));
-    expect(within(row).getByRole("button", { name: "Hide dispute status" })).toHaveAttribute("aria-expanded", "true");
+    expect(within(row).getByRole("button", { name: "Ẩn trạng thái tranh chấp" })).toHaveAttribute("aria-expanded", "true");
     expect(panel).toBeVisible();
 
-    fireEvent.click(within(row).getByRole("button", { name: "Hide dispute status" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Ẩn trạng thái tranh chấp" }));
     expect(pending[0].signal.aborted).toBe(true);
-    expect(within(row).getByRole("button", { name: "Check dispute status" })).toHaveAttribute("aria-expanded", "false");
+    expect(within(row).getByRole("button", { name: "Xem trạng thái tranh chấp" })).toHaveAttribute("aria-expanded", "false");
     expect(panel).not.toBeVisible();
 
-    fireEvent.click(within(row).getByRole("button", { name: "Check dispute status" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Xem trạng thái tranh chấp" }));
     await waitFor(() => expect(pending).toHaveLength(2));
     expect(pending[1].signal.aborted).toBe(false);
     expect(getForJob).toHaveBeenCalledTimes(2);
@@ -247,7 +247,7 @@ describe("JobHistoryPage", () => {
     expect(getForJob).toHaveBeenNthCalledWith(2, completed.id, pending[1].signal);
 
     await act(async () => pending[0].resolve(dispute(completed.id, { reason: "Stale collapsed lookup" })));
-    expect(within(panel).getByRole("status")).toHaveTextContent("Loading dispute record");
+    expect(within(panel).getByRole("status")).toHaveTextContent("Đang tải hồ sơ tranh chấp");
     expect(screen.queryByText("Stale collapsed lookup")).not.toBeInTheDocument();
 
     await act(async () => pending[1].resolve(dispute(completed.id, { reason: "Current reopened lookup" })));
@@ -266,28 +266,28 @@ describe("JobHistoryPage", () => {
       disputesApi={disputesApiWith(getForJob)}
       user={CLIENT}
     />);
-    const row = (await screen.findByRole("link", { name: `View details for Job ${completed.id}` })).closest("li")!;
+    const row = (await screen.findByRole("link", { name: `Xem chi tiết Job ${completed.id}` })).closest("li")!;
 
-    const toggle = within(row).getByRole("button", { name: "Check dispute status" });
+    const toggle = within(row).getByRole("button", { name: "Xem trạng thái tranh chấp" });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(toggle);
-    expect(await screen.findByText(/Persisted dispute record/)).toBeInTheDocument();
-    expect(within(row).getByRole("button", { name: "Hide dispute status" })).toHaveAttribute("aria-expanded", "true");
+    expect(await screen.findByText(/Hồ sơ tranh chấp đã lưu/)).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: "Ẩn trạng thái tranh chấp" })).toHaveAttribute("aria-expanded", "true");
     const panel = document.getElementById(`job-dispute-${completed.id}`)!;
     expect(panel).not.toHaveAttribute("aria-live");
     expect(within(panel).getAllByRole("status")).toHaveLength(1);
 
-    fireEvent.click(within(panel).getByRole("button", { name: "Refresh dispute status" }));
-    expect(await within(panel).findByText("Resolved", { selector: "dd" })).toBeInTheDocument();
-    expect(within(panel).getByText("Rejected")).toBeInTheDocument();
+    fireEvent.click(within(panel).getByRole("button", { name: "Tải lại trạng thái tranh chấp" }));
+    expect(await within(panel).findByText("Đã giải quyết", { selector: "dd" })).toBeInTheDocument();
+    expect(within(panel).getByText("Bác bỏ")).toBeInTheDocument();
     expect(getForJob).toHaveBeenCalledTimes(2);
 
-    fireEvent.click(within(row).getByRole("button", { name: "Hide dispute status" }));
-    expect(within(row).getByRole("button", { name: "Check dispute status" })).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(within(row).getByRole("button", { name: "Ẩn trạng thái tranh chấp" }));
+    expect(within(row).getByRole("button", { name: "Xem trạng thái tranh chấp" })).toHaveAttribute("aria-expanded", "false");
     expect(panel).not.toBeVisible();
 
-    fireEvent.click(within(row).getByRole("button", { name: "Check dispute status" }));
-    expect(await within(panel).findByText(/Persisted dispute record/)).toBeInTheDocument();
+    fireEvent.click(within(row).getByRole("button", { name: "Xem trạng thái tranh chấp" }));
+    expect(await within(panel).findByText(/Hồ sơ tranh chấp đã lưu/)).toBeInTheDocument();
     expect(getForJob).toHaveBeenCalledTimes(3);
   });
 
@@ -299,6 +299,6 @@ describe("JobHistoryPage", () => {
       user={worker}
     />);
     await screen.findByText("33333333-3333-4333-8333-333333333353");
-    expect(screen.queryByRole("button", { name: "Check dispute status" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Xem trạng thái tranh chấp" })).not.toBeInTheDocument();
   });
 });

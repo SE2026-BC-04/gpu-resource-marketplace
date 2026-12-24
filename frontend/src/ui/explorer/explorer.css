@@ -1,0 +1,14 @@
+.fx-explorer { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(260px, 1fr); align-items: start; gap: 22px; }
+.fx-explorer-state { display: grid; min-height: 420px; align-content: center; justify-items: center; gap: 12px; padding: 32px 20px; text-align: center; }
+.fx-explorer-state__symbol { display: grid; width: 190px; height: 140px; place-items: center; border-radius: 60px 80px 44px 44px; color: var(--fx-brand); background: var(--fx-surface-raised); }
+.fx-explorer-state__symbol .fx-icon { width: 82px; height: 82px; stroke-width: 1.2; }
+.fx-explorer-state h2 { margin: 6px 0 0; font-size: clamp(1.3rem, 2.4vw, 1.9rem); }
+.fx-explorer-state p { max-width: 58ch; margin: 0; color: var(--fx-muted); line-height: 1.6; }
+.fx-explorer-state .fx-explorer-state__note { padding-top: 14px; border-top: 1px solid var(--fx-border); font-size: .9rem; }
+.fx-explorer-state--loading .fx-icon { animation: fx-explorer-spin 1.2s linear infinite; }
+.fx-explorer-legend { display: grid; gap: 16px; }
+.fx-explorer-legend dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 14px; margin: 0; }
+.fx-explorer-legend dd { margin: 0; color: var(--fx-muted); line-height: 1.5; }
+@keyframes fx-explorer-spin { to { transform: rotate(360deg); } }
+@media (max-width: 900px) { .fx-explorer { grid-template-columns: 1fr; } .fx-explorer-state { min-height: 0; } }
+@media (prefers-reduced-motion: reduce) { .fx-explorer-state--loading .fx-icon { animation: none; } }

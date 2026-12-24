@@ -32,17 +32,17 @@ const COUNT_FIELDS = [
 ] as const satisfies readonly (keyof AdminDashboardCounts)[];
 
 const failureMessages: Record<string, string> = {
-  UNAUTHENTICATED: "Your session has expired. Sign in again.",
-  UNAUTHORIZED: "Your session has expired. Sign in again.",
-  FORBIDDEN: "You do not have access to the Admin Dashboard.",
-  DEPENDENCY_UNAVAILABLE: "Dashboard data is temporarily unavailable.",
-  NETWORK_ERROR: "Dashboard data is temporarily unavailable.",
-  INVALID_RESPONSE: "Dashboard data could not be validated.",
+  UNAUTHENTICATED: "Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại.",
+  UNAUTHORIZED: "Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại.",
+  FORBIDDEN: "Bạn không có quyền xem trang tổng quan quản trị.",
+  DEPENDENCY_UNAVAILABLE: "Số liệu tổng quan tạm thời chưa khả dụng.",
+  NETWORK_ERROR: "Số liệu tổng quan tạm thời chưa khả dụng.",
+  INVALID_RESPONSE: "Số liệu tổng quan không hợp lệ.",
 };
 
 export class AdminDashboardApiError extends Error {
   constructor(public readonly code: string, public readonly status: number) {
-    super(failureMessages[code] ?? "Dashboard data could not be loaded.");
+    super(failureMessages[code] ?? "Không tải được số liệu tổng quan.");
     this.name = "AdminDashboardApiError";
   }
 }

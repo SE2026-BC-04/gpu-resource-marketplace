@@ -12,14 +12,14 @@ describe("ExplorerStatePanel", () => {
     const status = screen.getByRole("status");
     expect(status).toHaveAttribute("aria-live", "polite");
     expect(status).toHaveAttribute("aria-busy", "true");
-    expect(screen.getByRole("heading", { name: "Loading verified network data" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Đang tải dữ liệu mạng đã xác minh" })).toBeInTheDocument();
   });
 
   it("shows an unavailable setup state without claiming network data", () => {
     render(<ExplorerStatePanel state="unavailable" />);
 
-    expect(screen.getByRole("heading", { name: "Network connection is not configured" })).toBeInTheDocument();
-    expect(screen.getByText("This view stays empty until the approved network read service and manifest are ready.")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Mạng chưa được cấu hình" })).toBeInTheDocument();
+    expect(screen.getByText("Trang này để trống cho tới khi dịch vụ đọc mạng đã duyệt và manifest sẵn sàng.")).toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
@@ -28,7 +28,7 @@ describe("ExplorerStatePanel", () => {
     render(<ExplorerStatePanel state="error" onRetry={onRetry} />);
 
     expect(screen.getByRole("alert")).toHaveAttribute("aria-live", "assertive");
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Thử lại" }));
     expect(onRetry).toHaveBeenCalledOnce();
   });
 
@@ -36,12 +36,12 @@ describe("ExplorerStatePanel", () => {
     render(<ExplorerStatePanel state="empty" />);
 
     expect(screen.getByRole("status")).toHaveAttribute("aria-busy", "false");
-    expect(screen.getByRole("heading", { name: "No indexed activity yet" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Chưa có hoạt động được lập chỉ mục" })).toBeInTheDocument();
   });
 
   it("keeps the decorative symbol out of the accessibility tree", () => {
-    render(<ExplorerStatePanel state="empty" />);
+    const { container } = render(<ExplorerStatePanel state="empty" />);
 
-    expect(screen.getByText("◇")).toHaveAttribute("aria-hidden", "true");
+    expect(container.querySelector(".fx-explorer-state__symbol")).toHaveAttribute("aria-hidden", "true");
   });
 });

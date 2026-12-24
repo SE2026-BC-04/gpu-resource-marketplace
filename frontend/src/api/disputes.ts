@@ -24,13 +24,13 @@ export interface DisputesApi {
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const responseKeys = ["id", "job_id", "status", "decision", "reason", "filed_at", "resolved_at", "decision_reason"] as const;
 const safeMessages: Record<string, string> = {
-  DISPUTE_NOT_FOUND: "No visible dispute record exists for this Job.",
-  DEPENDENCY_UNAVAILABLE: "Dispute status is temporarily unavailable.",
-  UNAUTHENTICATED: "Your session is no longer valid. Sign in again.",
-  FORBIDDEN: "You are not allowed to view this dispute.",
-  NETWORK_ERROR: "Could not connect to load dispute status.",
-  INVALID_RESPONSE: "The server returned invalid dispute data.",
-  INTERNAL_ERROR: "Dispute status could not be loaded. Please try again.",
+  DISPUTE_NOT_FOUND: "Không có hồ sơ tranh chấp nào hiển thị cho Job này.",
+  DEPENDENCY_UNAVAILABLE: "Trạng thái tranh chấp tạm thời chưa khả dụng.",
+  UNAUTHENTICATED: "Phiên đăng nhập không còn hợp lệ. Hãy đăng nhập lại.",
+  FORBIDDEN: "Bạn không được xem tranh chấp này.",
+  NETWORK_ERROR: "Không kết nối được để tải trạng thái tranh chấp.",
+  INVALID_RESPONSE: "Máy chủ trả về dữ liệu tranh chấp không hợp lệ.",
+  INTERNAL_ERROR: "Không tải được trạng thái tranh chấp. Hãy thử lại.",
 };
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -53,7 +53,7 @@ export class DisputesApiError extends Error {
     public readonly status: number,
     public readonly requestId?: string,
   ) {
-    super(safeMessages[code] ?? "Dispute status could not be loaded. Please try again.");
+    super(safeMessages[code] ?? "Không tải được trạng thái tranh chấp. Hãy thử lại.");
     this.name = "DisputesApiError";
   }
 }
