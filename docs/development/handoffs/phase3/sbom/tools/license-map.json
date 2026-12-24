@@ -1,0 +1,15 @@
+{
+  "_comment": "License values copied from TV3_C_ACC_SBOM_LICENSE_PACKET.md section 3 (base note section 2: lock-exact installed metadata). Not a legal determination. value = SPDX expression, or NOASSERTION when the package metadata has no usable SPDX value.",
+  "alembic": "MIT", "annotated-doc": "MIT", "annotated-types": "MIT", "anyio": "MIT", "attrs": "MIT",
+  "fastapi": "MIT", "h11": "MIT", "jmespath": "MIT", "jsonschema": "MIT", "jsonschema-specifications": "MIT",
+  "mako": "MIT", "pydantic": "MIT", "pydantic-core": "MIT", "pydantic-settings": "MIT", "referencing": "MIT",
+  "rpds-py": "MIT", "six": "MIT", "sqlalchemy": "MIT", "typing-inspection": "MIT", "urllib3": "MIT",
+  "click": "BSD-3-Clause", "httpcore": "BSD-3-Clause", "httpx": "BSD-3-Clause", "idna": "BSD-3-Clause",
+  "markupsafe": "BSD-3-Clause", "pycparser": "BSD-3-Clause", "python-dotenv": "BSD-3-Clause",
+  "starlette": "BSD-3-Clause", "uvicorn": "BSD-3-Clause",
+  "boto3": "Apache-2.0", "botocore": "Apache-2.0", "opentelemetry-api": "Apache-2.0", "tzdata": "Apache-2.0",
+  "cryptography": "Apache-2.0 OR BSD-3-Clause", "coincurve": "MIT OR Apache-2.0", "cffi": "MIT-0",
+  "typing-extensions": "PSF-2.0", "psycopg": "LGPL-3.0-only", "psycopg-binary": "LGPL-3.0-only",
+  "certifi": "MPL-2.0",
+  "rfc8785": "NOASSERTION", "python-dateutil": "NOASSERTION", "pycryptodome": "NOASSERTION", "s3transfer": "NOASSERTION"
+}

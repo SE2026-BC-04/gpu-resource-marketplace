@@ -53,6 +53,7 @@ logger = logging.getLogger(__name__)
 MAX_WORKERS = 101  # the Listing page cap
 
 _MAX_BOUND_MICROS = timedelta.max // timedelta(microseconds=1)
+_MAX_BOUND_ADJUSTED = len(str(_MAX_BOUND_MICROS)) - 7  # decimal exponent of the largest whole second
 
 READINESS_SQL = """
 WITH clock AS (
@@ -134,25 +135,25 @@ def bound_micros(seconds: object) -> int | None:
     Only an exact ``Decimal`` or ``int`` is accepted, never a ``bool`` or a binary double. A sub-microsecond part (at any
     number of digits), zero, a negative, NaN, infinity and a value above the ``timedelta`` limit are refused, as the quote
     store and the admission function resolve exactly at microseconds. The arithmetic is on integers, so the decimal
-    context never rounds an input.
+    context never rounds an input. The magnitude is checked first, so an extreme exponent or a very long coefficient
+    never builds a huge integer.
     """
     if isinstance(seconds, bool) or not isinstance(seconds, Decimal | int):
         return None
     value = Decimal(seconds)
     if not value.is_finite() or value <= 0:
         return None
+    if not -6 <= value.adjusted() <= _MAX_BOUND_ADJUSTED:
+        return None  # below one microsecond, or far above the limit
     _, digits, exponent = value.as_tuple()
     assert isinstance(exponent, int)
-    number = int("".join(map(str, digits)))
-    shift = exponent + 6  # seconds to microseconds
-    if shift >= 0:
-        micros = number * 10**shift
-    else:
-        divisor = 10 ** (-shift)
-        if number % divisor:
-            return None  # a sub-microsecond part
-        micros = number // divisor
-    if micros <= 0 or micros > _MAX_BOUND_MICROS:
+    coefficient = "".join(map(str, digits))
+    significant = coefficient.rstrip("0")
+    shift = exponent + 6 + len(coefficient) - len(significant)  # seconds to microseconds
+    if shift < 0:
+        return None  # a sub-microsecond part
+    micros = int(significant) * 10**shift
+    if micros > _MAX_BOUND_MICROS:
         return None
     return micros
 

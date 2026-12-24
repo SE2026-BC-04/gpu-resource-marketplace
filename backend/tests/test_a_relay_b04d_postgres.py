@@ -25,11 +25,11 @@ from test_chain_relay_postgres import (  # noqa: F401 - re-export fixtures for p
 
 @pytest.fixture
 def database(owner, logins, alembic_config):
-    # Exercise the current Alembic head, including migration 0030.
+    # Exercise the current Alembic head, including migration 0031.
     command.upgrade(alembic_config, 'head')
     with owner.connect() as connection:
         assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
-            "0030_c_faucet_store"
+            "0031_dispute_evidence_version"
         )
     return owner
 

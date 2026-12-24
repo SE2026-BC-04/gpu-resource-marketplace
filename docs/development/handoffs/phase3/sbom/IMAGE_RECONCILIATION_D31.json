@@ -1,0 +1,4964 @@
+{
+ "binding": {
+  "base": "main@6f16290dc5b3a143069f9f3b1548c40f703276d3",
+  "ci_run": 50897241982,
+  "ci_status_at_capture": "in_progress",
+  "source_head": "d31c7dcc08097475a0c069978ebcfc855a1fab19",
+  "source_tree": "2b86996d3768ae2fe6bbc4cbfc0f1ae8263b06d4",
+  "tested_synthetic_merge": "e5bd9279785b8e6e4dd1dc898c3a67d46b26b76d",
+  "tested_tree": "2b86996d3768ae2fe6bbc4cbfc0f1ae8263b06d4"
+ },
+ "c11": {
+  "first_party_modules": 29,
+  "manifest_bundle_exact_match": true,
+  "manifest_exact_ci_image_bundle_sha256": "f795901c97aef6cab9fc69f88569ee0631c9062267a3e48263ff2bb72e832549",
+  "manifest_notice_path_in_image": "/app/dist/THIRD_PARTY_NOTICES.txt",
+  "manifest_notice_sha256": "77dba6567c357165005199c3905e2922b6cf14a1991205a902b2aa529641fb39",
+  "mapping_bundle_sha256_without_sourcemap_trailer": "f795901c97aef6cab9fc69f88569ee0631c9062267a3e48263ff2bb72e832549",
+  "mapping_includes_source_contents": false,
+  "mapping_source_revision": "d31c7dcc08097475a0c069978ebcfc855a1fab19",
+  "mapping_source_tree": "2b86996d3768ae2fe6bbc4cbfc0f1ae8263b06d4",
+  "modules_total": 39,
+  "third_party_modules": 10,
+  "third_party_package_set_equals_frontend_lock": true,
+  "third_party_packages": [
+   "react@19.3.1",
+   "react-dom@19.3.1",
+   "scheduler@0.28.0"
+  ],
+  "third_party_versions_equal_frontend_lock": true
+ },
+ "evidence_manifest_sha256": "c289d0dbde38d859336e6ed43ffcbe4b844f281e34ebc3f5d7c73b506679c3d9",
+ "hash_kinds": {
+  "git_blob": "SHA-256 of the committed Git blob at HEAD, independent of checkout line endings (lock_sbom_git_blob_sha256)",
+  "raw_external_artifact": "SHA-256 of the bytes as received, never normalized (raw_artifacts_verified_against_manifest, evidence_manifest_sha256, image_cdx_sha256)"
+ },
+ "image_config_digests_in_trivy_csv": {
+  "backend": "sha256:d68274a597d4aeb4da24bcb5a743e3cfc880a8da573a362a8befd8d531628dbe",
+  "frontend": "sha256:6af25bdfc092c08acd28715a4b3441b6002453daa417396a38de16de58014e68",
+  "simulator": "sha256:07b0eb444b73a5c3e72096600f11940e2d1b6f76f87e3d4fc97f2ecd5ad1ce53"
+ },
+ "image_config_digests_per_manifest": {
+  "backend": "sha256:d68274a597d4aeb4da24bcb5a743e3cfc880a8da573a362a8befd8d531628dbe",
+  "frontend": "sha256:6af25bdfc092c08acd28715a4b3441b6002453daa417396a38de16de58014e68",
+  "simulator": "sha256:07b0eb444b73a5c3e72096600f11940e2d1b6f76f87e3d4fc97f2ecd5ad1ce53"
+ },
+ "images": {
+  "backend": {
+   "counts": {
+    "file_entries_not_components": 3344,
+    "image_BASE_OS": 106,
+    "image_BASE_RUNTIME": 2,
+    "image_BUNDLED_IN_BASE_PACKAGE": 6,
+    "image_FIRST_PARTY": 1,
+    "image_MATCHED_LOCK": 43,
+    "lock_MATCHED": 43
+   },
+   "image_cdx_sha256": "9cd606bd1ddbfe3a6685d4dd9574d3f6ee1243dbdf5f1d87891e07cf6d884736",
+   "image_components": [
+    {
+     "class": "BASE_OS",
+     "name": "adduser",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/adduser@3.134?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "3.134"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "apt",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/apt@2.6.1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "2.6.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "base-files",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/base-files@12.4%2Bdeb12u15?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "12.4+deb12u15"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "base-passwd",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/base-passwd@3.6.1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "3.6.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "bash",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/bash@5.2.15-2%2Bb13?arch=amd64&distro=debian-12.15&upstream=bash%405.2.15-2",
+     "type": "library",
+     "version": "5.2.15-2+b13"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "bsdutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/bsdutils@1%3A2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux%402.38.1-5%2Bdeb12u3",
+     "type": "library",
+     "version": "1:2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "ca-certificates",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/ca-certificates@20250419~deb12u1?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "20250419~deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "coreutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/coreutils@9.1-1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "9.1-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "dash",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/dash@0.5.12-2?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "0.5.12-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "debconf",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/debconf@1.5.82?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "1.5.82"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "debian",
+     "path": null,
+     "purl": null,
+     "type": "operating-system",
+     "version": "12.15"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "debian-archive-keyring",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/debian-archive-keyring@2023.3%2Bdeb12u2?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "2023.3+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "debianutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/debianutils@5.7-0.5~deb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "5.7-0.5~deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "diffutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/diffutils@1%3A3.8-4?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1:3.8-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "dpkg",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/dpkg@1.21.23?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.21.23"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "e2fsprogs",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/e2fsprogs@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "findutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/findutils@4.9.0-4?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "4.9.0-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "gcc-12-base",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/gcc-12-base@12.2.0-14%2Bdeb12u1?arch=amd64&distro=debian-12.15&upstream=gcc-12",
+     "type": "library",
+     "version": "12.2.0-14+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "gpgv",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/gpgv@2.2.40-1.1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=gnupg2",
+     "type": "library",
+     "version": "2.2.40-1.1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "grep",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/grep@3.8-5?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "3.8-5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "gzip",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/gzip@1.12-1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.12-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "hostname",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/hostname@3.23%2Bnmu1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "3.23+nmu1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "init-system-helpers",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/init-system-helpers@1.65.2%2Bdeb12u1?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "1.65.2+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libacl1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libacl1@2.3.1-3?arch=amd64&distro=debian-12.15&upstream=acl",
+     "type": "library",
+     "version": "2.3.1-3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libapt-pkg6.0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libapt-pkg6.0@2.6.1?arch=amd64&distro=debian-12.15&upstream=apt",
+     "type": "library",
+     "version": "2.6.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libattr1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libattr1@1%3A2.5.1-4?arch=amd64&distro=debian-12.15&upstream=attr",
+     "type": "library",
+     "version": "1:2.5.1-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libaudit-common",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libaudit-common@1%3A3.0.9-1?arch=all&distro=debian-12.15&upstream=audit",
+     "type": "library",
+     "version": "1:3.0.9-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libaudit1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libaudit1@1%3A3.0.9-1?arch=amd64&distro=debian-12.15&upstream=audit",
+     "type": "library",
+     "version": "1:3.0.9-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libblkid1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libblkid1@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libbz2-1.0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libbz2-1.0@1.0.8-5%2Bb1?arch=amd64&distro=debian-12.15&upstream=bzip2%401.0.8-5",
+     "type": "library",
+     "version": "1.0.8-5+b1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libc-bin",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libc-bin@2.36-9%2Bdeb12u14?arch=amd64&distro=debian-12.15&upstream=glibc",
+     "type": "library",
+     "version": "2.36-9+deb12u14"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libc6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libc6@2.36-9%2Bdeb12u14?arch=amd64&distro=debian-12.15&upstream=glibc",
+     "type": "library",
+     "version": "2.36-9+deb12u14"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libcap-ng0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libcap-ng0@0.8.3-1%2Bb3?arch=amd64&distro=debian-12.15&upstream=libcap-ng%400.8.3-1",
+     "type": "library",
+     "version": "0.8.3-1+b3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libcap2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libcap2@1%3A2.66-4%2Bdeb12u3%2Bb1?arch=amd64&distro=debian-12.15&upstream=libcap2%401%3A2.66-4%2Bdeb12u3",
+     "type": "library",
+     "version": "1:2.66-4+deb12u3+b1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libcom-err2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libcom-err2@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libcrypt1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libcrypt1@1%3A4.4.33-2?arch=amd64&distro=debian-12.15&upstream=libxcrypt",
+     "type": "library",
+     "version": "1:4.4.33-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libdb5.3",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libdb5.3@5.3.28%2Bdfsg2-1?arch=amd64&distro=debian-12.15&upstream=db5.3",
+     "type": "library",
+     "version": "5.3.28+dfsg2-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libdebconfclient0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libdebconfclient0@0.270?arch=amd64&distro=debian-12.15&upstream=cdebconf",
+     "type": "library",
+     "version": "0.270"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libext2fs2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libext2fs2@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libffi8",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libffi8@3.4.4-1?arch=amd64&distro=debian-12.15&upstream=libffi",
+     "type": "library",
+     "version": "3.4.4-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgcc-s1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgcc-s1@12.2.0-14%2Bdeb12u1?arch=amd64&distro=debian-12.15&upstream=gcc-12",
+     "type": "library",
+     "version": "12.2.0-14+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgcrypt20",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgcrypt20@1.10.1-3%2Bdeb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.10.1-3+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgdbm6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgdbm6@1.23-3?arch=amd64&distro=debian-12.15&upstream=gdbm",
+     "type": "library",
+     "version": "1.23-3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgmp10",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgmp10@2%3A6.2.1%2Bdfsg1-1.1?arch=amd64&distro=debian-12.15&upstream=gmp",
+     "type": "library",
+     "version": "2:6.2.1+dfsg1-1.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgnutls30",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgnutls30@3.7.9-2%2Bdeb12u7?arch=amd64&distro=debian-12.15&upstream=gnutls28",
+     "type": "library",
+     "version": "3.7.9-2+deb12u7"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgpg-error0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgpg-error0@1.46-1?arch=amd64&distro=debian-12.15&upstream=libgpg-error",
+     "type": "library",
+     "version": "1.46-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgssapi-krb5-2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgssapi-krb5-2@1.20.1-2%2Bdeb12u5?arch=amd64&distro=debian-12.15&upstream=krb5",
+     "type": "library",
+     "version": "1.20.1-2+deb12u5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libhogweed6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libhogweed6@3.8.1-2?arch=amd64&distro=debian-12.15&upstream=nettle",
+     "type": "library",
+     "version": "3.8.1-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libidn2-0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libidn2-0@2.3.3-1%2Bb1?arch=amd64&distro=debian-12.15&upstream=libidn2%402.3.3-1",
+     "type": "library",
+     "version": "2.3.3-1+b1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libk5crypto3",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libk5crypto3@1.20.1-2%2Bdeb12u5?arch=amd64&distro=debian-12.15&upstream=krb5",
+     "type": "library",
+     "version": "1.20.1-2+deb12u5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libkeyutils1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libkeyutils1@1.6.3-2?arch=amd64&distro=debian-12.15&upstream=keyutils",
+     "type": "library",
+     "version": "1.6.3-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libkrb5-3",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libkrb5-3@1.20.1-2%2Bdeb12u5?arch=amd64&distro=debian-12.15&upstream=krb5",
+     "type": "library",
+     "version": "1.20.1-2+deb12u5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libkrb5support0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libkrb5support0@1.20.1-2%2Bdeb12u5?arch=amd64&distro=debian-12.15&upstream=krb5",
+     "type": "library",
+     "version": "1.20.1-2+deb12u5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "liblz4-1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/liblz4-1@1.9.4-1?arch=amd64&distro=debian-12.15&upstream=lz4",
+     "type": "library",
+     "version": "1.9.4-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "liblzma5",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/liblzma5@5.4.1-1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=xz-utils",
+     "type": "library",
+     "version": "5.4.1-1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libmd0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libmd0@1.0.4-2?arch=amd64&distro=debian-12.15&upstream=libmd",
+     "type": "library",
+     "version": "1.0.4-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libmount1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libmount1@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libncursesw6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libncursesw6@6.4-4?arch=amd64&distro=debian-12.15&upstream=ncurses",
+     "type": "library",
+     "version": "6.4-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libnettle8",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libnettle8@3.8.1-2?arch=amd64&distro=debian-12.15&upstream=nettle",
+     "type": "library",
+     "version": "3.8.1-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libnsl2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libnsl2@1.3.0-2?arch=amd64&distro=debian-12.15&upstream=libnsl",
+     "type": "library",
+     "version": "1.3.0-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libp11-kit0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libp11-kit0@0.24.1-2?arch=amd64&distro=debian-12.15&upstream=p11-kit",
+     "type": "library",
+     "version": "0.24.1-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpam-modules",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpam-modules@1.5.2-6%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=pam",
+     "type": "library",
+     "version": "1.5.2-6+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpam-modules-bin",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpam-modules-bin@1.5.2-6%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=pam",
+     "type": "library",
+     "version": "1.5.2-6+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpam-runtime",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpam-runtime@1.5.2-6%2Bdeb12u2?arch=all&distro=debian-12.15&upstream=pam",
+     "type": "library",
+     "version": "1.5.2-6+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpam0g",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpam0g@1.5.2-6%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=pam",
+     "type": "library",
+     "version": "1.5.2-6+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpcre2-8-0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpcre2-8-0@10.42-1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=pcre2",
+     "type": "library",
+     "version": "10.42-1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libreadline8",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libreadline8@8.2-1.3?arch=amd64&distro=debian-12.15&upstream=readline",
+     "type": "library",
+     "version": "8.2-1.3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libseccomp2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libseccomp2@2.5.4-1%2Bdeb12u1?arch=amd64&distro=debian-12.15&upstream=libseccomp",
+     "type": "library",
+     "version": "2.5.4-1+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libselinux1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libselinux1@3.4-1%2Bb6?arch=amd64&distro=debian-12.15&upstream=libselinux%403.4-1",
+     "type": "library",
+     "version": "3.4-1+b6"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsemanage-common",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsemanage-common@3.4-1?arch=all&distro=debian-12.15&upstream=libsemanage",
+     "type": "library",
+     "version": "3.4-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsemanage2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsemanage2@3.4-1%2Bb5?arch=amd64&distro=debian-12.15&upstream=libsemanage%403.4-1",
+     "type": "library",
+     "version": "3.4-1+b5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsepol2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsepol2@3.4-2.1?arch=amd64&distro=debian-12.15&upstream=libsepol",
+     "type": "library",
+     "version": "3.4-2.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsmartcols1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsmartcols1@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsqlite3-0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsqlite3-0@3.40.1-2%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=sqlite3",
+     "type": "library",
+     "version": "3.40.1-2+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libss2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libss2@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libssl3",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libssl3@3.0.22-1~deb12u1?arch=amd64&distro=debian-12.15&upstream=openssl",
+     "type": "library",
+     "version": "3.0.22-1~deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libstdc++6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libstdc%2B%2B6@12.2.0-14%2Bdeb12u1?arch=amd64&distro=debian-12.15&upstream=gcc-12",
+     "type": "library",
+     "version": "12.2.0-14+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsystemd0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsystemd0@252.39-1~deb12u2?arch=amd64&distro=debian-12.15&upstream=systemd",
+     "type": "library",
+     "version": "252.39-1~deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libtasn1-6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libtasn1-6@4.19.0-2%2Bdeb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "4.19.0-2+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libtinfo6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libtinfo6@6.4-4?arch=amd64&distro=debian-12.15&upstream=ncurses",
+     "type": "library",
+     "version": "6.4-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libtirpc-common",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libtirpc-common@1.3.3%2Bds-1?arch=all&distro=debian-12.15&upstream=libtirpc",
+     "type": "library",
+     "version": "1.3.3+ds-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libtirpc3",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libtirpc3@1.3.3%2Bds-1?arch=amd64&distro=debian-12.15&upstream=libtirpc",
+     "type": "library",
+     "version": "1.3.3+ds-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libudev1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libudev1@252.39-1~deb12u2?arch=amd64&distro=debian-12.15&upstream=systemd",
+     "type": "library",
+     "version": "252.39-1~deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libunistring2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libunistring2@1.0-2?arch=amd64&distro=debian-12.15&upstream=libunistring",
+     "type": "library",
+     "version": "1.0-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libuuid1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libuuid1@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libxxhash0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libxxhash0@0.8.1-1?arch=amd64&distro=debian-12.15&upstream=xxhash",
+     "type": "library",
+     "version": "0.8.1-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libzstd1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libzstd1@1.5.4%2Bdfsg2-5?arch=amd64&distro=debian-12.15&upstream=libzstd",
+     "type": "library",
+     "version": "1.5.4+dfsg2-5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "login",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/login@1%3A4.13%2Bdfsg1-1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=shadow",
+     "type": "library",
+     "version": "1:4.13+dfsg1-1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "logsave",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/logsave@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "mawk",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/mawk@1.3.4.20200120-3.1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.3.4.20200120-3.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "mount",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/mount@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "ncurses-base",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/ncurses-base@6.4-4?arch=all&distro=debian-12.15&upstream=ncurses",
+     "type": "library",
+     "version": "6.4-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "ncurses-bin",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/ncurses-bin@6.4-4?arch=amd64&distro=debian-12.15&upstream=ncurses",
+     "type": "library",
+     "version": "6.4-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "netbase",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/netbase@6.4?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "6.4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "openssl",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/openssl@3.0.22-1~deb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "3.0.22-1~deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "passwd",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/passwd@1%3A4.13%2Bdfsg1-1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=shadow",
+     "type": "library",
+     "version": "1:4.13+dfsg1-1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "perl-base",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/perl-base@5.36.0-7%2Bdeb12u4?arch=amd64&distro=debian-12.15&upstream=perl",
+     "type": "library",
+     "version": "5.36.0-7+deb12u4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "readline-common",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/readline-common@8.2-1.3?arch=all&distro=debian-12.15&upstream=readline",
+     "type": "library",
+     "version": "8.2-1.3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "sed",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/sed@4.9-1%2Bdeb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "4.9-1+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "sysvinit-utils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/sysvinit-utils@3.06-4?arch=amd64&distro=debian-12.15&upstream=sysvinit",
+     "type": "library",
+     "version": "3.06-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "tar",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/tar@1.34%2Bdfsg-1.2%2Bdeb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.34+dfsg-1.2+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "tzdata",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/tzdata@2026c-0%2Bdeb12u1?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "2026c-0+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "usr-is-merged",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/usr-is-merged@37~deb12u1?arch=all&distro=debian-12.15&upstream=usrmerge",
+     "type": "library",
+     "version": "37~deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "util-linux",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/util-linux@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "util-linux-extra",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/util-linux-extra@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "zlib1g",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/zlib1g@1%3A1.2.13.dfsg-1?arch=amd64&distro=debian-12.15&upstream=zlib",
+     "type": "library",
+     "version": "1:1.2.13.dfsg-1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "pip",
+     "path": "/usr/local/lib/python3.12/site-packages/pip-25.0.1.dist-info/METADATA",
+     "purl": "pkg:pypi/pip@25.0.1",
+     "type": "library",
+     "version": "25.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "python",
+     "path": "/usr/local/bin/python3.12",
+     "purl": "pkg:generic/python@3.12.15",
+     "type": "application",
+     "version": "3.12.15"
+    },
+    {
+     "class": "BUNDLED_IN_BASE_PACKAGE",
+     "name": "Simple Launcher",
+     "path": "/usr/local/lib/python3.12/site-packages/pip/_vendor/distlib/t32.exe",
+     "purl": null,
+     "type": "application",
+     "version": "1.1.0.14"
+    },
+    {
+     "class": "BUNDLED_IN_BASE_PACKAGE",
+     "name": "Simple Launcher",
+     "path": "/usr/local/lib/python3.12/site-packages/pip/_vendor/distlib/t64-arm.exe",
+     "purl": null,
+     "type": "application",
+     "version": "1.1.0.14"
+    },
+    {
+     "class": "BUNDLED_IN_BASE_PACKAGE",
+     "name": "Simple Launcher",
+     "path": "/usr/local/lib/python3.12/site-packages/pip/_vendor/distlib/t64.exe",
+     "purl": null,
+     "type": "application",
+     "version": "1.1.0.14"
+    },
+    {
+     "class": "BUNDLED_IN_BASE_PACKAGE",
+     "name": "Simple Launcher",
+     "path": "/usr/local/lib/python3.12/site-packages/pip/_vendor/distlib/w32.exe",
+     "purl": null,
+     "type": "application",
+     "version": "1.1.0.14"
+    },
+    {
+     "class": "BUNDLED_IN_BASE_PACKAGE",
+     "name": "Simple Launcher",
+     "path": "/usr/local/lib/python3.12/site-packages/pip/_vendor/distlib/w64-arm.exe",
+     "purl": null,
+     "type": "application",
+     "version": "1.1.0.14"
+    },
+    {
+     "class": "BUNDLED_IN_BASE_PACKAGE",
+     "name": "Simple Launcher",
+     "path": "/usr/local/lib/python3.12/site-packages/pip/_vendor/distlib/w64.exe",
+     "purl": null,
+     "type": "application",
+     "version": "1.1.0.14"
+    },
+    {
+     "class": "FIRST_PARTY",
+     "name": "gpu-marketplace-backend",
+     "path": "/app/.venv/lib/python3.12/site-packages/gpu_marketplace_backend-0.1.0.dist-info/METADATA",
+     "purl": "pkg:pypi/gpu-marketplace-backend@0.1.0",
+     "type": "library",
+     "version": "0.1.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "alembic",
+     "path": "/app/.venv/lib/python3.12/site-packages/alembic-1.20.0.dist-info/METADATA",
+     "purl": "pkg:pypi/alembic@1.20.0",
+     "type": "library",
+     "version": "1.20.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "annotated-doc",
+     "path": "/app/.venv/lib/python3.12/site-packages/annotated_doc-0.0.5.dist-info/METADATA",
+     "purl": "pkg:pypi/annotated-doc@0.0.5",
+     "type": "library",
+     "version": "0.0.5"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "annotated-types",
+     "path": "/app/.venv/lib/python3.12/site-packages/annotated_types-0.8.0.dist-info/METADATA",
+     "purl": "pkg:pypi/annotated-types@0.8.0",
+     "type": "library",
+     "version": "0.8.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "anyio",
+     "path": "/app/.venv/lib/python3.12/site-packages/anyio-4.15.1.dist-info/METADATA",
+     "purl": "pkg:pypi/anyio@4.15.1",
+     "type": "library",
+     "version": "4.15.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "attrs",
+     "path": "/app/.venv/lib/python3.12/site-packages/attrs-26.1.0.dist-info/METADATA",
+     "purl": "pkg:pypi/attrs@26.1.0",
+     "type": "library",
+     "version": "26.1.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "boto3",
+     "path": "/app/.venv/lib/python3.12/site-packages/boto3-1.44.21.dist-info/METADATA",
+     "purl": "pkg:pypi/boto3@1.44.21",
+     "type": "library",
+     "version": "1.44.21"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "botocore",
+     "path": "/app/.venv/lib/python3.12/site-packages/botocore-1.44.21.dist-info/METADATA",
+     "purl": "pkg:pypi/botocore@1.44.21",
+     "type": "library",
+     "version": "1.44.21"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "certifi",
+     "path": "/app/.venv/lib/python3.12/site-packages/certifi-2026.10.19.dist-info/METADATA",
+     "purl": "pkg:pypi/certifi@2026.10.19",
+     "type": "library",
+     "version": "2026.10.19"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "cffi",
+     "path": "/app/.venv/lib/python3.12/site-packages/cffi-2.1.1.dist-info/METADATA",
+     "purl": "pkg:pypi/cffi@2.1.1",
+     "type": "library",
+     "version": "2.1.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "click",
+     "path": "/app/.venv/lib/python3.12/site-packages/click-8.5.0.dist-info/METADATA",
+     "purl": "pkg:pypi/click@8.5.0",
+     "type": "library",
+     "version": "8.5.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "coincurve",
+     "path": "/app/.venv/lib/python3.12/site-packages/coincurve-21.0.0.dist-info/METADATA",
+     "purl": "pkg:pypi/coincurve@21.0.0",
+     "type": "library",
+     "version": "21.0.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "cryptography",
+     "path": "/app/.venv/lib/python3.12/site-packages/cryptography-50.0.2.dist-info/METADATA",
+     "purl": "pkg:pypi/cryptography@50.0.2",
+     "type": "library",
+     "version": "50.0.2"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "fastapi",
+     "path": "/app/.venv/lib/python3.12/site-packages/fastapi-0.156.4.dist-info/METADATA",
+     "purl": "pkg:pypi/fastapi@0.156.4",
+     "type": "library",
+     "version": "0.156.4"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "h11",
+     "path": "/app/.venv/lib/python3.12/site-packages/h11-0.16.0.dist-info/METADATA",
+     "purl": "pkg:pypi/h11@0.16.0",
+     "type": "library",
+     "version": "0.16.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "httpcore",
+     "path": "/app/.venv/lib/python3.12/site-packages/httpcore-1.0.9.dist-info/METADATA",
+     "purl": "pkg:pypi/httpcore@1.0.9",
+     "type": "library",
+     "version": "1.0.9"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "httpx",
+     "path": "/app/.venv/lib/python3.12/site-packages/httpx-0.28.1.dist-info/METADATA",
+     "purl": "pkg:pypi/httpx@0.28.1",
+     "type": "library",
+     "version": "0.28.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "idna",
+     "path": "/app/.venv/lib/python3.12/site-packages/idna-3.20.dist-info/METADATA",
+     "purl": "pkg:pypi/idna@3.20",
+     "type": "library",
+     "version": "3.20"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "jmespath",
+     "path": "/app/.venv/lib/python3.12/site-packages/jmespath-1.1.0.dist-info/METADATA",
+     "purl": "pkg:pypi/jmespath@1.1.0",
+     "type": "library",
+     "version": "1.1.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "jsonschema",
+     "path": "/app/.venv/lib/python3.12/site-packages/jsonschema-4.26.0.dist-info/METADATA",
+     "purl": "pkg:pypi/jsonschema@4.26.0",
+     "type": "library",
+     "version": "4.26.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "jsonschema-specifications",
+     "path": "/app/.venv/lib/python3.12/site-packages/jsonschema_specifications-2025.9.1.dist-info/METADATA",
+     "purl": "pkg:pypi/jsonschema-specifications@2025.9.1",
+     "type": "library",
+     "version": "2025.9.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "mako",
+     "path": "/app/.venv/lib/python3.12/site-packages/mako-1.4.3.dist-info/METADATA",
+     "purl": "pkg:pypi/mako@1.4.3",
+     "type": "library",
+     "version": "1.4.3"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "markupsafe",
+     "path": "/app/.venv/lib/python3.12/site-packages/markupsafe-3.0.4.dist-info/METADATA",
+     "purl": "pkg:pypi/markupsafe@3.0.4",
+     "type": "library",
+     "version": "3.0.4"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "opentelemetry-api",
+     "path": "/app/.venv/lib/python3.12/site-packages/opentelemetry_api-1.45.2.dist-info/METADATA",
+     "purl": "pkg:pypi/opentelemetry-api@1.45.2",
+     "type": "library",
+     "version": "1.45.2"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "psycopg",
+     "path": "/app/.venv/lib/python3.12/site-packages/psycopg-3.3.6.dist-info/METADATA",
+     "purl": "pkg:pypi/psycopg@3.3.6",
+     "type": "library",
+     "version": "3.3.6"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "psycopg-binary",
+     "path": "/app/.venv/lib/python3.12/site-packages/psycopg_binary-3.3.6.dist-info/METADATA",
+     "purl": "pkg:pypi/psycopg-binary@3.3.6",
+     "type": "library",
+     "version": "3.3.6"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "pycparser",
+     "path": "/app/.venv/lib/python3.12/site-packages/pycparser-3.12.dist-info/METADATA",
+     "purl": "pkg:pypi/pycparser@3.12",
+     "type": "library",
+     "version": "3.12"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "pycryptodome",
+     "path": "/app/.venv/lib/python3.12/site-packages/pycryptodome-3.24.1.dist-info/METADATA",
+     "purl": "pkg:pypi/pycryptodome@3.24.1",
+     "type": "library",
+     "version": "3.24.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "pydantic",
+     "path": "/app/.venv/lib/python3.12/site-packages/pydantic-2.14.1.dist-info/METADATA",
+     "purl": "pkg:pypi/pydantic@2.14.1",
+     "type": "library",
+     "version": "2.14.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "pydantic-core",
+     "path": "/app/.venv/lib/python3.12/site-packages/pydantic_core-2.50.1.dist-info/METADATA",
+     "purl": "pkg:pypi/pydantic-core@2.50.1",
+     "type": "library",
+     "version": "2.50.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "pydantic-settings",
+     "path": "/app/.venv/lib/python3.12/site-packages/pydantic_settings-2.16.1.dist-info/METADATA",
+     "purl": "pkg:pypi/pydantic-settings@2.16.1",
+     "type": "library",
+     "version": "2.16.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "python-dateutil",
+     "path": "/app/.venv/lib/python3.12/site-packages/python_dateutil-2.9.0.post0.dist-info/METADATA",
+     "purl": "pkg:pypi/python-dateutil@2.9.0.post0",
+     "type": "library",
+     "version": "2.9.0.post0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "python-dotenv",
+     "path": "/app/.venv/lib/python3.12/site-packages/python_dotenv-1.2.4.dist-info/METADATA",
+     "purl": "pkg:pypi/python-dotenv@1.2.4",
+     "type": "library",
+     "version": "1.2.4"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "referencing",
+     "path": "/app/.venv/lib/python3.12/site-packages/referencing-0.37.0.dist-info/METADATA",
+     "purl": "pkg:pypi/referencing@0.37.0",
+     "type": "library",
+     "version": "0.37.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "rfc8785",
+     "path": "/app/.venv/lib/python3.12/site-packages/rfc8785-0.1.4.dist-info/METADATA",
+     "purl": "pkg:pypi/rfc8785@0.1.4",
+     "type": "library",
+     "version": "0.1.4"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "rpds-py",
+     "path": "/app/.venv/lib/python3.12/site-packages/rpds_py-2026.9.1.dist-info/METADATA",
+     "purl": "pkg:pypi/rpds-py@2026.9.1",
+     "type": "library",
+     "version": "2026.9.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "s3transfer",
+     "path": "/app/.venv/lib/python3.12/site-packages/s3transfer-0.19.3.dist-info/METADATA",
+     "purl": "pkg:pypi/s3transfer@0.19.3",
+     "type": "library",
+     "version": "0.19.3"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "six",
+     "path": "/app/.venv/lib/python3.12/site-packages/six-1.17.0.dist-info/METADATA",
+     "purl": "pkg:pypi/six@1.17.0",
+     "type": "library",
+     "version": "1.17.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "sqlalchemy",
+     "path": "/app/.venv/lib/python3.12/site-packages/sqlalchemy-2.1.5.dist-info/METADATA",
+     "purl": "pkg:pypi/sqlalchemy@2.1.5",
+     "type": "library",
+     "version": "2.1.5"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "starlette",
+     "path": "/app/.venv/lib/python3.12/site-packages/starlette-1.9.0.dist-info/METADATA",
+     "purl": "pkg:pypi/starlette@1.9.0",
+     "type": "library",
+     "version": "1.9.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "typing-extensions",
+     "path": "/app/.venv/lib/python3.12/site-packages/typing_extensions-4.16.0.dist-info/METADATA",
+     "purl": "pkg:pypi/typing-extensions@4.16.0",
+     "type": "library",
+     "version": "4.16.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "typing-inspection",
+     "path": "/app/.venv/lib/python3.12/site-packages/typing_inspection-0.4.4.dist-info/METADATA",
+     "purl": "pkg:pypi/typing-inspection@0.4.4",
+     "type": "library",
+     "version": "0.4.4"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "urllib3",
+     "path": "/app/.venv/lib/python3.12/site-packages/urllib3-2.8.0.dist-info/METADATA",
+     "purl": "pkg:pypi/urllib3@2.8.0",
+     "type": "library",
+     "version": "2.8.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "uvicorn",
+     "path": "/app/.venv/lib/python3.12/site-packages/uvicorn-0.54.0.dist-info/METADATA",
+     "purl": "pkg:pypi/uvicorn@0.54.0",
+     "type": "library",
+     "version": "0.54.0"
+    }
+   ],
+   "image_config_digest_per_manifest": "sha256:d68274a597d4aeb4da24bcb5a743e3cfc880a8da573a362a8befd8d531628dbe",
+   "lock_components": [
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/alembic-1.20.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "alembic",
+     "purl": "pkg:pypi/alembic@1.20.0",
+     "version": "1.20.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/annotated_doc-0.0.5.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "annotated-doc",
+     "purl": "pkg:pypi/annotated-doc@0.0.5",
+     "version": "0.0.5"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/annotated_types-0.8.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "annotated-types",
+     "purl": "pkg:pypi/annotated-types@0.8.0",
+     "version": "0.8.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/anyio-4.15.1.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "anyio",
+     "purl": "pkg:pypi/anyio@4.15.1",
+     "version": "4.15.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/attrs-26.1.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "attrs",
+     "purl": "pkg:pypi/attrs@26.1.0",
+     "version": "26.1.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/boto3-1.44.21.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "boto3",
+     "purl": "pkg:pypi/boto3@1.44.21",
+     "version": "1.44.21"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/botocore-1.44.21.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "botocore",
+     "purl": "pkg:pypi/botocore@1.44.21",
+     "version": "1.44.21"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/certifi-2026.10.19.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "certifi",
+     "purl": "pkg:pypi/certifi@2026.10.19",
+     "version": "2026.10.19"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/cffi-2.1.1.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "cffi",
+     "purl": "pkg:pypi/cffi@2.1.1",
+     "version": "2.1.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/click-8.5.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "click",
+     "purl": "pkg:pypi/click@8.5.0",
+     "version": "8.5.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/coincurve-21.0.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "coincurve",
+     "purl": "pkg:pypi/coincurve@21.0.0",
+     "version": "21.0.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/cryptography-50.0.2.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "cryptography",
+     "purl": "pkg:pypi/cryptography@50.0.2",
+     "version": "50.0.2"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/fastapi-0.156.4.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "fastapi",
+     "purl": "pkg:pypi/fastapi@0.156.4",
+     "version": "0.156.4"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/h11-0.16.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "h11",
+     "purl": "pkg:pypi/h11@0.16.0",
+     "version": "0.16.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/httpcore-1.0.9.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "httpcore",
+     "purl": "pkg:pypi/httpcore@1.0.9",
+     "version": "1.0.9"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/httpx-0.28.1.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "httpx",
+     "purl": "pkg:pypi/httpx@0.28.1",
+     "version": "0.28.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/idna-3.20.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "idna",
+     "purl": "pkg:pypi/idna@3.20",
+     "version": "3.20"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/jmespath-1.1.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "jmespath",
+     "purl": "pkg:pypi/jmespath@1.1.0",
+     "version": "1.1.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/jsonschema-4.26.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "jsonschema",
+     "purl": "pkg:pypi/jsonschema@4.26.0",
+     "version": "4.26.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/jsonschema_specifications-2025.9.1.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "jsonschema-specifications",
+     "purl": "pkg:pypi/jsonschema-specifications@2025.9.1",
+     "version": "2025.9.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/mako-1.4.3.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "mako",
+     "purl": "pkg:pypi/mako@1.4.3",
+     "version": "1.4.3"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/markupsafe-3.0.4.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "markupsafe",
+     "purl": "pkg:pypi/markupsafe@3.0.4",
+     "version": "3.0.4"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/opentelemetry_api-1.45.2.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "opentelemetry-api",
+     "purl": "pkg:pypi/opentelemetry-api@1.45.2",
+     "version": "1.45.2"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/psycopg-3.3.6.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "psycopg",
+     "purl": "pkg:pypi/psycopg@3.3.6",
+     "version": "3.3.6"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/psycopg_binary-3.3.6.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "psycopg-binary",
+     "purl": "pkg:pypi/psycopg-binary@3.3.6",
+     "version": "3.3.6"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/pycparser-3.12.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "pycparser",
+     "purl": "pkg:pypi/pycparser@3.12",
+     "version": "3.12"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/pycryptodome-3.24.1.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "pycryptodome",
+     "purl": "pkg:pypi/pycryptodome@3.24.1",
+     "version": "3.24.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/pydantic-2.14.1.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "pydantic",
+     "purl": "pkg:pypi/pydantic@2.14.1",
+     "version": "2.14.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/pydantic_core-2.50.1.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "pydantic-core",
+     "purl": "pkg:pypi/pydantic-core@2.50.1",
+     "version": "2.50.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/pydantic_settings-2.16.1.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "pydantic-settings",
+     "purl": "pkg:pypi/pydantic-settings@2.16.1",
+     "version": "2.16.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/python_dateutil-2.9.0.post0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "python-dateutil",
+     "purl": "pkg:pypi/python-dateutil@2.9.0.post0",
+     "version": "2.9.0.post0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/python_dotenv-1.2.4.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "python-dotenv",
+     "purl": "pkg:pypi/python-dotenv@1.2.4",
+     "version": "1.2.4"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/referencing-0.37.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "referencing",
+     "purl": "pkg:pypi/referencing@0.37.0",
+     "version": "0.37.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/rfc8785-0.1.4.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "rfc8785",
+     "purl": "pkg:pypi/rfc8785@0.1.4",
+     "version": "0.1.4"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/rpds_py-2026.9.1.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "rpds-py",
+     "purl": "pkg:pypi/rpds-py@2026.9.1",
+     "version": "2026.9.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/s3transfer-0.19.3.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "s3transfer",
+     "purl": "pkg:pypi/s3transfer@0.19.3",
+     "version": "0.19.3"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/six-1.17.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "six",
+     "purl": "pkg:pypi/six@1.17.0",
+     "version": "1.17.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/sqlalchemy-2.1.5.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "sqlalchemy",
+     "purl": "pkg:pypi/sqlalchemy@2.1.5",
+     "version": "2.1.5"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/starlette-1.9.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "starlette",
+     "purl": "pkg:pypi/starlette@1.9.0",
+     "version": "1.9.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/typing_extensions-4.16.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "typing-extensions",
+     "purl": "pkg:pypi/typing-extensions@4.16.0",
+     "version": "4.16.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/typing_inspection-0.4.4.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "typing-inspection",
+     "purl": "pkg:pypi/typing-inspection@0.4.4",
+     "version": "0.4.4"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/urllib3-2.8.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "urllib3",
+     "purl": "pkg:pypi/urllib3@2.8.0",
+     "version": "2.8.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/uvicorn-0.54.0.dist-info/METADATA",
+     "lock_source": "backend/uv.lock",
+     "name": "uvicorn",
+     "purl": "pkg:pypi/uvicorn@0.54.0",
+     "version": "0.54.0"
+    }
+   ],
+   "lock_sbom_git_blob_sha256": "a70c1bb30c21877fbb095588792ace08a9b11abc0fef41d399c294d9092be261"
+  },
+  "frontend": {
+   "counts": {
+    "file_entries_not_components": 3135,
+    "image_BASE_OS": 89,
+    "image_BASE_RUNTIME": 147,
+    "lock_BUNDLED_INLINED": 3
+   },
+   "image_cdx_sha256": "a27bae34ecc1f83d4456596c259363912fda9ef75140d6ada3cf57929cafb9e9",
+   "image_components": [
+    {
+     "class": "BASE_OS",
+     "name": "adduser",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/adduser@3.134?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "3.134"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "apt",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/apt@2.6.1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "2.6.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "base-files",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/base-files@12.4%2Bdeb12u15?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "12.4+deb12u15"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "base-passwd",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/base-passwd@3.6.1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "3.6.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "bash",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/bash@5.2.15-2%2Bb13?arch=amd64&distro=debian-12.15&upstream=bash%405.2.15-2",
+     "type": "library",
+     "version": "5.2.15-2+b13"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "bsdutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/bsdutils@1%3A2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux%402.38.1-5%2Bdeb12u3",
+     "type": "library",
+     "version": "1:2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "coreutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/coreutils@9.1-1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "9.1-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "dash",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/dash@0.5.12-2?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "0.5.12-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "debconf",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/debconf@1.5.82?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "1.5.82"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "debian",
+     "path": null,
+     "purl": null,
+     "type": "operating-system",
+     "version": "12.15"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "debian-archive-keyring",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/debian-archive-keyring@2023.3%2Bdeb12u2?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "2023.3+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "debianutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/debianutils@5.7-0.5~deb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "5.7-0.5~deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "diffutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/diffutils@1%3A3.8-4?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1:3.8-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "dpkg",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/dpkg@1.21.23?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.21.23"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "e2fsprogs",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/e2fsprogs@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "findutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/findutils@4.9.0-4?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "4.9.0-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "gcc-12-base",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/gcc-12-base@12.2.0-14%2Bdeb12u1?arch=amd64&distro=debian-12.15&upstream=gcc-12",
+     "type": "library",
+     "version": "12.2.0-14+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "gpgv",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/gpgv@2.2.40-1.1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=gnupg2",
+     "type": "library",
+     "version": "2.2.40-1.1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "grep",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/grep@3.8-5?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "3.8-5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "gzip",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/gzip@1.12-1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.12-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "hostname",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/hostname@3.23%2Bnmu1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "3.23+nmu1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "init-system-helpers",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/init-system-helpers@1.65.2%2Bdeb12u1?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "1.65.2+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libacl1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libacl1@2.3.1-3?arch=amd64&distro=debian-12.15&upstream=acl",
+     "type": "library",
+     "version": "2.3.1-3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libapt-pkg6.0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libapt-pkg6.0@2.6.1?arch=amd64&distro=debian-12.15&upstream=apt",
+     "type": "library",
+     "version": "2.6.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libattr1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libattr1@1%3A2.5.1-4?arch=amd64&distro=debian-12.15&upstream=attr",
+     "type": "library",
+     "version": "1:2.5.1-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libaudit-common",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libaudit-common@1%3A3.0.9-1?arch=all&distro=debian-12.15&upstream=audit",
+     "type": "library",
+     "version": "1:3.0.9-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libaudit1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libaudit1@1%3A3.0.9-1?arch=amd64&distro=debian-12.15&upstream=audit",
+     "type": "library",
+     "version": "1:3.0.9-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libblkid1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libblkid1@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libbz2-1.0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libbz2-1.0@1.0.8-5%2Bb1?arch=amd64&distro=debian-12.15&upstream=bzip2%401.0.8-5",
+     "type": "library",
+     "version": "1.0.8-5+b1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libc-bin",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libc-bin@2.36-9%2Bdeb12u14?arch=amd64&distro=debian-12.15&upstream=glibc",
+     "type": "library",
+     "version": "2.36-9+deb12u14"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libc6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libc6@2.36-9%2Bdeb12u14?arch=amd64&distro=debian-12.15&upstream=glibc",
+     "type": "library",
+     "version": "2.36-9+deb12u14"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libcap-ng0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libcap-ng0@0.8.3-1%2Bb3?arch=amd64&distro=debian-12.15&upstream=libcap-ng%400.8.3-1",
+     "type": "library",
+     "version": "0.8.3-1+b3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libcap2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libcap2@1%3A2.66-4%2Bdeb12u3%2Bb1?arch=amd64&distro=debian-12.15&upstream=libcap2%401%3A2.66-4%2Bdeb12u3",
+     "type": "library",
+     "version": "1:2.66-4+deb12u3+b1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libcom-err2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libcom-err2@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libcrypt1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libcrypt1@1%3A4.4.33-2?arch=amd64&distro=debian-12.15&upstream=libxcrypt",
+     "type": "library",
+     "version": "1:4.4.33-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libdb5.3",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libdb5.3@5.3.28%2Bdfsg2-1?arch=amd64&distro=debian-12.15&upstream=db5.3",
+     "type": "library",
+     "version": "5.3.28+dfsg2-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libdebconfclient0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libdebconfclient0@0.270?arch=amd64&distro=debian-12.15&upstream=cdebconf",
+     "type": "library",
+     "version": "0.270"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libext2fs2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libext2fs2@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libffi8",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libffi8@3.4.4-1?arch=amd64&distro=debian-12.15&upstream=libffi",
+     "type": "library",
+     "version": "3.4.4-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgcc-s1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgcc-s1@12.2.0-14%2Bdeb12u1?arch=amd64&distro=debian-12.15&upstream=gcc-12",
+     "type": "library",
+     "version": "12.2.0-14+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgcrypt20",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgcrypt20@1.10.1-3%2Bdeb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.10.1-3+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgmp10",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgmp10@2%3A6.2.1%2Bdfsg1-1.1?arch=amd64&distro=debian-12.15&upstream=gmp",
+     "type": "library",
+     "version": "2:6.2.1+dfsg1-1.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgnutls30",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgnutls30@3.7.9-2%2Bdeb12u7?arch=amd64&distro=debian-12.15&upstream=gnutls28",
+     "type": "library",
+     "version": "3.7.9-2+deb12u7"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgpg-error0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgpg-error0@1.46-1?arch=amd64&distro=debian-12.15&upstream=libgpg-error",
+     "type": "library",
+     "version": "1.46-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libhogweed6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libhogweed6@3.8.1-2?arch=amd64&distro=debian-12.15&upstream=nettle",
+     "type": "library",
+     "version": "3.8.1-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libidn2-0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libidn2-0@2.3.3-1%2Bb1?arch=amd64&distro=debian-12.15&upstream=libidn2%402.3.3-1",
+     "type": "library",
+     "version": "2.3.3-1+b1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "liblz4-1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/liblz4-1@1.9.4-1?arch=amd64&distro=debian-12.15&upstream=lz4",
+     "type": "library",
+     "version": "1.9.4-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "liblzma5",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/liblzma5@5.4.1-1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=xz-utils",
+     "type": "library",
+     "version": "5.4.1-1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libmd0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libmd0@1.0.4-2?arch=amd64&distro=debian-12.15&upstream=libmd",
+     "type": "library",
+     "version": "1.0.4-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libmount1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libmount1@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libnettle8",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libnettle8@3.8.1-2?arch=amd64&distro=debian-12.15&upstream=nettle",
+     "type": "library",
+     "version": "3.8.1-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libp11-kit0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libp11-kit0@0.24.1-2?arch=amd64&distro=debian-12.15&upstream=p11-kit",
+     "type": "library",
+     "version": "0.24.1-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpam-modules",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpam-modules@1.5.2-6%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=pam",
+     "type": "library",
+     "version": "1.5.2-6+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpam-modules-bin",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpam-modules-bin@1.5.2-6%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=pam",
+     "type": "library",
+     "version": "1.5.2-6+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpam-runtime",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpam-runtime@1.5.2-6%2Bdeb12u2?arch=all&distro=debian-12.15&upstream=pam",
+     "type": "library",
+     "version": "1.5.2-6+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpam0g",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpam0g@1.5.2-6%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=pam",
+     "type": "library",
+     "version": "1.5.2-6+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpcre2-8-0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpcre2-8-0@10.42-1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=pcre2",
+     "type": "library",
+     "version": "10.42-1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libseccomp2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libseccomp2@2.5.4-1%2Bdeb12u1?arch=amd64&distro=debian-12.15&upstream=libseccomp",
+     "type": "library",
+     "version": "2.5.4-1+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libselinux1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libselinux1@3.4-1%2Bb6?arch=amd64&distro=debian-12.15&upstream=libselinux%403.4-1",
+     "type": "library",
+     "version": "3.4-1+b6"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsemanage-common",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsemanage-common@3.4-1?arch=all&distro=debian-12.15&upstream=libsemanage",
+     "type": "library",
+     "version": "3.4-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsemanage2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsemanage2@3.4-1%2Bb5?arch=amd64&distro=debian-12.15&upstream=libsemanage%403.4-1",
+     "type": "library",
+     "version": "3.4-1+b5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsepol2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsepol2@3.4-2.1?arch=amd64&distro=debian-12.15&upstream=libsepol",
+     "type": "library",
+     "version": "3.4-2.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsmartcols1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsmartcols1@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libss2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libss2@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libstdc++6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libstdc%2B%2B6@12.2.0-14%2Bdeb12u1?arch=amd64&distro=debian-12.15&upstream=gcc-12",
+     "type": "library",
+     "version": "12.2.0-14+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsystemd0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsystemd0@252.39-1~deb12u2?arch=amd64&distro=debian-12.15&upstream=systemd",
+     "type": "library",
+     "version": "252.39-1~deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libtasn1-6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libtasn1-6@4.19.0-2%2Bdeb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "4.19.0-2+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libtinfo6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libtinfo6@6.4-4?arch=amd64&distro=debian-12.15&upstream=ncurses",
+     "type": "library",
+     "version": "6.4-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libudev1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libudev1@252.39-1~deb12u2?arch=amd64&distro=debian-12.15&upstream=systemd",
+     "type": "library",
+     "version": "252.39-1~deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libunistring2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libunistring2@1.0-2?arch=amd64&distro=debian-12.15&upstream=libunistring",
+     "type": "library",
+     "version": "1.0-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libuuid1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libuuid1@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libxxhash0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libxxhash0@0.8.1-1?arch=amd64&distro=debian-12.15&upstream=xxhash",
+     "type": "library",
+     "version": "0.8.1-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libzstd1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libzstd1@1.5.4%2Bdfsg2-5?arch=amd64&distro=debian-12.15&upstream=libzstd",
+     "type": "library",
+     "version": "1.5.4+dfsg2-5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "login",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/login@1%3A4.13%2Bdfsg1-1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=shadow",
+     "type": "library",
+     "version": "1:4.13+dfsg1-1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "logsave",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/logsave@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "mawk",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/mawk@1.3.4.20200120-3.1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.3.4.20200120-3.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "mount",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/mount@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "ncurses-base",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/ncurses-base@6.4-4?arch=all&distro=debian-12.15&upstream=ncurses",
+     "type": "library",
+     "version": "6.4-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "ncurses-bin",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/ncurses-bin@6.4-4?arch=amd64&distro=debian-12.15&upstream=ncurses",
+     "type": "library",
+     "version": "6.4-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "passwd",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/passwd@1%3A4.13%2Bdfsg1-1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=shadow",
+     "type": "library",
+     "version": "1:4.13+dfsg1-1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "perl-base",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/perl-base@5.36.0-7%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=perl",
+     "type": "library",
+     "version": "5.36.0-7+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "sed",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/sed@4.9-1%2Bdeb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "4.9-1+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "sysvinit-utils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/sysvinit-utils@3.06-4?arch=amd64&distro=debian-12.15&upstream=sysvinit",
+     "type": "library",
+     "version": "3.06-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "tar",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/tar@1.34%2Bdfsg-1.2%2Bdeb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.34+dfsg-1.2+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "tzdata",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/tzdata@2026c-0%2Bdeb12u1?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "2026c-0+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "usr-is-merged",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/usr-is-merged@37~deb12u1?arch=all&distro=debian-12.15&upstream=usrmerge",
+     "type": "library",
+     "version": "37~deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "util-linux",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/util-linux@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "util-linux-extra",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/util-linux-extra@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "zlib1g",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/zlib1g@1%3A1.2.13.dfsg-1?arch=amd64&distro=debian-12.15&upstream=zlib",
+     "type": "library",
+     "version": "1:1.2.13.dfsg-1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@gar/promise-retry",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@gar/promise-retry/package.json",
+     "purl": "pkg:npm/%40gar/promise-retry@1.0.3",
+     "type": "library",
+     "version": "1.0.3"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@isaacs/fs-minipass",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@isaacs/fs-minipass/package.json",
+     "purl": "pkg:npm/%40isaacs/fs-minipass@4.0.1",
+     "type": "library",
+     "version": "4.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@isaacs/string-locale-compare",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@isaacs/string-locale-compare/package.json",
+     "purl": "pkg:npm/%40isaacs/string-locale-compare@1.1.0",
+     "type": "library",
+     "version": "1.1.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/agent",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/agent/package.json",
+     "purl": "pkg:npm/%40npmcli/agent@4.0.2",
+     "type": "library",
+     "version": "4.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/arborist",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/arborist/package.json",
+     "purl": "pkg:npm/%40npmcli/arborist@9.9.1",
+     "type": "library",
+     "version": "9.9.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/config",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/config/package.json",
+     "purl": "pkg:npm/%40npmcli/config@10.12.0",
+     "type": "library",
+     "version": "10.12.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/fs",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/fs/package.json",
+     "purl": "pkg:npm/%40npmcli/fs@5.0.0",
+     "type": "library",
+     "version": "5.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/git",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/git/package.json",
+     "purl": "pkg:npm/%40npmcli/git@7.0.2",
+     "type": "library",
+     "version": "7.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/installed-package-contents",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/installed-package-contents/package.json",
+     "purl": "pkg:npm/%40npmcli/installed-package-contents@4.0.0",
+     "type": "library",
+     "version": "4.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/map-workspaces",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/map-workspaces/package.json",
+     "purl": "pkg:npm/%40npmcli/map-workspaces@5.0.3",
+     "type": "library",
+     "version": "5.0.3"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/metavuln-calculator",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/metavuln-calculator/package.json",
+     "purl": "pkg:npm/%40npmcli/metavuln-calculator@9.0.3",
+     "type": "library",
+     "version": "9.0.3"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/name-from-folder",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/name-from-folder/package.json",
+     "purl": "pkg:npm/%40npmcli/name-from-folder@4.0.0",
+     "type": "library",
+     "version": "4.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/node-gyp",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/node-gyp/package.json",
+     "purl": "pkg:npm/%40npmcli/node-gyp@5.0.0",
+     "type": "library",
+     "version": "5.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/package-json",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/package-json/package.json",
+     "purl": "pkg:npm/%40npmcli/package-json@7.0.5",
+     "type": "library",
+     "version": "7.0.5"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/promise-spawn",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/promise-spawn/package.json",
+     "purl": "pkg:npm/%40npmcli/promise-spawn@9.0.1",
+     "type": "library",
+     "version": "9.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/query",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/query/package.json",
+     "purl": "pkg:npm/%40npmcli/query@5.0.0",
+     "type": "library",
+     "version": "5.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/redact",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/redact/package.json",
+     "purl": "pkg:npm/%40npmcli/redact@4.0.0",
+     "type": "library",
+     "version": "4.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@npmcli/run-script",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@npmcli/run-script/package.json",
+     "purl": "pkg:npm/%40npmcli/run-script@10.0.4",
+     "type": "library",
+     "version": "10.0.4"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@sigstore/bundle",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@sigstore/bundle/package.json",
+     "purl": "pkg:npm/%40sigstore/bundle@4.0.0",
+     "type": "library",
+     "version": "4.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@sigstore/core",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@sigstore/core/package.json",
+     "purl": "pkg:npm/%40sigstore/core@3.2.1",
+     "type": "library",
+     "version": "3.2.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@sigstore/protobuf-specs",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@sigstore/protobuf-specs/package.json",
+     "purl": "pkg:npm/%40sigstore/protobuf-specs@0.5.1",
+     "type": "library",
+     "version": "0.5.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@sigstore/sign",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@sigstore/sign/package.json",
+     "purl": "pkg:npm/%40sigstore/sign@4.1.1",
+     "type": "library",
+     "version": "4.1.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@sigstore/tuf",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@sigstore/tuf/package.json",
+     "purl": "pkg:npm/%40sigstore/tuf@4.0.2",
+     "type": "library",
+     "version": "4.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@sigstore/verify",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@sigstore/verify/package.json",
+     "purl": "pkg:npm/%40sigstore/verify@3.1.1",
+     "type": "library",
+     "version": "3.1.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@tufjs/canonical-json",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@tufjs/canonical-json/package.json",
+     "purl": "pkg:npm/%40tufjs/canonical-json@2.0.0",
+     "type": "library",
+     "version": "2.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "@tufjs/models",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/@tufjs/models/package.json",
+     "purl": "pkg:npm/%40tufjs/models@4.1.0",
+     "type": "library",
+     "version": "4.1.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "abbrev",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/abbrev/package.json",
+     "purl": "pkg:npm/abbrev@4.0.0",
+     "type": "library",
+     "version": "4.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "agent-base",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/agent-base/package.json",
+     "purl": "pkg:npm/agent-base@7.1.4",
+     "type": "library",
+     "version": "7.1.4"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "aproba",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/aproba/package.json",
+     "purl": "pkg:npm/aproba@2.1.0",
+     "type": "library",
+     "version": "2.1.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "archy",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/archy/package.json",
+     "purl": "pkg:npm/archy@1.0.0",
+     "type": "library",
+     "version": "1.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "balanced-match",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/balanced-match/package.json",
+     "purl": "pkg:npm/balanced-match@4.0.4",
+     "type": "library",
+     "version": "4.0.4"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "bin-links",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/bin-links/package.json",
+     "purl": "pkg:npm/bin-links@6.0.2",
+     "type": "library",
+     "version": "6.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "binary-extensions",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/binary-extensions/package.json",
+     "purl": "pkg:npm/binary-extensions@3.1.0",
+     "type": "library",
+     "version": "3.1.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "brace-expansion",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/brace-expansion/package.json",
+     "purl": "pkg:npm/brace-expansion@5.0.9",
+     "type": "library",
+     "version": "5.0.9"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "cacache",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/cacache/package.json",
+     "purl": "pkg:npm/cacache@20.0.4",
+     "type": "library",
+     "version": "20.0.4"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "chalk",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/chalk/package.json",
+     "purl": "pkg:npm/chalk@5.6.2",
+     "type": "library",
+     "version": "5.6.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "chownr",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/chownr/package.json",
+     "purl": "pkg:npm/chownr@3.0.0",
+     "type": "library",
+     "version": "3.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "ci-info",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/ci-info/package.json",
+     "purl": "pkg:npm/ci-info@4.4.0",
+     "type": "library",
+     "version": "4.4.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "cidr-regex",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/cidr-regex/package.json",
+     "purl": "pkg:npm/cidr-regex@5.0.5",
+     "type": "library",
+     "version": "5.0.5"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "cmd-shim",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/cmd-shim/package.json",
+     "purl": "pkg:npm/cmd-shim@8.0.0",
+     "type": "library",
+     "version": "8.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "common-ancestor-path",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/common-ancestor-path/package.json",
+     "purl": "pkg:npm/common-ancestor-path@2.0.0",
+     "type": "library",
+     "version": "2.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "corepack",
+     "path": "/usr/local/lib/node_modules/corepack/package.json",
+     "purl": "pkg:npm/corepack@0.36.0",
+     "type": "library",
+     "version": "0.36.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "cssesc",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/cssesc/package.json",
+     "purl": "pkg:npm/cssesc@3.0.0",
+     "type": "library",
+     "version": "3.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "debug",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/debug/package.json",
+     "purl": "pkg:npm/debug@4.4.3",
+     "type": "library",
+     "version": "4.4.3"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "diff",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/diff/package.json",
+     "purl": "pkg:npm/diff@8.0.4",
+     "type": "library",
+     "version": "8.0.4"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "env-paths",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/env-paths/package.json",
+     "purl": "pkg:npm/env-paths@2.2.1",
+     "type": "library",
+     "version": "2.2.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "exponential-backoff",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/exponential-backoff/package.json",
+     "purl": "pkg:npm/exponential-backoff@3.1.3",
+     "type": "library",
+     "version": "3.1.3"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "fastest-levenshtein",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/fastest-levenshtein/package.json",
+     "purl": "pkg:npm/fastest-levenshtein@1.0.16",
+     "type": "library",
+     "version": "1.0.16"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "fdir",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/tinyglobby/node_modules/fdir/package.json",
+     "purl": "pkg:npm/fdir@6.5.0",
+     "type": "library",
+     "version": "6.5.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "fs-minipass",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/fs-minipass/package.json",
+     "purl": "pkg:npm/fs-minipass@3.0.3",
+     "type": "library",
+     "version": "3.0.3"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "glob",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/glob/package.json",
+     "purl": "pkg:npm/glob@13.0.6",
+     "type": "library",
+     "version": "13.0.6"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "graceful-fs",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/graceful-fs/package.json",
+     "purl": "pkg:npm/graceful-fs@4.2.11",
+     "type": "library",
+     "version": "4.2.11"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "hosted-git-info",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/hosted-git-info/package.json",
+     "purl": "pkg:npm/hosted-git-info@9.0.3",
+     "type": "library",
+     "version": "9.0.3"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "http-cache-semantics",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/http-cache-semantics/package.json",
+     "purl": "pkg:npm/http-cache-semantics@4.2.0",
+     "type": "library",
+     "version": "4.2.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "http-proxy-agent",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/http-proxy-agent/package.json",
+     "purl": "pkg:npm/http-proxy-agent@7.0.2",
+     "type": "library",
+     "version": "7.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "https-proxy-agent",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/https-proxy-agent/package.json",
+     "purl": "pkg:npm/https-proxy-agent@7.0.6",
+     "type": "library",
+     "version": "7.0.6"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "iconv-lite",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/iconv-lite/package.json",
+     "purl": "pkg:npm/iconv-lite@0.7.2",
+     "type": "library",
+     "version": "0.7.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "ignore-walk",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/ignore-walk/package.json",
+     "purl": "pkg:npm/ignore-walk@8.0.0",
+     "type": "library",
+     "version": "8.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "ini",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/ini/package.json",
+     "purl": "pkg:npm/ini@6.0.0",
+     "type": "library",
+     "version": "6.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "init-package-json",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/init-package-json/package.json",
+     "purl": "pkg:npm/init-package-json@8.2.5",
+     "type": "library",
+     "version": "8.2.5"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "ip-address",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/ip-address/package.json",
+     "purl": "pkg:npm/ip-address@10.5.0",
+     "type": "library",
+     "version": "10.5.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "is-cidr",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/is-cidr/package.json",
+     "purl": "pkg:npm/is-cidr@6.0.4",
+     "type": "library",
+     "version": "6.0.4"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "isexe",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/isexe/package.json",
+     "purl": "pkg:npm/isexe@4.0.0",
+     "type": "library",
+     "version": "4.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "json-parse-even-better-errors",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/json-parse-even-better-errors/package.json",
+     "purl": "pkg:npm/json-parse-even-better-errors@5.0.0",
+     "type": "library",
+     "version": "5.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "json-stringify-nice",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/json-stringify-nice/package.json",
+     "purl": "pkg:npm/json-stringify-nice@1.1.4",
+     "type": "library",
+     "version": "1.1.4"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "jsonparse",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/jsonparse/package.json",
+     "purl": "pkg:npm/jsonparse@1.3.1",
+     "type": "library",
+     "version": "1.3.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "just-diff",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/just-diff/package.json",
+     "purl": "pkg:npm/just-diff@6.0.2",
+     "type": "library",
+     "version": "6.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "just-diff-apply",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/just-diff-apply/package.json",
+     "purl": "pkg:npm/just-diff-apply@5.5.0",
+     "type": "library",
+     "version": "5.5.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "libnpmaccess",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/libnpmaccess/package.json",
+     "purl": "pkg:npm/libnpmaccess@10.0.3",
+     "type": "library",
+     "version": "10.0.3"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "libnpmdiff",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/libnpmdiff/package.json",
+     "purl": "pkg:npm/libnpmdiff@8.1.12",
+     "type": "library",
+     "version": "8.1.12"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "libnpmexec",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/libnpmexec/package.json",
+     "purl": "pkg:npm/libnpmexec@10.3.2",
+     "type": "library",
+     "version": "10.3.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "libnpmfund",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/libnpmfund/package.json",
+     "purl": "pkg:npm/libnpmfund@7.0.26",
+     "type": "library",
+     "version": "7.0.26"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "libnpmorg",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/libnpmorg/package.json",
+     "purl": "pkg:npm/libnpmorg@8.0.1",
+     "type": "library",
+     "version": "8.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "libnpmpack",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/libnpmpack/package.json",
+     "purl": "pkg:npm/libnpmpack@9.1.13",
+     "type": "library",
+     "version": "9.1.13"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "libnpmpublish",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/libnpmpublish/package.json",
+     "purl": "pkg:npm/libnpmpublish@11.2.0",
+     "type": "library",
+     "version": "11.2.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "libnpmsearch",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/libnpmsearch/package.json",
+     "purl": "pkg:npm/libnpmsearch@9.0.1",
+     "type": "library",
+     "version": "9.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "libnpmteam",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/libnpmteam/package.json",
+     "purl": "pkg:npm/libnpmteam@8.0.2",
+     "type": "library",
+     "version": "8.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "libnpmversion",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/libnpmversion/package.json",
+     "purl": "pkg:npm/libnpmversion@8.0.4",
+     "type": "library",
+     "version": "8.0.4"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "lru-cache",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/lru-cache/package.json",
+     "purl": "pkg:npm/lru-cache@11.5.1",
+     "type": "library",
+     "version": "11.5.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "make-fetch-happen",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/make-fetch-happen/package.json",
+     "purl": "pkg:npm/make-fetch-happen@15.0.6",
+     "type": "library",
+     "version": "15.0.6"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "minimatch",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/minimatch/package.json",
+     "purl": "pkg:npm/minimatch@10.2.5",
+     "type": "library",
+     "version": "10.2.5"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "minipass",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/minipass-pipeline/node_modules/minipass/package.json",
+     "purl": "pkg:npm/minipass@3.3.6",
+     "type": "library",
+     "version": "3.3.6"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "minipass",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/minipass/package.json",
+     "purl": "pkg:npm/minipass@7.1.3",
+     "type": "library",
+     "version": "7.1.3"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "minipass-collect",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/minipass-collect/package.json",
+     "purl": "pkg:npm/minipass-collect@2.0.1",
+     "type": "library",
+     "version": "2.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "minipass-fetch",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/minipass-fetch/package.json",
+     "purl": "pkg:npm/minipass-fetch@5.0.2",
+     "type": "library",
+     "version": "5.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "minipass-flush",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/minipass-flush/package.json",
+     "purl": "pkg:npm/minipass-flush@1.0.6",
+     "type": "library",
+     "version": "1.0.6"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "minipass-pipeline",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/minipass-pipeline/package.json",
+     "purl": "pkg:npm/minipass-pipeline@1.2.4",
+     "type": "library",
+     "version": "1.2.4"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "minipass-sized",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/minipass-sized/package.json",
+     "purl": "pkg:npm/minipass-sized@2.0.0",
+     "type": "library",
+     "version": "2.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "minizlib",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/minizlib/package.json",
+     "purl": "pkg:npm/minizlib@3.1.0",
+     "type": "library",
+     "version": "3.1.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "ms",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/ms/package.json",
+     "purl": "pkg:npm/ms@2.1.3",
+     "type": "library",
+     "version": "2.1.3"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "mute-stream",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/mute-stream/package.json",
+     "purl": "pkg:npm/mute-stream@3.0.0",
+     "type": "library",
+     "version": "3.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "negotiator",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/negotiator/package.json",
+     "purl": "pkg:npm/negotiator@1.0.0",
+     "type": "library",
+     "version": "1.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "node",
+     "path": "/usr/local/bin/node",
+     "purl": "pkg:generic/node@24.22.0",
+     "type": "application",
+     "version": "24.22.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "node-gyp",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/node-gyp/package.json",
+     "purl": "pkg:npm/node-gyp@12.4.0",
+     "type": "library",
+     "version": "12.4.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "nopt",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/nopt/package.json",
+     "purl": "pkg:npm/nopt@9.0.0",
+     "type": "library",
+     "version": "9.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "npm",
+     "path": "/usr/local/lib/node_modules/npm/package.json",
+     "purl": "pkg:npm/npm@11.19.1",
+     "type": "library",
+     "version": "11.19.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "npm-audit-report",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/npm-audit-report/package.json",
+     "purl": "pkg:npm/npm-audit-report@7.0.0",
+     "type": "library",
+     "version": "7.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "npm-bundled",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/npm-bundled/package.json",
+     "purl": "pkg:npm/npm-bundled@5.0.0",
+     "type": "library",
+     "version": "5.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "npm-install-checks",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/npm-install-checks/package.json",
+     "purl": "pkg:npm/npm-install-checks@8.0.0",
+     "type": "library",
+     "version": "8.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "npm-normalize-package-bin",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/npm-normalize-package-bin/package.json",
+     "purl": "pkg:npm/npm-normalize-package-bin@5.0.0",
+     "type": "library",
+     "version": "5.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "npm-package-arg",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/npm-package-arg/package.json",
+     "purl": "pkg:npm/npm-package-arg@13.0.2",
+     "type": "library",
+     "version": "13.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "npm-packlist",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/npm-packlist/package.json",
+     "purl": "pkg:npm/npm-packlist@10.0.4",
+     "type": "library",
+     "version": "10.0.4"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "npm-pick-manifest",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/npm-pick-manifest/package.json",
+     "purl": "pkg:npm/npm-pick-manifest@11.0.3",
+     "type": "library",
+     "version": "11.0.3"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "npm-profile",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/npm-profile/package.json",
+     "purl": "pkg:npm/npm-profile@12.0.2",
+     "type": "library",
+     "version": "12.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "npm-registry-fetch",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/npm-registry-fetch/package.json",
+     "purl": "pkg:npm/npm-registry-fetch@19.1.1",
+     "type": "library",
+     "version": "19.1.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "npm-user-validate",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/npm-user-validate/package.json",
+     "purl": "pkg:npm/npm-user-validate@4.0.0",
+     "type": "library",
+     "version": "4.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "p-map",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/p-map/package.json",
+     "purl": "pkg:npm/p-map@7.0.4",
+     "type": "library",
+     "version": "7.0.4"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "pacote",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/pacote/package.json",
+     "purl": "pkg:npm/pacote@21.5.1",
+     "type": "library",
+     "version": "21.5.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "parse-conflict-json",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/parse-conflict-json/package.json",
+     "purl": "pkg:npm/parse-conflict-json@5.0.1",
+     "type": "library",
+     "version": "5.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "path-scurry",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/path-scurry/package.json",
+     "purl": "pkg:npm/path-scurry@2.0.2",
+     "type": "library",
+     "version": "2.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "picomatch",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/tinyglobby/node_modules/picomatch/package.json",
+     "purl": "pkg:npm/picomatch@4.0.4",
+     "type": "library",
+     "version": "4.0.4"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "postcss-selector-parser",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/postcss-selector-parser/package.json",
+     "purl": "pkg:npm/postcss-selector-parser@7.1.4",
+     "type": "library",
+     "version": "7.1.4"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "proc-log",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/proc-log/package.json",
+     "purl": "pkg:npm/proc-log@6.1.0",
+     "type": "library",
+     "version": "6.1.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "proggy",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/proggy/package.json",
+     "purl": "pkg:npm/proggy@4.0.0",
+     "type": "library",
+     "version": "4.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "promise-all-reject-late",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/promise-all-reject-late/package.json",
+     "purl": "pkg:npm/promise-all-reject-late@1.0.1",
+     "type": "library",
+     "version": "1.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "promise-call-limit",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/promise-call-limit/package.json",
+     "purl": "pkg:npm/promise-call-limit@3.0.2",
+     "type": "library",
+     "version": "3.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "promzard",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/promzard/package.json",
+     "purl": "pkg:npm/promzard@3.0.1",
+     "type": "library",
+     "version": "3.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "qrcode-terminal",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/qrcode-terminal/package.json",
+     "purl": "pkg:npm/qrcode-terminal@0.12.0",
+     "type": "library",
+     "version": "0.12.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "read",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/read/package.json",
+     "purl": "pkg:npm/read@5.0.1",
+     "type": "library",
+     "version": "5.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "read-cmd-shim",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/read-cmd-shim/package.json",
+     "purl": "pkg:npm/read-cmd-shim@6.0.0",
+     "type": "library",
+     "version": "6.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "safer-buffer",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/safer-buffer/package.json",
+     "purl": "pkg:npm/safer-buffer@2.1.2",
+     "type": "library",
+     "version": "2.1.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "semver",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/semver/package.json",
+     "purl": "pkg:npm/semver@7.8.5",
+     "type": "library",
+     "version": "7.8.5"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "signal-exit",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/signal-exit/package.json",
+     "purl": "pkg:npm/signal-exit@4.1.0",
+     "type": "library",
+     "version": "4.1.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "sigstore",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/sigstore/package.json",
+     "purl": "pkg:npm/sigstore@4.1.1",
+     "type": "library",
+     "version": "4.1.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "smart-buffer",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/smart-buffer/package.json",
+     "purl": "pkg:npm/smart-buffer@4.2.0",
+     "type": "library",
+     "version": "4.2.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "socks",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/socks/package.json",
+     "purl": "pkg:npm/socks@2.8.9",
+     "type": "library",
+     "version": "2.8.9"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "socks-proxy-agent",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/socks-proxy-agent/package.json",
+     "purl": "pkg:npm/socks-proxy-agent@8.0.5",
+     "type": "library",
+     "version": "8.0.5"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "spdx-exceptions",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/spdx-exceptions/package.json",
+     "purl": "pkg:npm/spdx-exceptions@2.5.0",
+     "type": "library",
+     "version": "2.5.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "spdx-expression-parse",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/spdx-expression-parse/package.json",
+     "purl": "pkg:npm/spdx-expression-parse@4.0.0",
+     "type": "library",
+     "version": "4.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "spdx-license-ids",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/spdx-license-ids/package.json",
+     "purl": "pkg:npm/spdx-license-ids@3.0.23",
+     "type": "library",
+     "version": "3.0.23"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "ssri",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/ssri/package.json",
+     "purl": "pkg:npm/ssri@13.0.1",
+     "type": "library",
+     "version": "13.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "supports-color",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/supports-color/package.json",
+     "purl": "pkg:npm/supports-color@10.2.2",
+     "type": "library",
+     "version": "10.2.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "tar",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/tar/package.json",
+     "purl": "pkg:npm/tar@7.5.22",
+     "type": "library",
+     "version": "7.5.22"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "text-table",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/text-table/package.json",
+     "purl": "pkg:npm/text-table@0.2.0",
+     "type": "library",
+     "version": "0.2.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "tiny-relative-date",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/tiny-relative-date/package.json",
+     "purl": "pkg:npm/tiny-relative-date@2.0.2",
+     "type": "library",
+     "version": "2.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "tinyglobby",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/tinyglobby/package.json",
+     "purl": "pkg:npm/tinyglobby@0.2.17",
+     "type": "library",
+     "version": "0.2.17"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "treeverse",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/treeverse/package.json",
+     "purl": "pkg:npm/treeverse@3.0.0",
+     "type": "library",
+     "version": "3.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "tuf-js",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/tuf-js/package.json",
+     "purl": "pkg:npm/tuf-js@4.1.0",
+     "type": "library",
+     "version": "4.1.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "undici",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/undici/package.json",
+     "purl": "pkg:npm/undici@6.28.0",
+     "type": "library",
+     "version": "6.28.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "util-deprecate",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/util-deprecate/package.json",
+     "purl": "pkg:npm/util-deprecate@1.0.2",
+     "type": "library",
+     "version": "1.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "validate-npm-package-name",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/validate-npm-package-name/package.json",
+     "purl": "pkg:npm/validate-npm-package-name@7.0.2",
+     "type": "library",
+     "version": "7.0.2"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "walk-up-path",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/walk-up-path/package.json",
+     "purl": "pkg:npm/walk-up-path@4.0.0",
+     "type": "library",
+     "version": "4.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "which",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/which/package.json",
+     "purl": "pkg:npm/which@6.0.1",
+     "type": "library",
+     "version": "6.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "write-file-atomic",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/write-file-atomic/package.json",
+     "purl": "pkg:npm/write-file-atomic@7.0.1",
+     "type": "library",
+     "version": "7.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "yallist",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/minipass-pipeline/node_modules/yallist/package.json",
+     "purl": "pkg:npm/yallist@4.0.0",
+     "type": "library",
+     "version": "4.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "yallist",
+     "path": "/usr/local/lib/node_modules/npm/node_modules/yallist/package.json",
+     "purl": "pkg:npm/yallist@5.0.0",
+     "type": "library",
+     "version": "5.0.0"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "yarn",
+     "path": "/opt/yarn-v1.22.22/package.json",
+     "purl": "pkg:npm/yarn@1.22.22",
+     "type": "library",
+     "version": "1.22.22"
+    }
+   ],
+   "image_config_digest_per_manifest": "sha256:6af25bdfc092c08acd28715a4b3441b6002453daa417396a38de16de58014e68",
+   "lock_components": [
+    {
+     "class": "BUNDLED_INLINED",
+     "evidence": "C11 module-to-package mapping (39 modules) and exact JS bundle hash",
+     "lock_source": "frontend/package-lock.json",
+     "name": "react",
+     "purl": "pkg:npm/react@19.3.1",
+     "version": "19.3.1"
+    },
+    {
+     "class": "BUNDLED_INLINED",
+     "evidence": "C11 module-to-package mapping (39 modules) and exact JS bundle hash",
+     "lock_source": "frontend/package-lock.json",
+     "name": "react-dom",
+     "purl": "pkg:npm/react-dom@19.3.1",
+     "version": "19.3.1"
+    },
+    {
+     "class": "BUNDLED_INLINED",
+     "evidence": "C11 module-to-package mapping (39 modules) and exact JS bundle hash",
+     "lock_source": "frontend/package-lock.json",
+     "name": "scheduler",
+     "purl": "pkg:npm/scheduler@0.28.0",
+     "version": "0.28.0"
+    }
+   ],
+   "lock_sbom_git_blob_sha256": "33171450d70df7d1a7640c4d5c8b5393114554322854099164d3124bfd93db2d"
+  },
+  "simulator": {
+   "counts": {
+    "file_entries_not_components": 3291,
+    "image_BASE_OS": 106,
+    "image_BASE_RUNTIME": 2,
+    "image_BUNDLED_IN_BASE_PACKAGE": 6,
+    "image_FIRST_PARTY": 1,
+    "image_MATCHED_LOCK": 23,
+    "lock_MATCHED": 23
+   },
+   "image_cdx_sha256": "3086c5800766c5c5744f2b1867fc397ae7fd53b6fa9b4cbcdbdc5d6e312b1f22",
+   "image_components": [
+    {
+     "class": "BASE_OS",
+     "name": "adduser",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/adduser@3.134?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "3.134"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "apt",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/apt@2.6.1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "2.6.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "base-files",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/base-files@12.4%2Bdeb12u15?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "12.4+deb12u15"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "base-passwd",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/base-passwd@3.6.1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "3.6.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "bash",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/bash@5.2.15-2%2Bb13?arch=amd64&distro=debian-12.15&upstream=bash%405.2.15-2",
+     "type": "library",
+     "version": "5.2.15-2+b13"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "bsdutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/bsdutils@1%3A2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux%402.38.1-5%2Bdeb12u3",
+     "type": "library",
+     "version": "1:2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "ca-certificates",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/ca-certificates@20250419~deb12u1?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "20250419~deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "coreutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/coreutils@9.1-1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "9.1-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "dash",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/dash@0.5.12-2?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "0.5.12-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "debconf",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/debconf@1.5.82?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "1.5.82"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "debian",
+     "path": null,
+     "purl": null,
+     "type": "operating-system",
+     "version": "12.15"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "debian-archive-keyring",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/debian-archive-keyring@2023.3%2Bdeb12u2?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "2023.3+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "debianutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/debianutils@5.7-0.5~deb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "5.7-0.5~deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "diffutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/diffutils@1%3A3.8-4?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1:3.8-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "dpkg",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/dpkg@1.21.23?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.21.23"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "e2fsprogs",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/e2fsprogs@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "findutils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/findutils@4.9.0-4?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "4.9.0-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "gcc-12-base",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/gcc-12-base@12.2.0-14%2Bdeb12u1?arch=amd64&distro=debian-12.15&upstream=gcc-12",
+     "type": "library",
+     "version": "12.2.0-14+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "gpgv",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/gpgv@2.2.40-1.1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=gnupg2",
+     "type": "library",
+     "version": "2.2.40-1.1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "grep",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/grep@3.8-5?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "3.8-5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "gzip",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/gzip@1.12-1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.12-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "hostname",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/hostname@3.23%2Bnmu1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "3.23+nmu1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "init-system-helpers",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/init-system-helpers@1.65.2%2Bdeb12u1?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "1.65.2+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libacl1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libacl1@2.3.1-3?arch=amd64&distro=debian-12.15&upstream=acl",
+     "type": "library",
+     "version": "2.3.1-3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libapt-pkg6.0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libapt-pkg6.0@2.6.1?arch=amd64&distro=debian-12.15&upstream=apt",
+     "type": "library",
+     "version": "2.6.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libattr1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libattr1@1%3A2.5.1-4?arch=amd64&distro=debian-12.15&upstream=attr",
+     "type": "library",
+     "version": "1:2.5.1-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libaudit-common",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libaudit-common@1%3A3.0.9-1?arch=all&distro=debian-12.15&upstream=audit",
+     "type": "library",
+     "version": "1:3.0.9-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libaudit1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libaudit1@1%3A3.0.9-1?arch=amd64&distro=debian-12.15&upstream=audit",
+     "type": "library",
+     "version": "1:3.0.9-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libblkid1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libblkid1@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libbz2-1.0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libbz2-1.0@1.0.8-5%2Bb1?arch=amd64&distro=debian-12.15&upstream=bzip2%401.0.8-5",
+     "type": "library",
+     "version": "1.0.8-5+b1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libc-bin",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libc-bin@2.36-9%2Bdeb12u14?arch=amd64&distro=debian-12.15&upstream=glibc",
+     "type": "library",
+     "version": "2.36-9+deb12u14"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libc6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libc6@2.36-9%2Bdeb12u14?arch=amd64&distro=debian-12.15&upstream=glibc",
+     "type": "library",
+     "version": "2.36-9+deb12u14"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libcap-ng0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libcap-ng0@0.8.3-1%2Bb3?arch=amd64&distro=debian-12.15&upstream=libcap-ng%400.8.3-1",
+     "type": "library",
+     "version": "0.8.3-1+b3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libcap2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libcap2@1%3A2.66-4%2Bdeb12u3%2Bb1?arch=amd64&distro=debian-12.15&upstream=libcap2%401%3A2.66-4%2Bdeb12u3",
+     "type": "library",
+     "version": "1:2.66-4+deb12u3+b1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libcom-err2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libcom-err2@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libcrypt1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libcrypt1@1%3A4.4.33-2?arch=amd64&distro=debian-12.15&upstream=libxcrypt",
+     "type": "library",
+     "version": "1:4.4.33-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libdb5.3",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libdb5.3@5.3.28%2Bdfsg2-1?arch=amd64&distro=debian-12.15&upstream=db5.3",
+     "type": "library",
+     "version": "5.3.28+dfsg2-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libdebconfclient0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libdebconfclient0@0.270?arch=amd64&distro=debian-12.15&upstream=cdebconf",
+     "type": "library",
+     "version": "0.270"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libext2fs2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libext2fs2@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libffi8",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libffi8@3.4.4-1?arch=amd64&distro=debian-12.15&upstream=libffi",
+     "type": "library",
+     "version": "3.4.4-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgcc-s1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgcc-s1@12.2.0-14%2Bdeb12u1?arch=amd64&distro=debian-12.15&upstream=gcc-12",
+     "type": "library",
+     "version": "12.2.0-14+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgcrypt20",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgcrypt20@1.10.1-3%2Bdeb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.10.1-3+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgdbm6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgdbm6@1.23-3?arch=amd64&distro=debian-12.15&upstream=gdbm",
+     "type": "library",
+     "version": "1.23-3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgmp10",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgmp10@2%3A6.2.1%2Bdfsg1-1.1?arch=amd64&distro=debian-12.15&upstream=gmp",
+     "type": "library",
+     "version": "2:6.2.1+dfsg1-1.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgnutls30",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgnutls30@3.7.9-2%2Bdeb12u7?arch=amd64&distro=debian-12.15&upstream=gnutls28",
+     "type": "library",
+     "version": "3.7.9-2+deb12u7"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgpg-error0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgpg-error0@1.46-1?arch=amd64&distro=debian-12.15&upstream=libgpg-error",
+     "type": "library",
+     "version": "1.46-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libgssapi-krb5-2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libgssapi-krb5-2@1.20.1-2%2Bdeb12u5?arch=amd64&distro=debian-12.15&upstream=krb5",
+     "type": "library",
+     "version": "1.20.1-2+deb12u5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libhogweed6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libhogweed6@3.8.1-2?arch=amd64&distro=debian-12.15&upstream=nettle",
+     "type": "library",
+     "version": "3.8.1-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libidn2-0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libidn2-0@2.3.3-1%2Bb1?arch=amd64&distro=debian-12.15&upstream=libidn2%402.3.3-1",
+     "type": "library",
+     "version": "2.3.3-1+b1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libk5crypto3",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libk5crypto3@1.20.1-2%2Bdeb12u5?arch=amd64&distro=debian-12.15&upstream=krb5",
+     "type": "library",
+     "version": "1.20.1-2+deb12u5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libkeyutils1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libkeyutils1@1.6.3-2?arch=amd64&distro=debian-12.15&upstream=keyutils",
+     "type": "library",
+     "version": "1.6.3-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libkrb5-3",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libkrb5-3@1.20.1-2%2Bdeb12u5?arch=amd64&distro=debian-12.15&upstream=krb5",
+     "type": "library",
+     "version": "1.20.1-2+deb12u5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libkrb5support0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libkrb5support0@1.20.1-2%2Bdeb12u5?arch=amd64&distro=debian-12.15&upstream=krb5",
+     "type": "library",
+     "version": "1.20.1-2+deb12u5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "liblz4-1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/liblz4-1@1.9.4-1?arch=amd64&distro=debian-12.15&upstream=lz4",
+     "type": "library",
+     "version": "1.9.4-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "liblzma5",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/liblzma5@5.4.1-1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=xz-utils",
+     "type": "library",
+     "version": "5.4.1-1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libmd0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libmd0@1.0.4-2?arch=amd64&distro=debian-12.15&upstream=libmd",
+     "type": "library",
+     "version": "1.0.4-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libmount1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libmount1@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libncursesw6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libncursesw6@6.4-4?arch=amd64&distro=debian-12.15&upstream=ncurses",
+     "type": "library",
+     "version": "6.4-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libnettle8",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libnettle8@3.8.1-2?arch=amd64&distro=debian-12.15&upstream=nettle",
+     "type": "library",
+     "version": "3.8.1-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libnsl2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libnsl2@1.3.0-2?arch=amd64&distro=debian-12.15&upstream=libnsl",
+     "type": "library",
+     "version": "1.3.0-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libp11-kit0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libp11-kit0@0.24.1-2?arch=amd64&distro=debian-12.15&upstream=p11-kit",
+     "type": "library",
+     "version": "0.24.1-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpam-modules",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpam-modules@1.5.2-6%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=pam",
+     "type": "library",
+     "version": "1.5.2-6+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpam-modules-bin",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpam-modules-bin@1.5.2-6%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=pam",
+     "type": "library",
+     "version": "1.5.2-6+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpam-runtime",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpam-runtime@1.5.2-6%2Bdeb12u2?arch=all&distro=debian-12.15&upstream=pam",
+     "type": "library",
+     "version": "1.5.2-6+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpam0g",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpam0g@1.5.2-6%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=pam",
+     "type": "library",
+     "version": "1.5.2-6+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libpcre2-8-0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libpcre2-8-0@10.42-1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=pcre2",
+     "type": "library",
+     "version": "10.42-1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libreadline8",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libreadline8@8.2-1.3?arch=amd64&distro=debian-12.15&upstream=readline",
+     "type": "library",
+     "version": "8.2-1.3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libseccomp2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libseccomp2@2.5.4-1%2Bdeb12u1?arch=amd64&distro=debian-12.15&upstream=libseccomp",
+     "type": "library",
+     "version": "2.5.4-1+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libselinux1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libselinux1@3.4-1%2Bb6?arch=amd64&distro=debian-12.15&upstream=libselinux%403.4-1",
+     "type": "library",
+     "version": "3.4-1+b6"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsemanage-common",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsemanage-common@3.4-1?arch=all&distro=debian-12.15&upstream=libsemanage",
+     "type": "library",
+     "version": "3.4-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsemanage2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsemanage2@3.4-1%2Bb5?arch=amd64&distro=debian-12.15&upstream=libsemanage%403.4-1",
+     "type": "library",
+     "version": "3.4-1+b5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsepol2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsepol2@3.4-2.1?arch=amd64&distro=debian-12.15&upstream=libsepol",
+     "type": "library",
+     "version": "3.4-2.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsmartcols1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsmartcols1@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsqlite3-0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsqlite3-0@3.40.1-2%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=sqlite3",
+     "type": "library",
+     "version": "3.40.1-2+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libss2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libss2@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libssl3",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libssl3@3.0.22-1~deb12u1?arch=amd64&distro=debian-12.15&upstream=openssl",
+     "type": "library",
+     "version": "3.0.22-1~deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libstdc++6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libstdc%2B%2B6@12.2.0-14%2Bdeb12u1?arch=amd64&distro=debian-12.15&upstream=gcc-12",
+     "type": "library",
+     "version": "12.2.0-14+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libsystemd0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libsystemd0@252.39-1~deb12u2?arch=amd64&distro=debian-12.15&upstream=systemd",
+     "type": "library",
+     "version": "252.39-1~deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libtasn1-6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libtasn1-6@4.19.0-2%2Bdeb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "4.19.0-2+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libtinfo6",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libtinfo6@6.4-4?arch=amd64&distro=debian-12.15&upstream=ncurses",
+     "type": "library",
+     "version": "6.4-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libtirpc-common",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libtirpc-common@1.3.3%2Bds-1?arch=all&distro=debian-12.15&upstream=libtirpc",
+     "type": "library",
+     "version": "1.3.3+ds-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libtirpc3",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libtirpc3@1.3.3%2Bds-1?arch=amd64&distro=debian-12.15&upstream=libtirpc",
+     "type": "library",
+     "version": "1.3.3+ds-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libudev1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libudev1@252.39-1~deb12u2?arch=amd64&distro=debian-12.15&upstream=systemd",
+     "type": "library",
+     "version": "252.39-1~deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libunistring2",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libunistring2@1.0-2?arch=amd64&distro=debian-12.15&upstream=libunistring",
+     "type": "library",
+     "version": "1.0-2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libuuid1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libuuid1@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libxxhash0",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libxxhash0@0.8.1-1?arch=amd64&distro=debian-12.15&upstream=xxhash",
+     "type": "library",
+     "version": "0.8.1-1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "libzstd1",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/libzstd1@1.5.4%2Bdfsg2-5?arch=amd64&distro=debian-12.15&upstream=libzstd",
+     "type": "library",
+     "version": "1.5.4+dfsg2-5"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "login",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/login@1%3A4.13%2Bdfsg1-1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=shadow",
+     "type": "library",
+     "version": "1:4.13+dfsg1-1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "logsave",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/logsave@1.47.0-2%2Bb2?arch=amd64&distro=debian-12.15&upstream=e2fsprogs%401.47.0-2",
+     "type": "library",
+     "version": "1.47.0-2+b2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "mawk",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/mawk@1.3.4.20200120-3.1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.3.4.20200120-3.1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "mount",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/mount@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "ncurses-base",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/ncurses-base@6.4-4?arch=all&distro=debian-12.15&upstream=ncurses",
+     "type": "library",
+     "version": "6.4-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "ncurses-bin",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/ncurses-bin@6.4-4?arch=amd64&distro=debian-12.15&upstream=ncurses",
+     "type": "library",
+     "version": "6.4-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "netbase",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/netbase@6.4?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "6.4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "openssl",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/openssl@3.0.22-1~deb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "3.0.22-1~deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "passwd",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/passwd@1%3A4.13%2Bdfsg1-1%2Bdeb12u2?arch=amd64&distro=debian-12.15&upstream=shadow",
+     "type": "library",
+     "version": "1:4.13+dfsg1-1+deb12u2"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "perl-base",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/perl-base@5.36.0-7%2Bdeb12u4?arch=amd64&distro=debian-12.15&upstream=perl",
+     "type": "library",
+     "version": "5.36.0-7+deb12u4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "readline-common",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/readline-common@8.2-1.3?arch=all&distro=debian-12.15&upstream=readline",
+     "type": "library",
+     "version": "8.2-1.3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "sed",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/sed@4.9-1%2Bdeb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "4.9-1+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "sysvinit-utils",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/sysvinit-utils@3.06-4?arch=amd64&distro=debian-12.15&upstream=sysvinit",
+     "type": "library",
+     "version": "3.06-4"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "tar",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/tar@1.34%2Bdfsg-1.2%2Bdeb12u1?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "1.34+dfsg-1.2+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "tzdata",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/tzdata@2026c-0%2Bdeb12u1?arch=all&distro=debian-12.15",
+     "type": "library",
+     "version": "2026c-0+deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "usr-is-merged",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/usr-is-merged@37~deb12u1?arch=all&distro=debian-12.15&upstream=usrmerge",
+     "type": "library",
+     "version": "37~deb12u1"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "util-linux",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/util-linux@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "util-linux-extra",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/util-linux-extra@2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12.15&upstream=util-linux",
+     "type": "library",
+     "version": "2.38.1-5+deb12u3"
+    },
+    {
+     "class": "BASE_OS",
+     "name": "zlib1g",
+     "path": "/var/lib/dpkg/status",
+     "purl": "pkg:deb/debian/zlib1g@1%3A1.2.13.dfsg-1?arch=amd64&distro=debian-12.15&upstream=zlib",
+     "type": "library",
+     "version": "1:1.2.13.dfsg-1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "pip",
+     "path": "/usr/local/lib/python3.12/site-packages/pip-25.0.1.dist-info/METADATA",
+     "purl": "pkg:pypi/pip@25.0.1",
+     "type": "library",
+     "version": "25.0.1"
+    },
+    {
+     "class": "BASE_RUNTIME",
+     "name": "python",
+     "path": "/usr/local/bin/python3.12",
+     "purl": "pkg:generic/python@3.12.15",
+     "type": "application",
+     "version": "3.12.15"
+    },
+    {
+     "class": "BUNDLED_IN_BASE_PACKAGE",
+     "name": "Simple Launcher",
+     "path": "/usr/local/lib/python3.12/site-packages/pip/_vendor/distlib/t32.exe",
+     "purl": null,
+     "type": "application",
+     "version": "1.1.0.14"
+    },
+    {
+     "class": "BUNDLED_IN_BASE_PACKAGE",
+     "name": "Simple Launcher",
+     "path": "/usr/local/lib/python3.12/site-packages/pip/_vendor/distlib/t64-arm.exe",
+     "purl": null,
+     "type": "application",
+     "version": "1.1.0.14"
+    },
+    {
+     "class": "BUNDLED_IN_BASE_PACKAGE",
+     "name": "Simple Launcher",
+     "path": "/usr/local/lib/python3.12/site-packages/pip/_vendor/distlib/t64.exe",
+     "purl": null,
+     "type": "application",
+     "version": "1.1.0.14"
+    },
+    {
+     "class": "BUNDLED_IN_BASE_PACKAGE",
+     "name": "Simple Launcher",
+     "path": "/usr/local/lib/python3.12/site-packages/pip/_vendor/distlib/w32.exe",
+     "purl": null,
+     "type": "application",
+     "version": "1.1.0.14"
+    },
+    {
+     "class": "BUNDLED_IN_BASE_PACKAGE",
+     "name": "Simple Launcher",
+     "path": "/usr/local/lib/python3.12/site-packages/pip/_vendor/distlib/w64-arm.exe",
+     "purl": null,
+     "type": "application",
+     "version": "1.1.0.14"
+    },
+    {
+     "class": "BUNDLED_IN_BASE_PACKAGE",
+     "name": "Simple Launcher",
+     "path": "/usr/local/lib/python3.12/site-packages/pip/_vendor/distlib/w64.exe",
+     "purl": null,
+     "type": "application",
+     "version": "1.1.0.14"
+    },
+    {
+     "class": "FIRST_PARTY",
+     "name": "gpu-marketplace-simulator",
+     "path": "/app/.venv/lib/python3.12/site-packages/gpu_marketplace_simulator-0.1.0.dist-info/METADATA",
+     "purl": "pkg:pypi/gpu-marketplace-simulator@0.1.0",
+     "type": "library",
+     "version": "0.1.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "annotated-doc",
+     "path": "/app/.venv/lib/python3.12/site-packages/annotated_doc-0.0.5.dist-info/METADATA",
+     "purl": "pkg:pypi/annotated-doc@0.0.5",
+     "type": "library",
+     "version": "0.0.5"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "annotated-types",
+     "path": "/app/.venv/lib/python3.12/site-packages/annotated_types-0.8.0.dist-info/METADATA",
+     "purl": "pkg:pypi/annotated-types@0.8.0",
+     "type": "library",
+     "version": "0.8.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "anyio",
+     "path": "/app/.venv/lib/python3.12/site-packages/anyio-4.15.1.dist-info/METADATA",
+     "purl": "pkg:pypi/anyio@4.15.1",
+     "type": "library",
+     "version": "4.15.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "certifi",
+     "path": "/app/.venv/lib/python3.12/site-packages/certifi-2026.10.19.dist-info/METADATA",
+     "purl": "pkg:pypi/certifi@2026.10.19",
+     "type": "library",
+     "version": "2026.10.19"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "cffi",
+     "path": "/app/.venv/lib/python3.12/site-packages/cffi-2.1.1.dist-info/METADATA",
+     "purl": "pkg:pypi/cffi@2.1.1",
+     "type": "library",
+     "version": "2.1.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "click",
+     "path": "/app/.venv/lib/python3.12/site-packages/click-8.5.0.dist-info/METADATA",
+     "purl": "pkg:pypi/click@8.5.0",
+     "type": "library",
+     "version": "8.5.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "cryptography",
+     "path": "/app/.venv/lib/python3.12/site-packages/cryptography-50.0.2.dist-info/METADATA",
+     "purl": "pkg:pypi/cryptography@50.0.2",
+     "type": "library",
+     "version": "50.0.2"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "fastapi",
+     "path": "/app/.venv/lib/python3.12/site-packages/fastapi-0.156.4.dist-info/METADATA",
+     "purl": "pkg:pypi/fastapi@0.156.4",
+     "type": "library",
+     "version": "0.156.4"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "h11",
+     "path": "/app/.venv/lib/python3.12/site-packages/h11-0.16.0.dist-info/METADATA",
+     "purl": "pkg:pypi/h11@0.16.0",
+     "type": "library",
+     "version": "0.16.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "httpcore",
+     "path": "/app/.venv/lib/python3.12/site-packages/httpcore-1.0.9.dist-info/METADATA",
+     "purl": "pkg:pypi/httpcore@1.0.9",
+     "type": "library",
+     "version": "1.0.9"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "httpx",
+     "path": "/app/.venv/lib/python3.12/site-packages/httpx-0.28.1.dist-info/METADATA",
+     "purl": "pkg:pypi/httpx@0.28.1",
+     "type": "library",
+     "version": "0.28.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "idna",
+     "path": "/app/.venv/lib/python3.12/site-packages/idna-3.20.dist-info/METADATA",
+     "purl": "pkg:pypi/idna@3.20",
+     "type": "library",
+     "version": "3.20"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "opentelemetry-api",
+     "path": "/app/.venv/lib/python3.12/site-packages/opentelemetry_api-1.45.2.dist-info/METADATA",
+     "purl": "pkg:pypi/opentelemetry-api@1.45.2",
+     "type": "library",
+     "version": "1.45.2"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "pycparser",
+     "path": "/app/.venv/lib/python3.12/site-packages/pycparser-3.12.dist-info/METADATA",
+     "purl": "pkg:pypi/pycparser@3.12",
+     "type": "library",
+     "version": "3.12"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "pydantic",
+     "path": "/app/.venv/lib/python3.12/site-packages/pydantic-2.14.1.dist-info/METADATA",
+     "purl": "pkg:pypi/pydantic@2.14.1",
+     "type": "library",
+     "version": "2.14.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "pydantic-core",
+     "path": "/app/.venv/lib/python3.12/site-packages/pydantic_core-2.50.1.dist-info/METADATA",
+     "purl": "pkg:pypi/pydantic-core@2.50.1",
+     "type": "library",
+     "version": "2.50.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "pydantic-settings",
+     "path": "/app/.venv/lib/python3.12/site-packages/pydantic_settings-2.16.1.dist-info/METADATA",
+     "purl": "pkg:pypi/pydantic-settings@2.16.1",
+     "type": "library",
+     "version": "2.16.1"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "python-dotenv",
+     "path": "/app/.venv/lib/python3.12/site-packages/python_dotenv-1.2.4.dist-info/METADATA",
+     "purl": "pkg:pypi/python-dotenv@1.2.4",
+     "type": "library",
+     "version": "1.2.4"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "rfc8785",
+     "path": "/app/.venv/lib/python3.12/site-packages/rfc8785-0.1.4.dist-info/METADATA",
+     "purl": "pkg:pypi/rfc8785@0.1.4",
+     "type": "library",
+     "version": "0.1.4"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "starlette",
+     "path": "/app/.venv/lib/python3.12/site-packages/starlette-1.9.0.dist-info/METADATA",
+     "purl": "pkg:pypi/starlette@1.9.0",
+     "type": "library",
+     "version": "1.9.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "typing-extensions",
+     "path": "/app/.venv/lib/python3.12/site-packages/typing_extensions-4.16.0.dist-info/METADATA",
+     "purl": "pkg:pypi/typing-extensions@4.16.0",
+     "type": "library",
+     "version": "4.16.0"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "typing-inspection",
+     "path": "/app/.venv/lib/python3.12/site-packages/typing_inspection-0.4.4.dist-info/METADATA",
+     "purl": "pkg:pypi/typing-inspection@0.4.4",
+     "type": "library",
+     "version": "0.4.4"
+    },
+    {
+     "class": "MATCHED_LOCK",
+     "name": "uvicorn",
+     "path": "/app/.venv/lib/python3.12/site-packages/uvicorn-0.54.0.dist-info/METADATA",
+     "purl": "pkg:pypi/uvicorn@0.54.0",
+     "type": "library",
+     "version": "0.54.0"
+    }
+   ],
+   "image_config_digest_per_manifest": "sha256:07b0eb444b73a5c3e72096600f11940e2d1b6f76f87e3d4fc97f2ecd5ad1ce53",
+   "lock_components": [
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/annotated_doc-0.0.5.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "annotated-doc",
+     "purl": "pkg:pypi/annotated-doc@0.0.5",
+     "version": "0.0.5"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/annotated_types-0.8.0.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "annotated-types",
+     "purl": "pkg:pypi/annotated-types@0.8.0",
+     "version": "0.8.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/anyio-4.15.1.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "anyio",
+     "purl": "pkg:pypi/anyio@4.15.1",
+     "version": "4.15.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/certifi-2026.10.19.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "certifi",
+     "purl": "pkg:pypi/certifi@2026.10.19",
+     "version": "2026.10.19"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/cffi-2.1.1.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "cffi",
+     "purl": "pkg:pypi/cffi@2.1.1",
+     "version": "2.1.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/click-8.5.0.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "click",
+     "purl": "pkg:pypi/click@8.5.0",
+     "version": "8.5.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/cryptography-50.0.2.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "cryptography",
+     "purl": "pkg:pypi/cryptography@50.0.2",
+     "version": "50.0.2"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/fastapi-0.156.4.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "fastapi",
+     "purl": "pkg:pypi/fastapi@0.156.4",
+     "version": "0.156.4"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/h11-0.16.0.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "h11",
+     "purl": "pkg:pypi/h11@0.16.0",
+     "version": "0.16.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/httpcore-1.0.9.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "httpcore",
+     "purl": "pkg:pypi/httpcore@1.0.9",
+     "version": "1.0.9"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/httpx-0.28.1.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "httpx",
+     "purl": "pkg:pypi/httpx@0.28.1",
+     "version": "0.28.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/idna-3.20.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "idna",
+     "purl": "pkg:pypi/idna@3.20",
+     "version": "3.20"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/opentelemetry_api-1.45.2.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "opentelemetry-api",
+     "purl": "pkg:pypi/opentelemetry-api@1.45.2",
+     "version": "1.45.2"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/pycparser-3.12.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "pycparser",
+     "purl": "pkg:pypi/pycparser@3.12",
+     "version": "3.12"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/pydantic-2.14.1.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "pydantic",
+     "purl": "pkg:pypi/pydantic@2.14.1",
+     "version": "2.14.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/pydantic_core-2.50.1.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "pydantic-core",
+     "purl": "pkg:pypi/pydantic-core@2.50.1",
+     "version": "2.50.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/pydantic_settings-2.16.1.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "pydantic-settings",
+     "purl": "pkg:pypi/pydantic-settings@2.16.1",
+     "version": "2.16.1"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/python_dotenv-1.2.4.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "python-dotenv",
+     "purl": "pkg:pypi/python-dotenv@1.2.4",
+     "version": "1.2.4"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/rfc8785-0.1.4.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "rfc8785",
+     "purl": "pkg:pypi/rfc8785@0.1.4",
+     "version": "0.1.4"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/starlette-1.9.0.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "starlette",
+     "purl": "pkg:pypi/starlette@1.9.0",
+     "version": "1.9.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/typing_extensions-4.16.0.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "typing-extensions",
+     "purl": "pkg:pypi/typing-extensions@4.16.0",
+     "version": "4.16.0"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/typing_inspection-0.4.4.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "typing-inspection",
+     "purl": "pkg:pypi/typing-inspection@0.4.4",
+     "version": "0.4.4"
+    },
+    {
+     "class": "MATCHED",
+     "image_path": "/app/.venv/lib/python3.12/site-packages/uvicorn-0.54.0.dist-info/METADATA",
+     "lock_source": "simulator/uv.lock",
+     "name": "uvicorn",
+     "purl": "pkg:pypi/uvicorn@0.54.0",
+     "version": "0.54.0"
+    }
+   ],
+   "lock_sbom_git_blob_sha256": "b64a56465940ba8552bf0d1f4d42cb631161ba4e2047c26fd01d7dace8838561"
+  }
+ },
+ "raw_artifacts_verified_against_manifest": {
+  "backend.image.cdx.json": {
+   "bytes": 1333756,
+   "manifest_bytes": 1333756,
+   "manifest_sha256": "9cd606bd1ddbfe3a6685d4dd9574d3f6ee1243dbdf5f1d87891e07cf6d884736",
+   "ok": true,
+   "sha256": "9cd606bd1ddbfe3a6685d4dd9574d3f6ee1243dbdf5f1d87891e07cf6d884736"
+  },
+  "frontend-module-to-package-d31.json": {
+   "bytes": 7157,
+   "manifest_bytes": 7157,
+   "manifest_sha256": "5450f65a1519d05ac1cd5e023678021a55c700943c48c13690e2ac2fcca26c7a",
+   "ok": true,
+   "sha256": "5450f65a1519d05ac1cd5e023678021a55c700943c48c13690e2ac2fcca26c7a"
+  },
+  "frontend.image.cdx.json": {
+   "bytes": 1273147,
+   "manifest_bytes": 1273147,
+   "manifest_sha256": "a27bae34ecc1f83d4456596c259363912fda9ef75140d6ada3cf57929cafb9e9",
+   "ok": true,
+   "sha256": "a27bae34ecc1f83d4456596c259363912fda9ef75140d6ada3cf57929cafb9e9"
+  },
+  "simulator.image.cdx.json": {
+   "bytes": 1243306,
+   "manifest_bytes": 1243306,
+   "manifest_sha256": "3086c5800766c5c5744f2b1867fc397ae7fd53b6fa9b4cbcdbdc5d6e312b1f22",
+   "ok": true,
+   "sha256": "3086c5800766c5c5744f2b1867fc397ae7fd53b6fa9b4cbcdbdc5d6e312b1f22"
+  },
+  "trivy-vulnerability-inventory-d31.csv": {
+   "bytes": 589989,
+   "manifest_bytes": 589989,
+   "manifest_sha256": "7c99d1e02fdf5a88fc1ade43e9258e102dec301ad398d8d899827b354ed7e5fa",
+   "ok": true,
+   "sha256": "7c99d1e02fdf5a88fc1ade43e9258e102dec301ad398d8d899827b354ed7e5fa"
+  }
+ },
+ "schema": "tv3-image-reconciliation-d31-v2",
+ "scope": "component and package inventory reconciliation only; not a legal, license, exploitability, waiver or release conclusion",
+ "tools": {
+  "syft": "1.58.0",
+  "trivy": "0.77.0"
+ },
+ "vulnerability_delta": {
+  "csv": "TV3_VULNERABILITY_DELTA_D31.csv",
+  "csv_sha256": "820b2345a3f554519130a169786ae4c1d26a8ab43a925a31ef1a8de1044b6ba6",
+  "d31_raw_rows_per_image": {
+   "backend": 468,
+   "frontend": 329,
+   "simulator": 468
+  },
+  "new_pairs_d31": 136,
+  "old_records_846": 136,
+  "status_counts": {
+   "EQUIVALENT": 136
+  }
+ }
+}
