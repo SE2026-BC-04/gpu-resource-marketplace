@@ -25,22 +25,22 @@ export interface DisputesApi {
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const responseKeys = ["id", "job_id", "status", "decision", "reason", "filed_at", "resolved_at", "decision_reason"] as const;
 const safeMessages: Record<string, string> = {
-  DISPUTE_NOT_FOUND: "No visible dispute record exists for this Job.",
-  JOB_NOT_FOUND: "This Job is not available for dispute filing.",
-  DISPUTE_NOT_ELIGIBLE: "This Job is not eligible for a Dispute.",
-  DISPUTE_ALREADY_EXISTS: "A Dispute has already been filed for this Job.",
-  DISPUTE_WINDOW_CLOSED: "The Dispute filing window is closed.",
-  VALIDATION_ERROR: "Enter a valid dispute reason.",
-  PAYLOAD_TOO_LARGE: "The dispute reason is too long.",
-  INVALID_JSON: "The dispute request could not be read.",
-  UNKNOWN_FIELD: "The dispute request contains an unsupported field.",
-  DEPENDENCY_UNAVAILABLE: "The dispute service is temporarily unavailable.",
-  UNAUTHENTICATED: "Your session is no longer valid. Sign in again.",
-  UNAUTHORIZED: "Your session is no longer valid. Sign in again.",
-  FORBIDDEN: "You are not allowed to view this dispute.",
-  NETWORK_ERROR: "Could not connect to the dispute service.",
-  INVALID_RESPONSE: "The server returned invalid dispute data.",
-  INTERNAL_ERROR: "Dispute status could not be loaded. Please try again.",
+  DISPUTE_NOT_FOUND: "Không có hồ sơ tranh chấp nào hiển thị cho Job này.",
+  JOB_NOT_FOUND: "Không thể mở tranh chấp cho Job này.",
+  DISPUTE_NOT_ELIGIBLE: "Job này không đủ điều kiện mở tranh chấp.",
+  DISPUTE_ALREADY_EXISTS: "Job này đã có tranh chấp.",
+  DISPUTE_WINDOW_CLOSED: "Đã hết thời hạn mở tranh chấp.",
+  VALIDATION_ERROR: "Hãy nhập lý do tranh chấp hợp lệ.",
+  PAYLOAD_TOO_LARGE: "Lý do tranh chấp quá dài.",
+  INVALID_JSON: "Máy chủ không đọc được yêu cầu tranh chấp.",
+  UNKNOWN_FIELD: "Yêu cầu tranh chấp có trường không được hỗ trợ.",
+  DEPENDENCY_UNAVAILABLE: "Dịch vụ tranh chấp tạm thời chưa khả dụng.",
+  UNAUTHENTICATED: "Phiên đăng nhập không còn hợp lệ. Hãy đăng nhập lại.",
+  UNAUTHORIZED: "Phiên đăng nhập không còn hợp lệ. Hãy đăng nhập lại.",
+  FORBIDDEN: "Bạn không được xem tranh chấp này.",
+  NETWORK_ERROR: "Không kết nối được với dịch vụ tranh chấp.",
+  INVALID_RESPONSE: "Máy chủ trả về dữ liệu tranh chấp không hợp lệ.",
+  INTERNAL_ERROR: "Không tải được trạng thái tranh chấp. Hãy thử lại.",
 };
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -63,7 +63,7 @@ export class DisputesApiError extends Error {
     public readonly status: number,
     public readonly requestId?: string,
   ) {
-    super(safeMessages[code] ?? "Dispute status could not be loaded. Please try again.");
+    super(safeMessages[code] ?? "Không tải được trạng thái tranh chấp. Hãy thử lại.");
     this.name = "DisputesApiError";
   }
 }

@@ -1,31 +1,45 @@
 import { useEffect, useRef, useState } from "react";
 
 import type { AdminDashboardApi, AdminDashboardCounts } from "../../api/adminDashboard";
-import type { ApiReadiness, ApiReadinessComponent } from "../../api/client";
-import { PageIntro, Surface } from "../design-system/components";
-import "./admin-dashboard.css";
+import type { ApiReadiness, ApiReadinessComponent, ApiReadinessState } from "../../api/client";
+import { Notice, PageIntro, SectionHeading, StatCard, StatusPill, Surface } from "../design-system/components";
+import type { StatusTone } from "../design-system/components";
+import { formatCount } from "../design-system/format";
+import { Icon } from "../design-system/icons";
+import type { IconName } from "../design-system/icons";
+import "./dashboard.css";
 
 const metrics = [
-  ["worker_count", "Workers"],
-  ["listing_count", "GPU Listings"],
-  ["queued_jobs", "Queued Jobs"],
-  ["running_jobs", "Running Jobs"],
-  ["completed_jobs", "Completed Jobs"],
-  ["failed_jobs", "Failed Jobs"],
-  ["accepted_signed_results", "Accepted Signed Results"],
-  ["rejected_inbox_results", "Rejected Inbox Results"],
-  ["open_disputes", "Open Disputes"],
-] as const satisfies readonly [keyof AdminDashboardCounts, string][];
+  ["worker_count", "Worker", "chip"],
+  ["listing_count", "Listing", "layers"],
+  ["queued_jobs", "Job đang chờ", "clock"],
+  ["running_jobs", "Job đang chạy", "play"],
+  ["completed_jobs", "Job hoàn thành", "check"],
+  ["failed_jobs", "Job thất bại", "close"],
+  ["accepted_signed_results", "Kết quả đã ký được chấp nhận", "file"],
+  ["rejected_inbox_results", "Kết quả bị từ chối", "ban"],
+  ["open_disputes", "Tranh chấp đang mở", "scale"],
+] as const satisfies readonly [keyof AdminDashboardCounts, string, IconName][];
 
 type Result = { revision: number; counts?: AdminDashboardCounts; failed: boolean };
 type ReadinessResult = { revision: number; readiness?: ApiReadiness; failed: boolean };
 type ReadinessReader = (signal?: AbortSignal) => Promise<ApiReadiness>;
-const formatter = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
-const readinessLabels: Record<ApiReadinessComponent, string> = {
-  database: "Database",
-  auth_schema: "Authentication schema",
-  callback_cleanup: "Callback cleanup",
+const readinessLabels: Record<ApiReadinessComponent, { name: string; icon: IconName }> = {
+  database: { name: "Database", icon: "database" },
+  auth_schema: { name: "Lược đồ xác thực", icon: "shield" },
+  callback_cleanup: { name: "Dọn dẹp callback", icon: "refresh" },
 };
+const readinessStates: Record<ApiReadinessState, { label: string; tone: StatusTone }> = {
+  ok: { label: "Sẵn sàng", tone: "success" },
+  unavailable: { label: "Không khả dụng", tone: "error" },
+  unresolved: { label: "Chưa xác định", tone: "pending" },
+};
+/** No API reports these parts, so the API state must not be read as theirs. */
+const unreported: { name: string; icon: IconName }[] = [
+  { name: "Relay", icon: "activity" },
+  { name: "Indexer", icon: "layers" },
+  { name: "Storage", icon: "server" },
+];
 
 export function AdminDashboard({ api, readinessApi }: { api: AdminDashboardApi; readinessApi: ReadinessReader }) {
   const [revision, setRevision] = useState(0);
@@ -75,77 +89,73 @@ export function AdminDashboard({ api, readinessApi }: { api: AdminDashboardApi; 
   }, [readinessApi, readinessRevision]);
 
   return (
-    <div className="admin-dashboard">
+    <div className="fx-dashboard">
       <PageIntro
-        eyebrow="Administration"
-        title="Admin Dashboard"
-        description="A read-only snapshot of the approved marketplace totals."
+        crumbs={["Admin", "Tổng quan"]}
+        title="Tổng quan"
+        description="Tình trạng tổng thể của Foxism GPU Marketplace, chỉ xem."
+        actions={<button type="button" className="fx-button fx-button--primary" onClick={() => setRevision((value) => value + 1)}><Icon name="refresh" />Làm mới số liệu</button>}
       />
-      <Surface className="admin-dashboard__surface">
-        <header className="admin-dashboard__heading">
-          <div>
-            <p className="fx-eyebrow">Current snapshot</p>
-            <h2>Marketplace totals</h2>
+      {!current && <p role="status">Đang tải số liệu quản trị…</p>}
+      {current?.failed && (
+        <div className="fx-alert" role="alert">
+          <p>Số liệu tổng quan tạm thời chưa khả dụng.</p>
+          <button type="button" className="fx-button" onClick={() => setRevision((value) => value + 1)}>Thử lại</button>
+        </div>
+      )}
+      {counts && (
+        <>
+          <div className="fx-stats" role="group" aria-label="Số liệu tổng hợp của hệ thống">
+            {metrics.map(([key, label, icon]) => (
+              <StatCard testId="admin-dashboard-count" key={key} icon={icon} label={label} value={formatCount(counts[key])} />
+            ))}
           </div>
-          <button type="button" onClick={() => setRevision((value) => value + 1)}>Refresh counts</button>
-        </header>
-        {!current && <p role="status">Loading Admin dashboard…</p>}
-        {current?.failed && (
-          <div className="admin-dashboard__error" role="alert">
-            <p>Dashboard data is temporarily unavailable.</p>
-            <button type="button" onClick={() => setRevision((value) => value + 1)}>Retry</button>
-          </div>
-        )}
-        {counts && (
-          <>
-            <div className="admin-dashboard__metrics" role="group" aria-label="Admin aggregate counts">
-              {metrics.map(([key, label]) => (
-                <article className="admin-dashboard__metric" data-testid="admin-dashboard-count" key={key}>
-                  <span>{label}</span>
-                  <strong>{formatter.format(counts[key])}</strong>
-                </article>
-              ))}
-            </div>
-            <p className="admin-dashboard__note">
-              Completed and failed counts reflect retained Job rows, not lifetime totals.
-            </p>
-          </>
-        )}
-      </Surface>
-      <Surface className="admin-dashboard__surface admin-dashboard__readiness">
-        <header className="admin-dashboard__heading">
-          <div>
-            <p className="fx-eyebrow">Operational status</p>
-            <h2>API readiness</h2>
-          </div>
-          <button type="button" onClick={() => setReadinessRevision((value) => value + 1)}>
-            Refresh readiness
+          <p className="fx-hint">Số Job hoàn thành và thất bại tính trên các Job còn lưu, không phải tổng từ trước tới nay.</p>
+        </>
+      )}
+      <Surface>
+        <SectionHeading icon="server" title="Sẵn sàng hệ thống">
+          <button type="button" className="fx-button" onClick={() => setReadinessRevision((value) => value + 1)}>
+            <Icon name="refresh" />Làm mới trạng thái
           </button>
-        </header>
-        {!currentReadiness && <p role="status">Loading API readiness…</p>}
+        </SectionHeading>
+        {!currentReadiness && <p role="status">Đang tải trạng thái API…</p>}
         {currentReadiness?.failed && (
-          <div role="alert" aria-label="API readiness unavailable">
-            <p>Readiness information is temporarily unavailable.</p>
-            <button type="button" onClick={() => setReadinessRevision((value) => value + 1)}>
-              Retry readiness
+          <div className="fx-alert" role="alert" aria-label="Không đọc được trạng thái API">
+            <p>Thông tin sẵn sàng tạm thời chưa khả dụng.</p>
+            <button type="button" className="fx-button" onClick={() => setReadinessRevision((value) => value + 1)}>
+              Thử lại trạng thái
             </button>
           </div>
         )}
         {currentReadiness?.readiness && (
           <div aria-live="polite">
             <p role="status">
-              {currentReadiness.readiness.status === "ready" ? "API reports ready." : "API reports not ready."}
+              {currentReadiness.readiness.status === "ready" ? "API báo sẵn sàng." : "API báo chưa sẵn sàng."}
             </p>
-            <ul className="admin-dashboard__readiness-list">
-              {Object.entries(currentReadiness.readiness.components).map(([component, state]) => (
-                <li key={component}>
-                  {readinessLabels[component as ApiReadinessComponent]}: {state}
-                </li>
-              ))}
+            <ul className="fx-components" aria-label="Thành phần API có báo trạng thái">
+              {Object.entries(currentReadiness.readiness.components).map(([component, state]) => {
+                const { name, icon } = readinessLabels[component as ApiReadinessComponent];
+                return (
+                  <li key={component}>
+                    <Icon name={icon} />
+                    <div><strong>{name}</strong><StatusPill tone={readinessStates[state].tone} dot>{readinessStates[state].label}</StatusPill></div>
+                  </li>
+                );
+              })}
             </ul>
           </div>
         )}
+        <ul className="fx-components" aria-label="Thành phần chưa có nguồn trạng thái">
+          {unreported.map(({ name, icon }) => (
+            <li key={name}>
+              <Icon name={icon} />
+              <div><strong>{name}</strong><StatusPill dot>Chưa có nguồn dữ liệu</StatusPill></div>
+            </li>
+          ))}
+        </ul>
       </Surface>
+      <Notice>Trạng thái của API không suy ra Relay, Indexer hay Storage.</Notice>
     </div>
   );
 }

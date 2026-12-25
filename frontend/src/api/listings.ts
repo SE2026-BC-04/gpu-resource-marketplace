@@ -67,28 +67,28 @@ export interface ListingsApi {
 }
 
 const messages: Record<string, string> = {
-  UNAUTHORIZED: "Your session is invalid or expired. Sign in again.",
-  FORBIDDEN: "You do not have permission for this action.",
-  LISTING_NOT_FOUND: "Listing not found or you cannot edit it.",
-  WORKER_PROFILE_MISSING: "This account has no Worker profile. Contact an administrator.",
-  LISTING_HARDWARE_LOCKED: "GPU model and VRAM cannot change while jobs are queued or running.",
-  LISTING_CAPACITY_BELOW_ALLOCATED: "Total GPUs cannot be less than the number already allocated.",
-  LISTING_CAPACITY_BELOW_QUEUED_MAX: "Total GPUs must cover the largest queued request.",
-  VALIDATION_ERROR: "Invalid input. Check the Listing fields.",
-  PAYLOAD_TOO_LARGE: "The request is too large. Shorten it and try again.",
-  INVALID_CURSOR: "This page cursor is no longer valid. Refresh the list.",
-  INVALID_FILTER: "Invalid Listing filter.",
-  DEPENDENCY_UNAVAILABLE: "The service is temporarily unavailable. Try again later.",
-  STALE_LISTING_VERSION: "Listing changed. Refresh its funded price before editing again.",
-  LISTING_VERSION_EXHAUSTED: "This Listing cannot accept another funded price change.",
-  NETWORK_ERROR: "The server result could not be confirmed. Check the list before retrying a create action.",
+  UNAUTHORIZED: "Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Hãy đăng nhập lại.",
+  FORBIDDEN: "Bạn không có quyền thực hiện thao tác này.",
+  LISTING_NOT_FOUND: "Không tìm thấy Listing hoặc bạn không được sửa Listing này.",
+  WORKER_PROFILE_MISSING: "Tài khoản này chưa có hồ sơ Worker. Hãy liên hệ quản trị viên.",
+  LISTING_HARDWARE_LOCKED: "Không thể đổi model GPU và VRAM khi còn Job đang chờ hoặc đang chạy.",
+  LISTING_CAPACITY_BELOW_ALLOCATED: "Tổng số GPU không được nhỏ hơn số đã phân bổ.",
+  LISTING_CAPACITY_BELOW_QUEUED_MAX: "Tổng số GPU phải đủ cho yêu cầu lớn nhất đang chờ.",
+  VALIDATION_ERROR: "Dữ liệu không hợp lệ. Hãy kiểm tra các trường của Listing.",
+  PAYLOAD_TOO_LARGE: "Yêu cầu quá lớn. Hãy rút gọn rồi thử lại.",
+  INVALID_CURSOR: "Trang dữ liệu không còn hợp lệ. Hãy làm mới danh sách.",
+  INVALID_FILTER: "Bộ lọc Listing không hợp lệ.",
+  DEPENDENCY_UNAVAILABLE: "Dịch vụ tạm thời chưa sẵn sàng. Hãy thử lại sau.",
+  STALE_LISTING_VERSION: "Listing đã thay đổi. Hãy tải lại giá thanh toán trước khi chỉnh sửa.",
+  LISTING_VERSION_EXHAUSTED: "Listing này không nhận thêm thay đổi giá thanh toán.",
+  NETWORK_ERROR: "Không xác nhận được kết quả từ máy chủ. Hãy kiểm tra danh sách trước khi tạo lại.",
 };
 
 export class ListingsApiError extends Error {
   constructor(public readonly code: string, public readonly status: number, public readonly requestId?: string, creationUncertain = false) {
     super(creationUncertain
-      ? "Listing creation could not be confirmed. Once the connection and session recover, open My Listings and refresh before creating again."
-      : messages[code] ?? "Unable to process this request right now.");
+      ? "Không xác nhận được việc tạo Listing. Khi kết nối và phiên đăng nhập ổn định, hãy mở Listing của tôi và làm mới trước khi tạo lại."
+      : messages[code] ?? "Không thể xử lý yêu cầu lúc này.");
     this.name = "ListingsApiError";
   }
 }

@@ -3,6 +3,8 @@ import type { FormEvent } from "react";
 
 import { AuthApiError, isAbortError } from "../../api/auth";
 import type { SessionStore, SignedOutReason } from "../../api/session";
+import { Icon } from "../design-system/icons";
+import "./auth.css";
 
 const notices: Record<SignedOutReason, string> = {
   "signed-out": "Bạn đã đăng xuất.",
@@ -25,6 +27,7 @@ export function LoginForm({ store, reason }: Props) {
   const id = useId();
   const [loginName, setLoginName] = useState("");
   const [password, setPassword] = useState("");
+  const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const attempt = useRef<{ controller: AbortController; timedOut: boolean } | null>(null);
@@ -60,6 +63,7 @@ export function LoginForm({ store, reason }: Props) {
     } finally {
       clearTimeout(timer);
       if (attempt.current === current) attempt.current = null;
+      setVisible(false);
       setPassword(""); // do not keep the password in component state after an attempt
       setBusy(false);
     }
@@ -67,25 +71,36 @@ export function LoginForm({ store, reason }: Props) {
 
   return (
     <form className="auth-form" onSubmit={submit} noValidate aria-labelledby={`${id}-title`}>
-      <h2 id={`${id}-title`}>Đăng nhập</h2>
+      <h1 id={`${id}-title`}>Đăng nhập</h1>
       {reason && !error && <p className="auth-notice" role="status">{notices[reason]}</p>}
       <label htmlFor={`${id}-login`}>Tên đăng nhập</label>
-      <input
-        id={`${id}-login`} name="login_name" autoComplete="username" spellCheck={false} autoCapitalize="none"
-        value={loginName} onChange={(event) => setLoginName(event.target.value)} disabled={busy}
-      />
+      <div className="auth-field">
+        <Icon name="user" />
+        <input
+          id={`${id}-login`} name="login_name" autoComplete="username" spellCheck={false} autoCapitalize="none"
+          value={loginName} onChange={(event) => setLoginName(event.target.value)} disabled={busy}
+        />
+      </div>
       <label htmlFor={`${id}-password`}>Mật khẩu</label>
-      <input
-        id={`${id}-password`} name="password" type="password" autoComplete="current-password"
-        value={password} onChange={(event) => setPassword(event.target.value)} disabled={busy}
-      />
+      <div className="auth-field">
+        <Icon name="lock" />
+        <input
+          id={`${id}-password`} name="password" type={visible ? "text" : "password"} autoComplete="current-password"
+          value={password} onChange={(event) => setPassword(event.target.value)} disabled={busy}
+        />
+        <button type="button" onClick={() => setVisible((shown) => !shown)} disabled={busy}>
+          <Icon name={visible ? "eye" : "eyeOff"} />
+          <span className="fx-visually-hidden">{visible ? "Ẩn mật khẩu" : "Hiện mật khẩu"}</span>
+        </button>
+      </div>
       {error && <p className="auth-error" role="alert">{error}</p>}
       <div className="auth-actions">
-        <button type="submit" disabled={busy}>{busy ? "Đang đăng nhập…" : "Đăng nhập"}</button>
+        <button type="submit" className="fx-button fx-button--primary" disabled={busy}>{busy ? "Đang đăng nhập…" : "Đăng nhập"}</button>
         {busy && (
-          <button type="button" className="auth-secondary" onClick={() => attempt.current?.controller.abort()}>Hủy</button>
+          <button type="button" className="fx-button" onClick={() => attempt.current?.controller.abort()}>Hủy</button>
         )}
       </div>
+      <p className="auth-expiry"><Icon name="info" />Phiên đăng nhập có thời hạn; vui lòng đăng nhập lại khi hết phiên.</p>
     </form>
   );
 }

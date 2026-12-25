@@ -1,72 +1,31 @@
-.fx-landing { display: flex; min-height: 100vh; flex-direction: column; padding: 30px clamp(22px, 6vw, 88px) 22px; }
-.fx-landing-skip {
-  position: fixed; z-index: 10; top: 12px; left: 12px; padding: 12px 16px;
-  transform: translateY(-160%); border-radius: var(--fx-radius-sm); color: #160d08;
-  background: var(--fx-brand); font-weight: 700;
-}
-.fx-landing-skip:focus { transform: translateY(0); }
-.fx-landing-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
-.fx-public-navigation { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-left: auto; }
-.fx-public-link {
-  display: inline-flex; min-height: 44px; align-items: center; justify-content: center; padding: 0 13px;
-  border: 1px solid var(--fx-border); border-radius: 9px; color: var(--fx-text);
-  background: var(--fx-surface); font-size: .82rem; font-weight: 680; text-decoration: none;
-}
-.fx-public-link:hover { border-color: var(--fx-border-strong); background: var(--fx-surface-raised); }
-.fx-landing-grid:focus, .fx-public-explorer-content:focus { outline: 3px solid var(--fx-info); outline-offset: 4px; }
-.fx-public-explorer-content { width: min(100%, 1190px); flex: 1; align-self: center; padding: clamp(34px, 6vw, 72px) 0; }
-.fx-public-explorer-content .fx-page-intro { align-items: start; }
-.fx-landing .fx-brand { flex: 0 0 auto; }
-.fx-landing-grid {
-  display: grid; width: min(100%, 1190px); flex: 1; grid-template-columns: minmax(0, 1.12fr) minmax(350px, 0.72fr);
-  align-items: center; gap: clamp(50px, 9vw, 140px); margin: 10px auto; padding: 54px 0;
-}
-.fx-landing-story h1 { margin: 0; color: var(--fx-text); font-size: clamp(3.1rem, 7vw, 6.1rem); font-weight: 720; letter-spacing: -0.075em; line-height: 0.98; }
-.fx-landing-lede { max-width: 570px; margin: 27px 0 0; color: var(--fx-muted); font-size: clamp(1.02rem, 1.6vw, 1.22rem); line-height: 1.68; }
-.fx-landing-capabilities { display: grid; gap: 16px; margin-top: 42px; }
-.fx-landing-capabilities > div { display: flex; align-items: center; gap: 15px; }
-.fx-capability-icon { display: grid; width: 38px; height: 38px; place-items: center; border: 1px solid var(--fx-border); border-radius: 11px; color: var(--fx-brand); background: var(--fx-surface); font-size: 0.68rem; font-weight: 750; }
-.fx-landing-capabilities > div > span:last-child { display: grid; gap: 3px; }
-.fx-landing-capabilities strong { font-size: 0.88rem; }
-.fx-landing-capabilities small { color: var(--fx-subtle); font-size: 0.78rem; }
-.fx-login-panel { padding: clamp(25px, 4vw, 38px); border: 1px solid var(--fx-border); border-radius: 22px; background: linear-gradient(145deg, rgb(255 255 255 / 2%), transparent 60%), var(--fx-surface); box-shadow: var(--fx-shadow-panel); }
-.fx-login-panel-heading { margin-bottom: 22px; }
-.fx-login-panel-heading .fx-eyebrow { margin-bottom: 8px; }
-.fx-login-panel-heading > p:last-child { margin: 0; color: var(--fx-muted); font-size: 0.89rem; line-height: 1.55; }
-.fx-login-panel .auth-form { display: grid; gap: 11px; }
-.fx-login-panel .auth-form h2 { margin: 0 0 4px; color: var(--fx-text); font-size: 1.18rem; letter-spacing: -0.025em; }
-.fx-login-panel .auth-form label { color: var(--fx-muted); font-size: 0.8rem; font-weight: 650; }
-.fx-login-panel .auth-form input { width: 100%; min-height: 45px; padding: 0 13px; border: 1px solid var(--fx-border); border-radius: 9px; color: var(--fx-text); background: #0d1118; }
-.fx-login-panel .auth-form input:focus-visible { border-color: var(--fx-brand); outline-color: rgb(255 134 67 / 35%); }
-.fx-login-panel .auth-actions { display: grid; gap: 9px; margin-top: 9px; }
-.fx-login-panel .auth-actions button { min-height: 46px; border: 1px solid var(--fx-brand); border-radius: 9px; color: #1b100b; background: var(--fx-brand); font-size: 0.88rem; font-weight: 750; cursor: pointer; }
-.fx-login-panel .auth-actions button:hover:not(:disabled) { background: var(--fx-brand-strong); }
-.fx-login-panel .auth-actions button:disabled { cursor: wait; opacity: 0.65; }
-.fx-login-panel .auth-actions .auth-secondary { border-color: var(--fx-border); color: var(--fx-text); background: var(--fx-surface-raised); }
-.fx-login-panel .auth-notice, .fx-login-panel .auth-error { margin: 0; font-size: 0.82rem; line-height: 1.5; }
-.fx-login-panel .auth-notice { color: var(--fx-info); }
-.fx-login-panel .auth-error { color: var(--fx-error); }
-.fx-login-footnote { margin: 18px 0 0; padding-top: 16px; border-top: 1px solid rgb(105 117 136 / 20%); color: var(--fx-subtle); font-size: 0.73rem; line-height: 1.5; }
-.fx-landing-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; padding-top: 17px; border-top: 1px solid rgb(105 117 136 / 18%); color: var(--fx-subtle); font-size: 0.7rem; }
 
-@media (max-width: 900px) {
-  .fx-landing-grid { grid-template-columns: minmax(0, 1fr) minmax(300px, 0.86fr); gap: 40px; }
-  .fx-landing-story h1 { font-size: clamp(3rem, 7vw, 4.5rem); }
+.fx-landing { display: grid; gap: 24px; }
+.fx-hero {
+  display: grid; min-height: 330px; align-content: center; gap: 16px; padding-right: min(44%, 540px);
+  background: linear-gradient(90deg, var(--fx-canvas) 45%, transparent 72%), url("../assets/gpu-hero.webp") right center / auto 100% no-repeat;
 }
-@media (max-width: 720px) {
-  .fx-landing { padding: 18px 18px 16px; }
-  .fx-landing-grid { grid-template-columns: 1fr; gap: 34px; margin: 0 auto; padding: 48px 0 32px; }
-  .fx-landing-story h1 { font-size: clamp(3rem, 14vw, 5rem); }
-  .fx-landing-capabilities { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 11px; margin-top: 28px; }
-  .fx-landing-capabilities > div { align-items: start; flex-direction: column; gap: 8px; }
-  .fx-capability-icon { width: 33px; height: 33px; }
+.fx-hero h1 { margin: 0; font-size: clamp(2rem, 4vw, 3.1rem); font-weight: 750; letter-spacing: -.02em; line-height: 1.2; }
+.fx-hero > p { margin: 0; color: var(--fx-muted); font-size: 1.08rem; line-height: 1.55; }
+.fx-hero > .fx-hint { font-size: .86rem; }
+.fx-hero > .fx-hint .fx-icon { vertical-align: -.25em; }
+.fx-hero-actions { display: flex; flex-wrap: wrap; gap: 14px; }
+.fx-hero-actions .fx-action-link { min-width: 210px; min-height: 52px; font-size: 1.08rem; }
+.fx-landing h2 { margin: 0; font-size: 1.35rem; }
+.fx-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px; margin: 14px 0 0; padding: 0; list-style: none; }
+.fx-steps li { display: flex; gap: 16px; padding: 18px; border: 1px solid var(--fx-border); border-radius: var(--fx-radius-md); background: var(--fx-surface); }
+.fx-steps .fx-stat-icon { width: 56px; height: 56px; flex-basis: 56px; font-size: 1.5rem; }
+.fx-steps h3 { margin: 0 0 6px; font-size: 1.1rem; }
+.fx-steps p { margin: 0; color: var(--fx-muted); font-size: .9rem; line-height: 1.55; }
+.fx-limits { display: flex; align-items: center; gap: 28px; }
+.fx-limits h2 { display: flex; flex: 0 0 auto; align-items: center; gap: 12px; font-size: 1.08rem; }
+.fx-limits ul { margin: 0; padding-left: 40px; border-left: 1px solid var(--fx-border); line-height: 1.75; }
+.fx-limits li::marker { color: var(--fx-brand); }
+@media (max-width: 1100px) { .fx-steps { grid-template-columns: 1fr; gap: 10px; } }
+@media (max-width: 620px) {
+  .fx-hero { min-height: 0; padding-right: 0; background-size: auto, auto, auto 190px; background-position: 0 0, 0 0, right -60px top -10px; background-image: linear-gradient(180deg, transparent 90px, var(--fx-canvas) 178px), linear-gradient(90deg, var(--fx-canvas) 35%, rgb(7 10 17 / 45%)), url("../assets/gpu-hero.webp"); }
+  .fx-hero h1 span { color: var(--fx-brand); }
+  .fx-hero-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 10px; }
+  .fx-hero-actions .fx-action-link { min-width: 0; padding: 8px 10px; font-size: 1rem; }
+  .fx-limits { align-items: flex-start; flex-direction: column; gap: 12px; }
+  .fx-limits ul { padding-left: 20px; border-left: 0; }
 }
-@media (max-width: 420px) {
-  .fx-landing { padding: 18px 18px 16px; }
-  .fx-landing-top { align-items: start; }
-  .fx-public-navigation { margin-left: 0; }
-  .fx-landing-top .fx-status { padding: 5px 8px; font-size: 0.67rem; }
-  .fx-landing-capabilities { grid-template-columns: 1fr; }
-  .fx-landing-capabilities > div { align-items: center; flex-direction: row; }
-}
-

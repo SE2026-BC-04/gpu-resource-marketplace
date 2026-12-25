@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AdminDashboard } from "./AdminDashboard";
@@ -33,13 +33,13 @@ describe("AdminDashboard", () => {
     const api: AdminDashboardApi = { read: vi.fn().mockResolvedValue(counts) };
     render(<AdminDashboard api={api} readinessApi={readinessApi()} />);
 
-    expect(await screen.findByRole("heading", { name: "Admin Dashboard" })).toBeInTheDocument();
-    expect(await screen.findByText("API reports ready.")).toBeInTheDocument();
-    expect(screen.getByText("12,000")).toBeInTheDocument();
-    expect(screen.getByText("11,998")).toBeInTheDocument();
-    expect(screen.getAllByRole("group", { name: "Admin aggregate counts" })).toHaveLength(1);
+    expect(await screen.findByRole("heading", { name: "Tổng quan" })).toBeInTheDocument();
+    expect(await screen.findByText("API báo sẵn sàng.")).toBeInTheDocument();
+    expect(screen.getByText("12.000")).toBeInTheDocument();
+    expect(screen.getByText("11.998")).toBeInTheDocument();
+    expect(screen.getAllByRole("group", { name: "Số liệu tổng hợp của hệ thống" })).toHaveLength(1);
     expect(screen.getAllByTestId("admin-dashboard-count")).toHaveLength(9);
-    expect(screen.getByText(/Completed and failed counts reflect retained Job rows/)).toBeInTheDocument();
+    expect(screen.getByText(/Số Job hoàn thành và thất bại tính trên các Job còn lưu/)).toBeInTheDocument();
   });
 
   it("shows the actual not-ready projection separately from the nine-field dashboard DTO", async () => {
@@ -50,10 +50,14 @@ describe("AdminDashboard", () => {
     };
     render(<AdminDashboard api={api} readinessApi={readinessApi(Promise.resolve(actualReadiness))} />);
 
-    expect(await screen.findByText("API reports not ready.")).toBeInTheDocument();
-    expect(screen.getByText("Authentication schema: unavailable")).toBeInTheDocument();
+    expect(await screen.findByText("API báo chưa sẵn sàng.")).toBeInTheDocument();
+    const reported = within(screen.getByRole("list", { name: "Thành phần API có báo trạng thái" })).getAllByRole("listitem");
+    expect(reported.map((item) => item.textContent)).toEqual(["DatabaseSẵn sàng", "Lược đồ xác thựcKhông khả dụng"]);
+    const unreported = within(screen.getByRole("list", { name: "Thành phần chưa có nguồn trạng thái" })).getAllByRole("listitem");
+    expect(unreported).toHaveLength(3);
+    for (const item of unreported) expect(item).toHaveTextContent("Chưa có nguồn dữ liệu");
     expect(screen.getAllByTestId("admin-dashboard-count")).toHaveLength(9);
-    expect(await screen.findByText("12,000")).toBeInTheDocument();
+    expect(await screen.findByText("12.000")).toBeInTheDocument();
   });
 
   it("isolates a readiness read failure from valid aggregate counts and retries it explicitly", async () => {
@@ -63,14 +67,14 @@ describe("AdminDashboard", () => {
       .mockResolvedValueOnce(readiness);
     render(<AdminDashboard api={api} readinessApi={readReadiness} />);
 
-    expect(await screen.findByRole("alert", { name: "API readiness unavailable" })).toHaveTextContent(
-      "Readiness information is temporarily unavailable.",
+    expect(await screen.findByRole("alert", { name: "Không đọc được trạng thái API" })).toHaveTextContent(
+      "Thông tin sẵn sàng tạm thời chưa khả dụng.",
     );
-    expect(await screen.findByText("12,000")).toBeInTheDocument();
+    expect(await screen.findByText("12.000")).toBeInTheDocument();
     expect(screen.queryByText("private readiness detail")).not.toBeInTheDocument();
 
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry readiness" })));
-    expect(await screen.findByText("API reports ready.")).toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Thử lại trạng thái" })));
+    expect(await screen.findByText("API báo sẵn sàng.")).toBeInTheDocument();
     expect(readReadiness).toHaveBeenCalledTimes(2);
     expect(api.read).toHaveBeenCalledTimes(1);
   });
@@ -81,11 +85,11 @@ describe("AdminDashboard", () => {
     };
     render(<AdminDashboard api={api} readinessApi={readinessApi()} />);
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Dashboard data is temporarily unavailable.");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Số liệu tổng quan tạm thời chưa khả dụng.");
     expect(screen.queryByTestId("admin-dashboard-count")).not.toBeInTheDocument();
     expect(screen.queryByText("private backend detail")).not.toBeInTheDocument();
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry" })));
-    expect(await screen.findByText("12,000")).toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Thử lại" })));
+    expect(await screen.findByText("12.000")).toBeInTheDocument();
     expect(api.read).toHaveBeenCalledTimes(2);
   });
 });

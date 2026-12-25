@@ -107,7 +107,7 @@ describe("Disputes API client", () => {
     const api = createDisputesApiFromAuthorizedFetch(send);
     await expect(api.fileForJob(JOB_ID, "A valid reason")).rejects.toMatchObject({
       name: "DisputesApiError", code: "DEPENDENCY_UNAVAILABLE", status: 503, requestId: REQUEST_ID,
-      message: "The dispute service is temporarily unavailable.",
+      message: "Dịch vụ tranh chấp tạm thời chưa khả dụng.",
     });
     expect(send).toHaveBeenCalledTimes(1);
   });
