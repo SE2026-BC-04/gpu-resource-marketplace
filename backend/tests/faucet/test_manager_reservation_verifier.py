@@ -508,38 +508,23 @@ def test_cancellation_during_finish_read_drains_without_starting_write(monkeypat
     asyncio.run(scenario())
 
 
-def test_postgres_relayer_factory_runs_async_finish_tail_after_relay(monkeypatch) -> None:
+def test_postgres_relayer_factory_keeps_finish_sweep_unmounted(monkeypatch) -> None:
     async def scenario() -> None:
         completions = []
-        reports = []
         events = []
-        state = [
-            ClaimState(
-                ACTION_ID,
-                b"\x44" * 32,
-                ClaimStatus.RESERVED,
-                1,
-                UUID(int=403),
-                b"\x55" * 20,
-                1,
-                1_800_000_100,
-            )
-        ]
         owner, admission, executors = _owned_resources(completions.append)
         manager_unit = _manager_unit()
-        manager_unit.read, manager_unit.write = _patch_faucet_store_uows(
-            monkeypatch, events, reports, state
-        )
+        manager_unit.read = lambda *_args, **_kwargs: events.append("unexpected-read")
+        manager_unit.write = lambda *_args, **_kwargs: events.append("unexpected-write")
         relay_unit = PostgresUnitOfWork(
             lambda: None,
             identity=RELAY_IDENTITY,
             lock_timeout_ms=1000,
             statement_timeout_ms=1000,
         )
-        inputs = _finish_sweep_inputs()
-        # A contract address and its authorized minter are distinct identities.
+        deployment = DeploymentKey(31337, b"\x44" * 20, b"\x55" * 32)
         lane = p.LaneKey(31337, b"\x66" * 20)
-        binding = _manifest_binding(inputs["finish_sweep_deployment"], lane)
+        binding = _manifest_binding(deployment, lane)
         relay = Relay(
             PostgresRelayStore(relay_unit, signed_bytes_match=lambda *_: True),
             lane,
@@ -551,8 +536,7 @@ def test_postgres_relayer_factory_runs_async_finish_tail_after_relay(monkeypatch
             validation_context=lambda *_: None,
             manifest_binding=binding,
         )
-        relay_calls = []
-        sweep_reports = []
+        relay_calls: list[str] = []
 
         async def resume(**_kwargs):
             relay_calls.append("resume")
@@ -564,10 +548,6 @@ def test_postgres_relayer_factory_runs_async_finish_tail_after_relay(monkeypatch
             "create_relay_group_runner",
             lambda **kwargs: kwargs["resume_cycle"],
         )
-        inputs["on_finish_sweep_report"] = sweep_reports.append
-        inputs["on_finish_sweep_error"] = lambda: pytest.fail(
-            "the clean per-UoW finish should produce a report"
-        )
         try:
             runner = owner.create_postgres_faucet_relayer_runner(
                 relay=relay,
@@ -578,18 +558,16 @@ def test_postgres_relayer_factory_runs_async_finish_tail_after_relay(monkeypatch
                 resource_vector=RESOURCES,
                 selection_limit=1,
                 observe=lambda _item: None,
-                **inputs,
                 max_attempts_per_cycle=1,
                 wait_before_retry=lambda _stop: asyncio.sleep(0, result=False),
                 wait_after_cycle=lambda _stop: asyncio.sleep(0, result=False),
             )
             assert await runner() == "SUBMITTED"
             assert relay_calls == ["resume"]
-            assert events == ["discovery", "claim-read", "write"]
-            assert len(sweep_reports) == 1 and sweep_reports[0].minted == 1
+            assert events == []
             await admission.wait_for_idle()
             await admission.wait_for_db_ownership_resolution()
-            assert len(completions) == 3
+            assert completions == []
         finally:
             await _shutdown(admission, executors)
 
@@ -654,7 +632,7 @@ def test_relayer_factory_requires_the_restricted_relay_store_identity() -> None:
             statement_timeout_ms=1000,
         )
         lane = p.LaneKey(31337, b"\x44" * 20)
-        deployment = _finish_sweep_inputs()["finish_sweep_deployment"]
+        deployment = DeploymentKey(31337, b"\x44" * 20, b"\x55" * 32)
         binding = _manifest_binding(deployment, lane)
         relay = Relay(
             PostgresRelayStore(relay_unit, signed_bytes_match=lambda *_: True),
@@ -681,7 +659,6 @@ def test_relayer_factory_requires_the_restricted_relay_store_identity() -> None:
                 resource_vector=RESOURCES,
                 selection_limit=1,
                 observe=lambda _item: None,
-                **_finish_sweep_inputs(),
                 max_attempts_per_cycle=1,
                 wait_before_retry=wait,
                 wait_after_cycle=wait,
@@ -712,7 +689,6 @@ def test_relayer_factory_requires_the_restricted_relay_store_identity() -> None:
                     resource_vector=RESOURCES,
                     selection_limit=1,
                     observe=lambda _item: None,
-                    **_finish_sweep_inputs(),
                     max_attempts_per_cycle=1,
                     wait_before_retry=wait,
                     wait_after_cycle=wait,
@@ -735,7 +711,7 @@ def test_relayer_factory_requires_the_restricted_relay_store_identity() -> None:
         "conflicting",
     ],
 )
-def test_non_clean_finish_uow_report_is_fatal_to_composed_relay_runner(
+def test_finish_store_rejects_non_clean_or_non_unique_uow_report(
     monkeypatch, report_case
 ) -> None:
     async def scenario() -> None:
@@ -766,70 +742,38 @@ def test_non_clean_finish_uow_report_is_fatal_to_composed_relay_runner(
             return work(SimpleNamespace())
 
         manager_unit.read = read
-        relay_unit = PostgresUnitOfWork(
-            lambda: None,
-            identity=RELAY_IDENTITY,
-            lock_timeout_ms=1000,
-            statement_timeout_ms=1000,
-        )
-        inputs = _finish_sweep_inputs()
-        lane = p.LaneKey(31337, b"\x66" * 20)
-        binding = _manifest_binding(inputs["finish_sweep_deployment"], lane)
-        relay = Relay(
-            PostgresRelayStore(relay_unit, signed_bytes_match=lambda *_: True),
-            lane,
-            p.SignerRole.FAUCET_MINTER,
-            "trial-relay",
-            timedelta(seconds=1),
-            lambda *_: b"signed",
-            lambda raw: raw,
-            validation_context=lambda *_: None,
-            manifest_binding=binding,
-        )
-        calls = []
-
-        async def resume(**_kwargs):
-            calls.append("resume")
-            return "SUBMITTED"
-
-        def discovery(store, deployment, after, limit):
-            assert deployment == inputs["finish_sweep_deployment"]
-            assert after is None and limit == 1
-            calls.append("discovery")
-            return store._read(
-                lambda _transaction: ReservedPage(
-                    (ReservedClaim(ACTION_ID, 1, 1_800_000_100),), None
-                )
-            )
-
-        monkeypatch.setattr(runtime, "run_manager_verified_relay_cycle", resume)
         monkeypatch.setattr(
-            runtime,
-            "create_relay_group_runner",
-            lambda **kwargs: kwargs["resume_cycle"],
+            PostgresFaucetStore,
+            "read_claim_by_id",
+            lambda store, _claim_id: store._read(lambda _transaction: None),
         )
-        monkeypatch.setattr(PostgresFaucetStore, "read_reserved_page", discovery)
-        inputs["on_finish_sweep_error"] = lambda: calls.append("error-callback")
+        finish_store = owner.create_postgres_faucet_finish_store(
+            unit_of_work=manager_unit,
+            deployment=DEPLOYMENT,
+            rule=lambda *_: None,
+            mint_amount=1,
+            resource_vector=RESOURCES,
+        )
         try:
-            runner = owner.create_postgres_faucet_relayer_runner(
-                relay=relay,
-                manifest_binding=binding,
-                manager_unit_of_work=manager_unit,
-                rule=lambda *_: None,
-                mint_amount=1,
-                resource_vector=RESOURCES,
-                selection_limit=1,
-                observe=lambda _item: None,
-                **inputs,
-                max_attempts_per_cycle=1,
-                wait_before_retry=lambda _stop: asyncio.sleep(0, result=False),
-                wait_after_cycle=lambda _stop: asyncio.sleep(0, result=False),
-            )
-            with pytest.raises(runtime.RelayFinishTailUnresolved):
-                await runner()
-            assert calls == ["resume", "discovery"]
+            from gpu_marketplace.faucet.finish import FinishOperationUnresolved
+
+            with pytest.raises(FinishOperationUnresolved):
+                await finish_store.read_claim_by_id_async(ACTION_ID)
             assert uow_calls == ["read"]
             assert len(completions) == 1
+            await admission.wait_for_idle()
+            ownership_resolved = await admission.wait_for_db_ownership_resolution()
+            assert ownership_resolved is (
+                report_case not in {"unresolved", "missing", "malformed", "conflicting"}
+            )
+            assert await admission.wait_for_outcome_delivery()
+            snapshot = admission.snapshot()
+            if ownership_resolved:
+                assert snapshot.used.database_connections == 0
+                assert snapshot.unresolved_db_ownership == ()
+            else:
+                assert snapshot.used.database_connections == 1
+                assert len(snapshot.unresolved_db_ownership) == 1
         finally:
             await _shutdown(admission, executors)
 

@@ -1200,39 +1200,24 @@ class ManagerOwnedResources:
         resource_vector: ManagerResourceVector,
         selection_limit: int,
         observe: Callable,
-        finish_sweep_config,
-        finish_sweep_deployment,
-        finish_sweep_clock,
-        finish_sweep_alarm,
-        on_finish_sweep_report: Callable,
-        on_finish_sweep_error: Callable[[], None],
         max_attempts_per_cycle: int,
         wait_before_retry: Callable[[asyncio.Event], Awaitable[bool]],
         wait_after_cycle: Callable[[asyncio.Event], Awaitable[bool]],
     ) -> GroupRunner:
-        """Compose a real RELAYER cycle with per-item and per-UoW Manager work.
+        """Compose only the fail-closed Relay cycle behind the A-SUP RELAYER lane.
 
         Every value that controls policy, capacity, observation, or retry is
         supplied by the production composition. Relay persistence remains on
         its own restricted identity. Every reservation read is one Manager
-        operation. After the canonical Relay cycle returns, the async finish
-        sweep submits one separate RELAYER Manager operation for each
-        discovery page, claim read, finish write and unknown-commit readback.
-        No Manager operation wraps Relay selection, signing or chain RPC.
+        operation. No Manager operation wraps Relay selection, signing or chain
+        RPC. The separately prepared finish-sweep factory remains unmounted
+        until the approved runtime composition explicitly owns that lifecycle.
         """
         from gpu_marketplace.chain_relay import ports as p
         from gpu_marketplace.chain_relay.runtime import (
-            RelayFinishTailUnresolved,
-            create_relay_finish_tail_cycle,
             create_relay_group_runner,
             run_manager_verified_relay_cycle,
         )
-        from gpu_marketplace.common.chain_values import DeploymentKey
-        from gpu_marketplace.faucet.finish import (
-            ClaimFinisher,
-            FinishOperationUnresolved,
-        )
-        from gpu_marketplace.faucet.finish_sweep import FinishSweeper
         from gpu_marketplace.repositories.chain_relay import PostgresRelayStore
         from gpu_marketplace.repositories.unit_of_work import RELAY_IDENTITY
         from gpu_marketplace.chain_relay.transaction_validation import RelayManifestBinding
@@ -1255,19 +1240,6 @@ class ManagerOwnedResources:
             raise TypeError("an explicit Relay observation port is required")
         if type(selection_limit) is not int or selection_limit < 1:
             raise ValueError("selection_limit must be explicitly positive")
-        if type(finish_sweep_deployment) is not DeploymentKey:
-            raise TypeError("finish sweep requires an explicit DeploymentKey")
-        if (
-            manifest_binding.chain_id != relay.lane.chain_id
-            or manifest_binding.lanes[p.SignerRole.FAUCET_MINTER] != relay.lane
-            or manifest_binding.role_holders[p.SignerRole.FAUCET_MINTER] != relay.lane.signer
-            or finish_sweep_deployment.chain_id != manifest_binding.chain_id
-            or finish_sweep_deployment.deployment_id != manifest_binding.deployment_id
-            or finish_sweep_deployment.contract != manifest_binding.contracts["ComputeToken"]
-        ):
-            raise ValueError("Faucet Relay lane and finish deployment must match the canonical manifest binding")
-        if not callable(on_finish_sweep_report) or not callable(on_finish_sweep_error):
-            raise TypeError("finish sweep report and error callbacks are required")
 
         verifier = self.create_postgres_faucet_reservation_verifier(
             unit_of_work=manager_unit_of_work,
@@ -1276,21 +1248,6 @@ class ManagerOwnedResources:
             resource_vector=resource_vector,
         )
 
-        finish_store = self.create_postgres_faucet_finish_store(
-            unit_of_work=manager_unit_of_work,
-            deployment=finish_sweep_deployment,
-            rule=rule,
-            mint_amount=mint_amount,
-            resource_vector=resource_vector,
-        )
-        sweeper = FinishSweeper(
-            config=finish_sweep_config,
-            deployment=finish_sweep_deployment,
-            discovery=finish_store,
-            finisher=ClaimFinisher(finish_store),
-            clock=finish_sweep_clock,
-            alarm=finish_sweep_alarm,
-        )
         async def relay_cycle():
             return await run_manager_verified_relay_cycle(
                 relay=relay,
@@ -1299,21 +1256,8 @@ class ManagerOwnedResources:
                 observe=observe,
             )
 
-        async def finish_sweep_cycle():
-            try:
-                return await sweeper.run_cycle_async()
-            except FinishOperationUnresolved:
-                raise RelayFinishTailUnresolved from None
-
-        cycle = create_relay_finish_tail_cycle(
-            resume_cycle=relay_cycle,
-            finish_sweep_cycle=finish_sweep_cycle,
-            on_finish_sweep_report=on_finish_sweep_report,
-            on_finish_sweep_error=on_finish_sweep_error,
-        )
-
         return create_relay_group_runner(
-            resume_cycle=cycle,
+            resume_cycle=relay_cycle,
             max_attempts_per_cycle=max_attempts_per_cycle,
             wait_before_retry=wait_before_retry,
             wait_after_cycle=wait_after_cycle,
