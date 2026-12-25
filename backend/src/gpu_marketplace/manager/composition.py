@@ -241,6 +241,8 @@ class _ManagerObservedFaucetUnitOfWork:
         return getattr(self._local, "last_call", None)
 
     def _run(self, kind, work, report):
+        # Never let a failed or invalid call expose the preceding call's evidence.
+        self._local.last_call = None
         from gpu_marketplace.faucet.finish import (
             FinishCallDisposition,
             FinishDbCallEvidence,

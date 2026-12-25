@@ -26,7 +26,7 @@ from gpu_marketplace.faucet.finish import (
     UnknownFinishOutcome,
 )
 from gpu_marketplace.faucet.finish_sweep import FinishSweeper, StopReason, SweepConfig
-from gpu_marketplace.manager.composition import create_relay_finish_tail_cycle
+from gpu_marketplace.manager.composition import _ManagerObservedFaucetUnitOfWork, create_relay_finish_tail_cycle
 
 CLAIM_ID = b"\xc1" * 32
 DEPLOYMENT = DeploymentKey(31337, b"\x10" * 20, b"\x20" * 32)
@@ -46,6 +46,25 @@ def _clean_report(disposition: CleanupDisposition = CleanupDisposition.CLEAN) ->
         ),
     }
     return UowCleanupReport(disposition, evidence[disposition])
+
+
+def test_observed_uow_does_not_reuse_previous_cleanup_after_missing_report() -> None:
+    class Unit:
+        def __init__(self):
+            self.calls = 0
+
+        def read(self, work, *, report):
+            self.calls += 1
+            if self.calls == 1:
+                report(_clean_report())
+            return "done"
+
+    unit = _ManagerObservedFaucetUnitOfWork(Unit())
+    assert unit.read(lambda _: None) == "done"
+    assert unit.last_call().disposition is FinishCallDisposition.SETTLED
+    with pytest.raises(ValueError, match="cleanup evidence"):
+        unit.read(lambda _: None)
+    assert unit.last_call() is None
 
 
 def _call(kind: str, outcome: str, cleanup: CleanupDisposition) -> FinishDbCallEvidence:
