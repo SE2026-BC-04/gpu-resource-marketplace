@@ -110,6 +110,7 @@ def test_faucet_sweeper_factory_rejects_relay_identity_before_admission(monkeypa
             rule=None,
             mint_amount=1,
             operation_key=("native-test", "wrong-relay-login"),
+            on_report=lambda _report: None,
         )
 
 
@@ -243,6 +244,7 @@ def test_native_finish_sweep_uses_manager_faucet_grants_and_one_readback(
                 rule=decide,
                 mint_amount=LIMITS.amount,
                 operation_key=("native-faucet-test", "manager-finish", unknown_commit, hide_readback),
+                on_report=lambda _report: None,
             )
             report = await run_cycle()
 
@@ -393,6 +395,7 @@ def test_native_finish_sweep_reconciles_invalidated_commit_with_one_fresh_readba
                 rule=decide,
                 mint_amount=LIMITS.amount,
                 operation_key=("native-faucet-test", "invalidated-finish"),
+                on_report=lambda _report: None,
             )
             report = await run_cycle()
 
@@ -535,6 +538,7 @@ def test_native_non_authoritative_readback_stops_before_next_reserved_claim(
                 rule=decide,
                 mint_amount=LIMITS.amount,
                 operation_key=("native-faucet-test", "readback-barrier", readback_failure),
+                on_report=lambda _report: None,
             )
             report = await run_cycle()
 

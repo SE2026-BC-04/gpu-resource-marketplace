@@ -8,7 +8,7 @@ writes nothing and reads no action of its own: it reads the claim, asks the stor
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
@@ -40,6 +40,23 @@ class ClaimFinishStore(Protocol):
         """Readback for ``finish_claim``. It must wait for an in-doubt close of the same claim, so that ``RESERVED``
         from it means that close rolled back; when it cannot wait it must raise."""
         ...
+
+
+class AsyncClaimFinishStore(Protocol):
+    """Async sequencing port whose every method owns exactly one admitted UoW."""
+
+    async def finish_claim_async(self, claim_id: bytes, expected_version: int) -> FinishResult: ...
+
+    async def read_claim_by_id_async(self, claim_id: bytes) -> ClaimState | None: ...
+
+
+class FinishOperationUnresolved(FaucetUnavailable):
+    """Manager could not prove completion and cleanup of an accepted UoW.
+
+    A sweep must stop on this signal. It is not a per-claim store failure,
+    because continuing could submit later UoWs while the previous ownership
+    outcome is unresolved.
+    """
 
 
 class FinishRefusal(StrEnum):
@@ -80,6 +97,7 @@ class FinishDbCallEvidence:
     disposition: FinishCallDisposition
     cleanup_report: UowCleanupReport | None
     outcome_type: str
+    refusal_reason: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.operation_id, UUID):
@@ -90,6 +108,10 @@ class FinishDbCallEvidence:
             raise TypeError("disposition is invalid")
         if not isinstance(self.outcome_type, str) or not self.outcome_type:
             raise ValueError("outcome_type is required")
+        if self.refusal_reason not in {None, "capacity", "closed", "unavailable"}:
+            raise ValueError("invalid refusal reason")
+        if self.refusal_reason is not None and self.disposition is not FinishCallDisposition.REFUSED:
+            raise ValueError("refusal reason requires refused disposition")
         if self.disposition is FinishCallDisposition.SETTLED and (
             not isinstance(self.cleanup_report, UowCleanupReport)
             or self.cleanup_report.disposition
@@ -243,10 +265,25 @@ class FinishOwnerUnresolved(Exception):
 class FinishNotRun(FaucetUnavailable):
     """Admission refused the read or the close: nothing was accepted, so the claim has not failed."""
 
+    def __init__(self, reason: str = "unavailable") -> None:
+        if reason not in {"capacity", "closed", "unavailable"}:
+            raise ValueError("invalid admission refusal reason")
+        self.reason = reason
+        super().__init__()
+
 
 def _call[T](operation: Callable[[], T]) -> T:
     try:
         return operation()
+    except Exception:  # noqa: BLE001 - no store or driver detail leaves the finisher
+        raise FaucetUnavailable from None
+
+
+async def _call_async[T](operation: Callable[[], Awaitable[T]]) -> T:
+    try:
+        return await operation()
+    except (FinishOperationUnresolved, FinishNotRun):
+        raise
     except Exception:  # noqa: BLE001 - no store or driver detail leaves the finisher
         raise FaucetUnavailable from None
 
@@ -265,7 +302,7 @@ def _checked_claim(claim: object, claim_id: bytes) -> ClaimState:
 
 
 class ClaimFinisher:
-    def __init__(self, claims: ClaimFinishStore) -> None:
+    def __init__(self, claims: ClaimFinishStore | AsyncClaimFinishStore) -> None:
         self._claims = claims
 
     def finish(self, claim_id: bytes, expected_version: int) -> FinishResult | FinishRefusal:
@@ -296,6 +333,27 @@ class ClaimFinisher:
             return FinishAttemptReport(FinishRefusal.STALE_VERSION)
         return self._ask(claim, expected_version, allowed, operation_id)
 
+    async def finish_async(
+        self, claim_id: bytes, expected_version: int
+    ) -> FinishResult | FinishRefusal:
+        """Async twin of ``finish`` for a Manager-owned per-UoW store.
+
+        Each read and write is awaited separately. An unknown COMMIT can only
+        be followed by a fresh readback after the write call has completed.
+        """
+        require_bytes(claim_id, 32, "claim_id", nonzero=True)
+        require_int(expected_version, "expected_version", minimum=1)
+
+        claim = await self._read_async(claim_id)
+        if claim is None:
+            return FinishRefusal.NOT_FOUND
+        allowed = set(FinishResult)
+        if claim.state is not ClaimStatus.RESERVED:
+            allowed = {FinishResult(claim.state.value)}
+        elif claim.version != expected_version:
+            return FinishRefusal.STALE_VERSION
+        return await self._ask_async(claim, expected_version, allowed)
+
     def _read(self, claim_id: bytes, operation_id: UUID) -> ClaimState | None:
         try:
             claim = self._claims.read_claim_by_id(claim_id)
@@ -312,8 +370,15 @@ class ClaimFinisher:
                     call=call,
                 ) from None
             if call is not None and call.operation_kind == "read" and call.disposition is FinishCallDisposition.REFUSED:
-                raise FinishNotRun from None
+                raise FinishNotRun(call.refusal_reason or "unavailable") from None
             raise FaucetUnavailable from None
+        return None if claim is None else _checked_claim(claim, claim_id)
+
+    async def _read_async(self, claim_id: bytes) -> ClaimState | None:
+        read_async = getattr(self._claims, "read_claim_by_id_async", None)
+        if not callable(read_async):
+            raise FaucetUnavailable
+        claim = await _call_async(lambda: read_async(claim_id))
         return None if claim is None else _checked_claim(claim, claim_id)
 
     def _ask(
@@ -394,11 +459,34 @@ class ClaimFinisher:
                 and close_call.operation_kind == "write"
                 and close_call.disposition is FinishCallDisposition.REFUSED
             ):
-                raise FinishNotRun from None
+                raise FinishNotRun(close_call.refusal_reason or "unavailable") from None
             raise FaucetUnavailable from None
         if not isinstance(result, FinishResult) or result not in allowed:
             raise FaucetStoreConflict
         return FinishAttemptReport(result)
+
+    async def _ask_async(
+        self, before: ClaimState, expected_version: int, allowed: set[FinishResult]
+    ) -> FinishResult | FinishRefusal:
+        finish_async = getattr(self._claims, "finish_claim_async", None)
+        if not callable(finish_async):
+            raise FaucetUnavailable
+        try:
+            result = await finish_async(before.claim_id, expected_version)
+        except CommitOutcomeUnknown:
+            try:
+                return await self._readback_async(before, expected_version)
+            except Exception:
+                # A refused or contradictory readback cannot turn an unknown
+                # write into a safe pre-admission refusal.
+                raise FinishOperationUnresolved from None
+        except (FinishOperationUnresolved, FinishNotRun):
+            raise
+        except Exception:  # noqa: BLE001 - no store or driver detail leaves the finisher
+            raise FaucetUnavailable from None
+        if not isinstance(result, FinishResult) or result not in allowed:
+            raise FaucetStoreConflict
+        return result
 
     def _readback(
         self,
@@ -632,3 +720,23 @@ class ClaimFinisher:
             ),
             readback_outcome=readback_outcome,
         )
+
+    async def _readback_async(
+        self, before: ClaimState, expected_version: int
+    ) -> FinishResult | FinishRefusal:
+        claim = await self._read_async(before.claim_id)
+        if claim is None:
+            raise FaucetStoreConflict
+        if before.state is not ClaimStatus.RESERVED:
+            if claim != before:
+                raise FaucetStoreConflict
+            return FinishResult(before.state.value)
+        if claim.state is ClaimStatus.RESERVED:
+            if claim.version < expected_version:
+                raise FaucetStoreConflict
+            if claim.version != expected_version:
+                return FinishRefusal.STALE_VERSION
+            return FinishResult.STILL_OPEN
+        if claim.version <= expected_version:
+            raise FaucetStoreConflict
+        return FinishResult(claim.state.value)

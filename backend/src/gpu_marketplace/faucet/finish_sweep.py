@@ -29,7 +29,9 @@ from typing import Protocol
 
 from gpu_marketplace.chain_accounts.ports import FinishResult
 from gpu_marketplace.common.chain_values import DeploymentKey
-from gpu_marketplace.faucet.discovery import ReservedClaimDiscovery, ReservedClaimPage
+from gpu_marketplace.faucet.discovery import (
+    AsyncReservedClaimDiscovery, ReservedClaimDiscovery, ReservedClaimPage,
+)
 from gpu_marketplace.faucet.finish import (
     FinishAttemptReport,
     FinishNotRun,
@@ -40,6 +42,7 @@ from gpu_marketplace.faucet.finish import (
     OwnerUnresolvedFinishEvidence,
     UnknownFinishEvidence,
     UnknownFinishOutcome,
+    FinishOperationUnresolved,
 )
 
 CEILING_COUNT = 10_000
@@ -121,6 +124,14 @@ class SweepFinisher(Protocol):
     def finish(self, claim_id: bytes, expected_version: int) -> FinishResult | FinishRefusal: ...
 
 
+class AsyncSweepFinisher(Protocol):
+    """One claim ask sequenced across separately admitted async store calls."""
+
+    async def finish_async(
+        self, claim_id: bytes, expected_version: int
+    ) -> FinishResult | FinishRefusal: ...
+
+
 class StuckAlarm(Protocol):
     def claim_stuck(self, claim_prefix: bytes, attempts: int) -> None:
         """Operator alarm. ``claim_prefix`` is the first 4 bytes of the claim id and nothing else leaves the sweep."""
@@ -166,6 +177,7 @@ class SweepReport:
     reconciliations: tuple[FinishReconciliationEvidence, ...] = ()
     owner_unresolved_calls: tuple[OwnerUnresolvedFinishEvidence, ...] = ()
     not_run: int = 0  # refused by admission: left to the next scan, not a failure of the claim
+    not_run_reasons: tuple[str, ...] = ()
 
 
 @dataclass
@@ -188,8 +200,8 @@ class FinishSweeper:
         *,
         config: SweepConfig,
         deployment: DeploymentKey,
-        discovery: ReservedClaimDiscovery,
-        finisher: SweepFinisher,
+        discovery: ReservedClaimDiscovery | AsyncReservedClaimDiscovery,
+        finisher: SweepFinisher | AsyncSweepFinisher,
         clock: SweepClock,
         alarm: StuckAlarm,
     ) -> None:
@@ -197,9 +209,17 @@ class FinishSweeper:
             raise SweepConfigRefusal("config")
         if not isinstance(deployment, DeploymentKey):
             raise SweepConfigRefusal("deployment")
+        if not any(
+            callable(getattr(discovery, method, None))
+            for method in ("list_reserved", "list_reserved_async")
+        ):
+            raise SweepConfigRefusal("discovery")
+        if not any(
+            callable(getattr(finisher, method, None))
+            for method in ("finish", "finish_async")
+        ):
+            raise SweepConfigRefusal("finisher")
         for name, port, method in (
-            ("discovery", discovery, "list_reserved"),
-            ("finisher", finisher, "finish"),
             ("clock", clock, "monotonic_ms"),
             ("alarm", alarm, "claim_stuck"),
             ("alarm", alarm, "claim_unsettled"),
@@ -230,12 +250,17 @@ class FinishSweeper:
     # ------------------------------------------------------------------ one cycle
 
     def run_cycle(self) -> SweepReport:
+        if not callable(getattr(self._discovery, "list_reserved", None)):
+            raise SweepConfigRefusal("sync_discovery")
+        if not callable(getattr(self._finisher, "finish", None)):
+            raise SweepConfigRefusal("sync_finisher")
         counts = dict.fromkeys(
             ("asked", "minted", "released", "still_open", "refused", "failed", "unknown", "skipped", "alarms", "not_run"), 0
         )
         unknown_outcomes: list[UnknownFinishEvidence] = []
         reconciliations: list[FinishReconciliationEvidence] = []
         owner_unresolved_calls: list[OwnerUnresolvedFinishEvidence] = []
+        not_run_reasons: list[str] = []
         pages = 0
         consecutive_failures = 0
         started = self._clock.monotonic_ms()
@@ -291,6 +316,7 @@ class FinishSweeper:
                     unknown_outcomes,
                     reconciliations,
                     owner_unresolved_calls,
+                    not_run_reasons,
                 ):
                     consecutive_failures += 1
                 else:
@@ -333,6 +359,144 @@ class FinishSweeper:
             reconciliations=tuple(reconciliations),
             owner_unresolved_calls=tuple(owner_unresolved_calls),
             not_run=counts["not_run"],
+            not_run_reasons=tuple(not_run_reasons),
+        )
+
+    async def run_cycle_async(self) -> SweepReport:
+        """Run one bounded cycle with one awaited Manager admission per UoW.
+
+        Discovery, the finisher pre-read, the finish write, and an unknown-
+        commit readback are distinct async port calls. The Manager adapter
+        owns and settles each accepted operation before this state machine
+        starts the next one.
+        """
+        list_reserved = getattr(self._discovery, "list_reserved_async", None)
+        finish = getattr(self._finisher, "finish_async", None)
+        if not callable(list_reserved):
+            raise SweepConfigRefusal("async_discovery")
+        if not callable(finish):
+            raise SweepConfigRefusal("async_finisher")
+
+        counts = dict.fromkeys(
+            ("asked", "minted", "released", "still_open", "refused", "failed", "skipped", "alarms", "not_run", "unknown"), 0
+        )
+        unknown_outcomes: list[UnknownFinishEvidence] = []
+        not_run_reasons: list[str] = []
+        pages = 0
+        consecutive_failures = 0
+        started = self._clock.monotonic_ms()
+        stop = StopReason.COMPLETED
+        cfg = self._config
+
+        def over_budget() -> bool:
+            return self._clock.monotonic_ms() - started >= cfg.cycle_budget_ms
+
+        while True:
+            if counts["asked"] >= cfg.max_asks_per_cycle:
+                stop = StopReason.ASK_CAP
+                break
+            if pages >= cfg.max_pages_per_cycle:
+                stop = StopReason.PAGE_CAP
+                break
+            if over_budget():
+                stop = StopReason.BUDGET
+                break
+            try:
+                page = await list_reserved(self._deployment, self._cursor, cfg.page_size)
+            except FinishOperationUnresolved:
+                raise
+            except Exception:  # noqa: BLE001 - no source detail leaves the sweep
+                stop = StopReason.DISCOVERY_UNAVAILABLE
+                break
+            if not self._page_is_sound(page):
+                stop = StopReason.DISCOVERY_REFUSED
+                break
+            pages += 1
+            interrupted = None
+            for ref in page.items:
+                track = self._tracks.get(ref.claim_id)
+                if track is not None:
+                    track.seen_pass = self._pass
+                    if track.next_due_ms > self._clock.monotonic_ms():
+                        counts["skipped"] += 1
+                        continue
+                if counts["asked"] >= cfg.max_asks_per_cycle:
+                    interrupted = StopReason.ASK_CAP
+                elif over_budget():
+                    interrupted = StopReason.BUDGET
+                elif consecutive_failures >= cfg.max_consecutive_failures:
+                    interrupted = StopReason.FAILURES
+                if interrupted is not None:
+                    break
+                counts["asked"] += 1
+                try:
+                    answer = await finish(ref.claim_id, ref.version)
+                except UnknownFinishOutcome as error:
+                    counts["failed"] += 1
+                    counts["unknown"] += 1
+                    unknown_outcomes.append(error.evidence)
+                    self._record_unsettled(ref.claim_id, SweepUnsettled.UNKNOWN_CLOSE)
+                    self._count_unknown_close(ref.claim_id, ref.expires_at, counts)
+                    if error.evidence.readback is not FinishReadbackDisposition.AUTHORITATIVE:
+                        interrupted = StopReason.FINISH_RECONCILIATION_UNRESOLVED
+                        break
+                    consecutive_failures += 1
+                    continue
+                except FinishOperationUnresolved:
+                    raise
+                except FinishNotRun as error:
+                    counts["not_run"] += 1
+                    not_run_reasons.append(error.reason)
+                    consecutive_failures += 1
+                    continue
+                except Exception:  # noqa: BLE001 - one claim's clean store failure does not stop the sweep
+                    counts["failed"] += 1
+                    run = self._unknown_closes.get(ref.claim_id)
+                    self._reschedule(ref.claim_id, ref.expires_at, counts, alarmed=run is not None and run.alarmed)
+                    consecutive_failures += 1
+                    continue
+                if answer is FinishResult.MINTED:
+                    counts["minted"] += 1
+                    self._tracks.pop(ref.claim_id, None)
+                elif answer is FinishResult.RELEASED:
+                    counts["released"] += 1
+                    self._tracks.pop(ref.claim_id, None)
+                elif answer is FinishRefusal.NOT_FOUND:
+                    counts["refused"] += 1
+                    self._tracks.pop(ref.claim_id, None)
+                else:
+                    counts["still_open"] += 1
+                    run = self._unknown_closes.get(ref.claim_id)
+                    self._reschedule(ref.claim_id, ref.expires_at, counts, alarmed=run is not None and run.alarmed)
+                consecutive_failures = 0
+            if interrupted is not None:
+                stop = interrupted
+                break
+            if consecutive_failures >= cfg.max_consecutive_failures:
+                self._cursor = page.next_cursor
+                stop = StopReason.FAILURES
+                if page.next_cursor is None:
+                    self._wrap()
+                break
+            self._cursor = page.next_cursor
+            if page.next_cursor is None:
+                self._wrap()
+                break
+        return SweepReport(
+            asked=counts["asked"],
+            minted=counts["minted"],
+            released=counts["released"],
+            still_open=counts["still_open"],
+            refused=counts["refused"],
+            failed=counts["failed"],
+            skipped_not_due=counts["skipped"],
+            pages=pages,
+            stuck_alarms=counts["alarms"],
+            stop=stop,
+            not_run=counts["not_run"],
+            not_run_reasons=tuple(not_run_reasons),
+            unknown=counts["unknown"],
+            unknown_outcomes=tuple(unknown_outcomes),
         )
 
     # ------------------------------------------------------------------ internals
@@ -362,6 +526,7 @@ class FinishSweeper:
         unknown_outcomes: list[UnknownFinishEvidence],
         reconciliations: list[FinishReconciliationEvidence],
         owner_unresolved_calls: list[OwnerUnresolvedFinishEvidence],
+        not_run_reasons: list[str],
     ) -> bool:
         """One ``finish``. Returns True when the ask failed."""
         try:
@@ -389,8 +554,9 @@ class FinishSweeper:
             owner_unresolved_calls.append(error.evidence)
             self._record_unsettled(claim_id, SweepUnsettled.OWNER_UNRESOLVED)
             return True
-        except FinishNotRun:
+        except FinishNotRun as error:
             counts["not_run"] += 1
+            not_run_reasons.append(error.reason)
             return True  # still counts toward the consecutive limit, so a full lane ends the cycle
         except Exception:  # noqa: BLE001 - one claim's failure never stops the sweep for the others
             counts["failed"] += 1
