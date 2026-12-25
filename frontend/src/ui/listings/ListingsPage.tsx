@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { Listing, ListingInput, ListingScope, ListingStatus, ListingsApi, UserRole } from "../../api/listings";
-import { PageIntro, StatusPill, Surface } from "../design-system/components";
+import { ConfirmDialog, EmptyState, Notice, PageIntro, SectionHeading, StatCard, StatusPill, Surface } from "../design-system/components";
+import { formatSuccessRate } from "../design-system/format";
+import { GpuArt, Icon } from "../design-system/icons";
+import { ROLE_NAMES } from "../shell/routes";
 import { ListingForm } from "./ListingForm";
 import { FundedPriceEditor } from "./FundedPriceEditor";
 import "./listings.css";
@@ -12,33 +15,43 @@ type Editor = { kind: "create" } | { kind: "edit"; listing: Listing };
 
 /** The GPU-003 shell supplies its real current-user state and auth-aware API. */
 export function ListingsPage({ session, api, initialScope = "marketplace" }: Props) {
-  if (!session) return <section className="listings-shell"><h1>GPU Listings</h1><p>Sign in to view GPU Listings.</p></section>;
+  if (!session) return <section className="listings-shell"><h1>Chợ GPU</h1><p>Đăng nhập để xem GPU Listing.</p></section>;
   // A different user/role must never see the preceding user's mine/details/form.
   return <Workspace key={`${session.userId}:${session.role}:${initialScope}`} session={session} api={api} initialScope={session.role === "WORKER" ? initialScope : "marketplace"} />;
 }
 
 function failureMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Unable to load listings.";
+  return error instanceof Error ? error.message : "Không tải được Listing.";
 }
 
 function gpuAvailability(item: Listing): string {
-  if (item.status === "PAUSED") return "Paused for new jobs";
-  if (item.available_gpu_count === 0) return "No free GPUs";
-  return `${item.available_gpu_count} free (snapshot)`;
+  if (item.status === "PAUSED") return "Tạm dừng nhận Job mới";
+  if (item.available_gpu_count === 0) return "Không còn GPU trống";
+  return `${item.available_gpu_count} GPU trống (ảnh chụp)`;
+}
+
+const scopeTitles: Record<ListingScope, { title: string; description: string }> = {
+  marketplace: { title: "Chợ GPU", description: "So sánh tài nguyên cho Job mô phỏng." },
+  mine: { title: "Listing của tôi", description: "Quản lý các GPU Listing bạn cung cấp cho hệ thống mô phỏng." },
+  all: { title: "Tất cả Listing", description: "Toàn bộ GPU Listing trong hệ thống, chỉ xem." },
+};
+
+function ListingStatusPill({ status }: { status: ListingStatus }) {
+  return <StatusPill tone={status === "ACTIVE" ? "success" : "pending"} dot>{status === "ACTIVE" ? "Đang hoạt động" : "Đang tạm dừng"}</StatusPill>;
 }
 
 function fundedPriceLabel(item: Listing): string {
   const price = item.funded_catalog?.price_per_gpu_second_base_units;
-  return price == null ? "Unavailable to shoppers" : `${price} base units / GPU second`;
+  return price == null ? "Chưa có dữ liệu" : `${price} đơn vị cơ sở / GPU giây`;
 }
 
 function providerReadinessLabel(item: Listing): string {
   const evaluated = item.funded_catalog?.readiness_evaluated_at;
-  const suffix = evaluated ? ` (observed ${evaluated}; may change)` : "";
+  const suffix = evaluated ? ` (ghi nhận ${evaluated}; có thể thay đổi)` : "";
   switch (item.funded_catalog?.provider_readiness) {
-    case "READY": return `Ready${suffix}`;
-    case "NOT_READY": return `Not ready${suffix}`;
-    default: return `Not confirmed${suffix}`;
+    case "READY": return `Sẵn sàng${suffix}`;
+    case "NOT_READY": return `Chưa sẵn sàng${suffix}`;
+    default: return `Chưa xác nhận${suffix}`;
   }
 }
 
@@ -58,10 +71,13 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   const [detailError, setDetailError] = useState<string | null>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
   const [fundedId, setFundedId] = useState<string | null>(null);
+  const [pausing, setPausing] = useState<Listing | null>(null);
   const [busy, setBusy] = useState(false);
   const mutationLock = useRef<symbol | null>(null);
   const mutationController = useRef<AbortController | null>(null);
   const selectionVersion = useRef(0);
+  const revealDetail = useRef(false);
+  const detailPanel = useRef<HTMLElement | null>(null);
   const cursor = cursors[cursors.length - 1];
   const visibleItems = items.filter(item =>
     item.gpu_model.toLocaleLowerCase().includes(modelFilter.trim().toLocaleLowerCase())
@@ -140,16 +156,27 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
     }
   }
 
+  // The details sit below the list: bring them into view once they are loaded for "Xem chi tiết".
+  useEffect(() => {
+    if (detail === null || !revealDetail.current) return;
+    revealDetail.current = false;
+    detailPanel.current?.scrollIntoView?.({ block: "start" });
+  }, [detail]);
+
+  function changeStatus(item: Listing) {
+    void mutate(signal => item.status === "ACTIVE" ? api.pause(item.id, signal) : api.resume(item.id, signal))
+      .catch(failure => { if (!(failure instanceof Error && failure.name === "AbortError")) setError(failureMessage(failure)); });
+  }
+
   function actions(item: Listing) {
     if (session.role !== "WORKER" || scope !== "mine") return null;
-    return <div className="listings-actions">
-      <button type="button" disabled={busy} onClick={() => { setFundedId(null); setEditor({ kind: "edit", listing: item }); }}>Edit</button>
-      <button type="button" disabled={busy} onClick={() => {
-        void mutate(signal => item.status === "ACTIVE" ? api.pause(item.id, signal) : api.resume(item.id, signal))
-          .catch(failure => { if (!(failure instanceof Error && failure.name === "AbortError")) setError(failureMessage(failure)); });
-      }}>{item.status === "ACTIVE" ? "Pause" : "Resume"}</button>
-      <button type="button" disabled={busy} onClick={() => { setEditor(null); setFundedId(item.id); }}>Funded price</button>
-    </div>;
+    return <>
+      <button type="button" className="fx-button" disabled={busy} onClick={() => { setFundedId(null); setEditor({ kind: "edit", listing: item }); }}>Chỉnh sửa</button>
+      <button type="button" className="fx-button listings-toggle" disabled={busy} onClick={() => { if (item.status === "ACTIVE") setPausing(item); else changeStatus(item); }}>
+        <Icon name={item.status === "ACTIVE" ? "pause" : "play"} />{item.status === "ACTIVE" ? "Tạm dừng" : "Tiếp tục"}
+      </button>
+      <button type="button" className="fx-button" disabled={busy} onClick={() => { setEditor(null); setFundedId(item.id); }}>Giá thanh toán</button>
+    </>;
   }
 
   async function save(input: ListingInput | Partial<ListingInput>) {
@@ -162,67 +189,98 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   return (
     <section className="listings-shell">
       <PageIntro
-        eyebrow={isProvider ? "Provider workspace" : "Explore available compute"}
-        title="GPU Listings"
-        description={isProvider ? "Manage your simulated GPU resources using live Listings data." : "Explore simulated GPUs accepting jobs. Available capacity is a snapshot taken when the page loads."}
-        actions={session.role === "WORKER" ? <button type="button" className="listings-primary" disabled={busy} onClick={() => { setFundedId(null); setEditor({ kind: "create" }); }}>Create Listing</button> : undefined}
+        crumbs={[ROLE_NAMES[session.role], scopeTitles[scope].title]}
+        title={scopeTitles[scope].title}
+        description={scopeTitles[scope].description}
+        actions={session.role === "WORKER" ? <button type="button" className="fx-button fx-button--primary" disabled={busy} onClick={() => { setFundedId(null); setEditor({ kind: "create" }); }}><Icon name="plus" />Tạo Listing</button> : undefined}
       />
-      {isProvider && !loading && !error && <section className="listings-overview" aria-label="Provider dashboard — current page">
-        <Surface className="listings-metric"><span>Active</span><strong>{activeOnPage}</strong></Surface>
-        <Surface className="listings-metric"><span>Paused</span><strong>{pausedOnPage}</strong></Surface>
-        <Surface className="listings-metric"><span>Available GPUs</span><strong>{availableOnPage}</strong></Surface>
-        <p>Based on {items.length} Listings on this loaded page, not your account total.</p>
+      <Notice>Số GPU còn trống là ảnh chụp tại thời điểm xem, chưa phải đặt chỗ.</Notice>
+      {isProvider && !loading && !error && <section className="listings-overview" aria-label="Tổng hợp Listing trên trang này">
+        <div className="fx-stats">
+          <StatCard icon="play" tone="success" label="Đang nhận Job" value={activeOnPage} />
+          <StatCard icon="pause" tone="pending" label="Tạm dừng" value={pausedOnPage} />
+          <StatCard icon="chip" label="GPU còn trống" value={availableOnPage} />
+        </div>
+        <p className="fx-hint">Tính trên {items.length} Listing của trang đã tải, không phải tổng tài khoản.</p>
       </section>}
-      {scope === "marketplace" && <Surface className="listings-future">
-        <div><p className="fx-eyebrow">Marketplace preview</p><h2>Funded pricing and quote</h2><p>These Listings use the current API. Mock price is for simulation only, not a payment quote. Funded readiness and quote are unavailable until their providers are connected.</p></div>
-        <StatusPill tone="pending" dot>Integration pending</StatusPill>
-      </Surface>}
-      <Surface className="listings-toolbar" aria-label="Listing filters">
-        <label>Scope<select value={scope} disabled={busy} onChange={event => { setScope(event.target.value as ListingScope); setStatus(""); changeSelection(null); setEditor(null); setFundedId(null); setCursors([undefined]); }}>
-          <option value="marketplace">Marketplace</option>
-          {session.role === "WORKER" && <option value="mine">My Listings</option>}
-          {session.role === "ADMIN" && <option value="all">All Listings</option>}
-        </select></label>
-        {scope !== "marketplace" && <label>Status<select value={status} disabled={busy} onChange={event => { setStatus(event.target.value as ListingStatus | ""); changeSelection(null); setFundedId(null); setCursors([undefined]); }}>
-          <option value="">All statuses</option><option value="ACTIVE">ACTIVE</option><option value="PAUSED">PAUSED</option>
-        </select></label>}
-        <label>GPU model on this page<input type="search" value={modelFilter} onChange={event => { setModelFilter(event.target.value); changeSelection(null); }} placeholder="Search loaded page" /></label>
-        <label>Provider on this page<input type="search" value={providerFilter} onChange={event => { setProviderFilter(event.target.value); changeSelection(null); }} placeholder="Search loaded page" /></label>
-        <button type="button" disabled={loading || busy} onClick={resetPage}>Refresh</button>
-      </Surface>
+      {error && <p role="alert" className="listings-error">{error}</p>}
       {editor && <ListingForm key={editor.kind === "edit" ? editor.listing.id : "new"} listing={editor.kind === "edit" ? editor.listing : undefined} busy={busy} onSubmit={save} onCancel={() => setEditor(null)} />}
       {fundedId && <FundedPriceEditor key={fundedId} listingId={fundedId} api={api} sharedBusy={busy} acquireMutation={acquireMutation} onClose={() => setFundedId(null)} />}
-      {error && <p role="alert" className="listings-error">{error}</p>}
-      {loading && <p role="status">Loading Listings…</p>}
-      {!loading && !error && items.length === 0 && <p>No matching Listings.</p>}
-      {!loading && !error && items.length > 0 && visibleItems.length === 0 && <p>No matching Listing on this page. Clear the filters or switch pages.</p>}
-      <section className="listings-grid" aria-label="GPU Listings" aria-busy={loading}>
-        {visibleItems.map(item => <article className="listings-card" key={item.id}>
-          <div className="listings-card-heading"><h2>{item.gpu_model}</h2><StatusPill tone={item.status === "ACTIVE" ? "success" : "pending"} dot>{item.status}</StatusPill></div>
-          <p className="listings-provider-name">Provider: {item.worker.display_name}</p>
-          <div className="listings-capacity" role="img" aria-label={`${item.available_gpu_count} of ${item.total_gpu_count} GPUs available`}><span style={{ width: `${Math.min(100, item.available_gpu_count / item.total_gpu_count * 100)}%` }} /></div>
-          <dl><dt>VRAM</dt><dd>{item.vram_gb} GB</dd><dt>Available GPUs</dt><dd>{item.available_gpu_count} / {item.total_gpu_count}</dd><dt>GPU availability</dt><dd>{gpuAvailability(item)}</dd><dt>Provider success rate</dt><dd>{item.worker.reputation.success_rate ?? "No rated jobs"}</dd><dt>Funded price</dt><dd>{fundedPriceLabel(item)}</dd><dt>Provider readiness</dt><dd>{providerReadinessLabel(item)}</dd><dt>Mock price/hour</dt><dd>{item.mock_price_per_hour ?? "Not set"}</dd></dl>
-          <p className="listings-muted">{item.status === "PAUSED" ? "Paused for new jobs." : item.available_gpu_count === 0 ? "No unallocated GPUs in this snapshot." : "Unallocated GPUs shown are a snapshot, not a reservation."}</p>
-          <button type="button" onClick={() => changeSelection(item.id)}>View details</button>
-          {actions(item)}
-        </article>)}
-      </section>
-      <nav className="listings-actions" aria-label="Pagination">
-        <button type="button" disabled={cursors.length === 1 || loading || busy} onClick={() => { changeSelection(null); setCursors(values => values.slice(0, -1)); }}>Previous page</button>
-        <span>Page {cursors.length}</span>
-        <button type="button" disabled={!nextCursor || loading || busy} onClick={() => { if (nextCursor) { changeSelection(null); setCursors(values => [...values, nextCursor]); } }}>Next page</button>
-      </nav>
-      {selectedId && <section className="listings-panel" aria-labelledby="listing-detail-title">
-        <div className="listings-card-heading"><h2 id="listing-detail-title">Listing details</h2><button type="button" onClick={() => changeSelection(null)}>Close details</button></div>
+      <div className="listings-layout">
+        <Surface className="listings-toolbar" aria-label="Bộ lọc Listing">
+          <SectionHeading icon="filter" title="Bộ lọc" />
+          <label>Phạm vi<select value={scope} disabled={busy} onChange={event => { setScope(event.target.value as ListingScope); setStatus(""); changeSelection(null); setEditor(null); setFundedId(null); setCursors([undefined]); }}>
+            <option value="marketplace">Chợ GPU</option>
+            {session.role === "WORKER" && <option value="mine">Listing của tôi</option>}
+            {session.role === "ADMIN" && <option value="all">Tất cả Listing</option>}
+          </select></label>
+          {scope !== "marketplace" && <label>Trạng thái<select value={status} disabled={busy} onChange={event => { setStatus(event.target.value as ListingStatus | ""); changeSelection(null); setFundedId(null); setCursors([undefined]); }}>
+            <option value="">Tất cả trạng thái</option><option value="ACTIVE">Đang hoạt động</option><option value="PAUSED">Đang tạm dừng</option>
+          </select></label>}
+          <label>Model GPU trên trang này<input type="search" value={modelFilter} onChange={event => { setModelFilter(event.target.value); changeSelection(null); }} placeholder="Tìm trong trang đã tải" /></label>
+          <label>Nhà cung cấp trên trang này<input type="search" value={providerFilter} onChange={event => { setProviderFilter(event.target.value); changeSelection(null); }} placeholder="Tìm trong trang đã tải" /></label>
+          <button type="button" className="fx-button" disabled={loading || busy} onClick={resetPage}><Icon name="refresh" />Làm mới</button>
+        </Surface>
+        <div className="listings-results">
+          {loading && <p role="status">Đang tải Listing…</p>}
+          {!loading && !error && items.length === 0 && <EmptyState icon="layers" title="Không có Listing phù hợp." />}
+          {!loading && !error && items.length > 0 && visibleItems.length === 0 && <EmptyState icon="search" title="Không có Listing phù hợp trên trang này. Hãy xóa bộ lọc hoặc chuyển trang." />}
+          <section className="listings-grid" aria-label="Danh sách GPU Listing" aria-busy={loading}>
+            {visibleItems.map(item => <article className="listings-card" key={item.id}>
+              <GpuArt />
+              <div className="listings-card-main">
+                <h2>{item.gpu_model}</h2>
+                <ListingStatusPill status={item.status} />
+                <dl><dt>VRAM</dt><dd>{item.vram_gb} GB</dd><dt>Còn trống</dt><dd>{item.available_gpu_count} / {item.total_gpu_count}</dd><dt>Khả dụng</dt><dd>{gpuAvailability(item)}</dd></dl>
+              </div>
+              <div className="listings-card-side">
+                <p className="listings-provider-name"><Icon name="user" />Worker: {item.worker.display_name}</p>
+                <dl><dt>Uy tín (tỷ lệ thành công)</dt><dd>{formatSuccessRate(item.worker.reputation.success_rate)}</dd><dt>Giá mô phỏng/giờ</dt><dd>{item.mock_price_per_hour ?? "Chưa đặt"}</dd><dt>Giá thanh toán</dt><dd>{fundedPriceLabel(item)}</dd><dt>Nhà cung cấp sẵn sàng</dt><dd>{providerReadinessLabel(item)}</dd></dl>
+              </div>
+              <div className="listings-actions">
+                <button type="button" className="fx-button fx-button--primary" onClick={() => { revealDetail.current = true; changeSelection(item.id); }}>Xem chi tiết</button>
+                {actions(item)}
+              </div>
+            </article>)}
+          </section>
+          <nav className="listings-pagination" aria-label="Phân trang">
+            <button type="button" className="fx-button" disabled={cursors.length === 1 || loading || busy} onClick={() => { changeSelection(null); setCursors(values => values.slice(0, -1)); }}>Trang trước</button>
+            <span>Trang {cursors.length}</span>
+            <button type="button" className="fx-button" disabled={!nextCursor || loading || busy} onClick={() => { if (nextCursor) { changeSelection(null); setCursors(values => [...values, nextCursor]); } }}>Trang sau</button>
+          </nav>
+        </div>
+      </div>
+      {selectedId && <section
+        className="fx-surface listings-panel" aria-labelledby="listing-detail-title" ref={detailPanel}
+      >
+        <SectionHeading icon="layers" title="Chi tiết GPU" id="listing-detail-title"><button type="button" className="fx-button" onClick={() => changeSelection(null)}>Đóng chi tiết</button></SectionHeading>
         {detailError && <p role="alert" className="listings-error">{detailError}</p>}
-        {!detail && !detailError && <p role="status">Loading details…</p>}
-        {detail && <>
-          <h3>{detail.gpu_model}</h3><p>{detail.worker.display_name} · {detail.status}</p>
-          <dl><dt>VRAM</dt><dd>{detail.vram_gb} GB</dd><dt>Total GPUs</dt><dd>{detail.total_gpu_count}</dd><dt>Allocated</dt><dd>{detail.allocated_gpu_count}</dd><dt>GPU availability</dt><dd>{gpuAvailability(detail)}</dd><dt>Funded price</dt><dd>{fundedPriceLabel(detail)}</dd><dt>Provider readiness</dt><dd>{providerReadinessLabel(detail)}</dd><dt>Mock price/hour</dt><dd>{detail.mock_price_per_hour ?? "Not set"}</dd><dt>Reputation (success rate)</dt><dd>{detail.worker.reputation.success_rate ?? "N/A"}</dd></dl>
-          <p>{detail.accepting_jobs ? "Listing is accepting new jobs." : "Listing is paused for new jobs."} Available capacity is a snapshot, not a GPU reservation.</p>
-          <p className="listings-muted">Mock price is for simulation only.</p>
-        </>}
+        {!detail && !detailError && <p role="status">Đang tải chi tiết…</p>}
+        {detail && <div className="listings-detail">
+          <div className="listings-detail-art"><GpuArt /></div>
+          <div>
+            <h3>{detail.gpu_model}</h3>
+            <ListingStatusPill status={detail.status} />
+            <dl><dt>VRAM</dt><dd>{detail.vram_gb} GB</dd><dt>Tổng GPU</dt><dd>{detail.total_gpu_count}</dd><dt>Đã phân bổ</dt><dd>{detail.allocated_gpu_count}</dd><dt>Khả dụng</dt><dd>{gpuAvailability(detail)}</dd><dt>Worker</dt><dd>{detail.worker.display_name}</dd><dt>Uy tín (tỷ lệ thành công)</dt><dd>{formatSuccessRate(detail.worker.reputation.success_rate)}</dd></dl>
+          </div>
+          <div className="listings-detail-price">
+            <h3>Giá</h3>
+            <dl><dt>Giá mô phỏng/giờ</dt><dd>{detail.mock_price_per_hour ?? "Chưa đặt"}</dd><dt>Giá thanh toán</dt><dd>{fundedPriceLabel(detail)}</dd><dt>Nhà cung cấp sẵn sàng</dt><dd>{providerReadinessLabel(detail)}</dd></dl>
+            <p className="fx-hint">Giá mô phỏng chỉ dùng cho mô phỏng.</p>
+            {session.role === "CLIENT" && detail.accepting_jobs && <a className="fx-action-link fx-action-link--primary" href="#/jobs">Tới trang gửi Job<Icon name="arrow" /></a>}
+          </div>
+          <p className="listings-detail-note">{detail.accepting_jobs ? "Listing đang nhận Job mới." : "Listing đang tạm dừng, không nhận Job mới."} Số GPU còn trống là ảnh chụp, không phải giữ chỗ GPU; hệ thống kiểm tra lại khi gửi.</p>
+        </div>}
       </section>}
+      {scope === "marketplace" && <Notice tone="brand" title="Giá thanh toán và báo giá: chờ tích hợp">Giá mô phỏng chỉ dùng cho mô phỏng, không phải báo giá thanh toán. Trạng thái sẵn sàng và báo giá chưa khả dụng cho tới khi nhà cung cấp được kết nối.</Notice>}
+      {pausing && <ConfirmDialog
+        title="Tạm dừng Listing?"
+        confirmLabel="Xác nhận tạm dừng"
+        onClose={() => setPausing(null)}
+        onConfirm={() => { setPausing(null); changeStatus(pausing); }}
+      >
+        <p>{pausing.gpu_model}: chặn Job mới; Job đang chạy vẫn tiếp tục cho đến khi hoàn tất.</p>
+      </ConfirmDialog>}
     </section>
   );
 }

@@ -4,15 +4,19 @@ import type { AuthUser } from "../../api/auth";
 import { jobsScopeForRole, JobsApiError, JOB_STATUSES } from "../../api/jobs";
 import type { JobResponse, JobsApi, JobStatus } from "../../api/jobs";
 import { JobStatusBadge, safeJobErrorMessage } from "../jobs/JobsPage";
-import { PageIntro, Surface } from "../design-system/components";
-import "./client-dashboard.css";
+import { jobStatusLabels } from "../jobs/labels";
+import { EmptyState, PageIntro, SectionHeading, StatCard, StatusPill, Surface } from "../design-system/components";
+import { formatDateTime } from "../design-system/format";
+import { Icon } from "../design-system/icons";
+import type { IconName } from "../design-system/icons";
+import "./dashboard.css";
 
-const statusLabels: Record<JobStatus, string> = {
-  QUEUED: "Queued",
-  RUNNING: "Running",
-  COMPLETED: "Completed",
-  FAILED: "Failed",
-  CANCELLED: "Cancelled",
+const statusCards: Record<JobStatus, { icon: IconName; tone: "pending" | "info" | "success" | "error" | "neutral" }> = {
+  QUEUED: { icon: "clock", tone: "pending" },
+  RUNNING: { icon: "play", tone: "info" },
+  COMPLETED: { icon: "check", tone: "success" },
+  FAILED: { icon: "close", tone: "error" },
+  CANCELLED: { icon: "ban", tone: "neutral" },
 };
 
 type DashboardResult = {
@@ -23,7 +27,7 @@ type DashboardResult = {
 
 function errorMessage(error: unknown): string {
   if (error instanceof JobsApiError) return safeJobErrorMessage(error);
-  return "Jobs could not be loaded. Please try again.";
+  return "Không tải được Job. Hãy thử lại.";
 }
 
 export function ClientDashboard({ api, user }: { api: JobsApi; user: AuthUser }) {
@@ -58,81 +62,77 @@ export function ClientDashboard({ api, user }: { api: JobsApi; user: AuthUser })
   ])) as Record<JobStatus, number>;
 
   return (
-    <div className="client-dashboard">
-      <PageIntro
-        eyebrow="Your workspace"
-        title="Client Dashboard"
-        description="A current snapshot of your Jobs and shortcuts to the marketplace workspace."
-        actions={<a className="fx-action-link fx-action-link--primary" href="#/listings">Browse GPU Listings</a>}
-      />
+    <div className="fx-dashboard">
+      <PageIntro crumbs={["Client", "Tổng quan"]} title="Tổng quan" />
+      <div className="fx-dashboard-grid">
+        <div>
+          <section className="fx-welcome" aria-labelledby="client-welcome">
+            <h2 id="client-welcome">Chào mừng đến với Foxism GPU Marketplace!</h2>
+            <p>Tìm, so sánh GPU và gửi các Job mô phỏng của bạn.</p>
+            <a className="fx-action-link fx-action-link--primary" href="#/listings">Khám phá Chợ GPU<Icon name="arrow" /></a>
+          </section>
 
-      <nav className="client-dashboard__actions" aria-label="Quick navigation">
-        <a className="fx-action-link" href="#/jobs">View Jobs</a>
-        <a className="fx-action-link" href="#/history">View Job History</a>
-      </nav>
-
-      <Surface className="client-dashboard__summary">
-        <div className="client-dashboard__section-heading">
-          <div>
-            <p className="fx-eyebrow">Live API snapshot</p>
-            <h2>Job status</h2>
-          </div>
-          <div className="client-dashboard__snapshot-actions">
-            {currentResult?.error === null && <span className="client-dashboard__scope">Loaded results only</span>}
-            <button
-              type="button"
-              className="client-dashboard__refresh"
-              disabled={!currentResult || currentResult.error !== null}
-              onClick={() => setReload((version) => version + 1)}
-            >Refresh Jobs</button>
-          </div>
-        </div>
-
-        {!currentResult && <p role="status">Loading your Jobs…</p>}
-        {currentResult && currentResult.error !== null && (
-          <div className="client-dashboard__error" role="alert">
-            <p>{errorMessage(currentResult.error)}</p>
-            <button type="button" onClick={() => setReload((version) => version + 1)}>Retry Jobs</button>
-          </div>
-        )}
-        {currentResult?.error === null && (
-          <>
-            <div className="client-dashboard__metrics" role="group" aria-label="Loaded Job status counts">
-              {JOB_STATUSES.map((status) => (
-                <div className="client-dashboard__metric" key={status}>
-                  <span>{statusLabels[status]}</span>
-                  <strong>{counts[status]}</strong>
-                </div>
-              ))}
+          {currentResult && currentResult.error !== null && (
+            <div className="fx-alert" role="alert">
+              <p>{errorMessage(currentResult.error)}</p>
+              <button type="button" className="fx-button" onClick={() => setReload((version) => version + 1)}>Tải lại Job</button>
             </div>
-            <p className="client-dashboard__scope-note">
-              Counts reflect only the {jobs.length} Jobs loaded in this snapshot. More Jobs may be available.
-            </p>
-            <div className="client-dashboard__activity-heading">
-              <h3>Recent Jobs</h3>
-              <a href="#/jobs">Open full list</a>
-            </div>
-            {jobs.length === 0 ? (
-              <p className="client-dashboard__empty">No Jobs are available in this view yet.</p>
+          )}
+          {currentResult?.error === null && (
+            <>
+              <div className="fx-stats" role="group" aria-label="Số Job đã tải theo trạng thái">
+                {JOB_STATUSES.map((status) => (
+                  <StatCard key={status} {...statusCards[status]} label={jobStatusLabels[status]} value={counts[status]} />
+                ))}
+              </div>
+              <p className="fx-hint">Số liệu chỉ tính trên {jobs.length} Job đã tải trong lần này; có thể còn Job khác.</p>
+            </>
+          )}
+
+          <Surface>
+            <SectionHeading icon="briefcase" title="Job gần đây">
+              <button
+                type="button"
+                className="fx-button"
+                disabled={!currentResult || currentResult.error !== null}
+                onClick={() => setReload((version) => version + 1)}
+              ><Icon name="refresh" />Làm mới Job</button>
+            </SectionHeading>
+            {!currentResult && <p role="status">Đang tải Job của bạn…</p>}
+            {currentResult?.error === null && (jobs.length === 0 ? (
+              <EmptyState title="Bạn chưa có Job nào">
+                <p>Hãy khám phá Chợ GPU để chọn tài nguyên và tạo Job mô phỏng.</p>
+              </EmptyState>
             ) : (
-              <ul className="client-dashboard__activity" aria-label="Recent Jobs">
+              <ul className="fx-rows fx-job-rows" aria-label="Job gần đây">
                 {jobs.slice(0, 5).map((job) => (
                   <li key={job.id}>
-                    <div className="client-dashboard__activity-main">
-                      <a href={`#/jobs/${job.id}`} aria-label={`Open details for Job ${job.id}`}>{job.id}</a>
-                      <span>Listing {job.listing_id}</span>
-                    </div>
-                    <div className="client-dashboard__activity-meta">
-                      <JobStatusBadge status={job.status} />
-                      <time dateTime={job.submitted_at}>{new Date(job.submitted_at).toLocaleString()}</time>
-                    </div>
+                    <span>
+                      <a className="fx-id" href={`#/jobs/${job.id}`} aria-label={`Xem chi tiết Job ${job.id}`}>{job.id}</a>
+                      <small className="fx-id">Listing {job.listing_id}</small>
+                    </span>
+                    <JobStatusBadge status={job.status} />
+                    <time dateTime={job.submitted_at}>{formatDateTime(job.submitted_at)}</time>
+                    <small>{job.gpu_count} GPU</small>
                   </li>
                 ))}
               </ul>
-            )}
-          </>
-        )}
-      </Surface>
+            ))}
+            <a className="fx-text-link" href="#/jobs">Xem tất cả Job<Icon name="arrow" /></a>
+          </Surface>
+        </div>
+        <div>
+          <Surface>
+            <SectionHeading icon="wallet" title="Ví và thanh toán"><StatusPill tone="pending">Chờ backend</StatusPill></SectionHeading>
+            <p className="fx-hint">Chức năng ví sẽ khả dụng sau khi hệ thống thanh toán được tích hợp.</p>
+          </Surface>
+          <Surface>
+            <SectionHeading icon="history" title="Job đã kết thúc" />
+            <p className="fx-hint">Tra cứu, xuất CSV và xem tranh chấp của các Job đã hoàn thành, thất bại hoặc đã hủy.</p>
+            <a className="fx-text-link" href="#/history">Xem lịch sử Job<Icon name="arrow" /></a>
+          </Surface>
+        </div>
+      </div>
     </div>
   );
 }

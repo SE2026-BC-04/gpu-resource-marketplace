@@ -3,6 +3,7 @@ import type { FormEvent } from "react";
 
 import { ListingsApiError } from "../../api/listings";
 import type { FundedPriceSnapshot, ListingsApi } from "../../api/listings";
+import { SectionHeading } from "../design-system/components";
 
 const maxUint256 = String(2n ** 256n - 1n);
 // A browser request may still commit on the server after the editor unmounts.
@@ -53,7 +54,7 @@ export function FundedPriceEditor({ listingId, api, sharedBusy, acquireMutation,
           setValue(result.price_per_gpu_second_base_units ?? "");
         }
       } catch (failure) {
-        if (!controller.signal.aborted && isCurrent()) setError(failure instanceof Error ? failure.message : "Funded price unavailable.");
+        if (!controller.signal.aborted && isCurrent()) setError(failure instanceof Error ? failure.message : "Giá thanh toán chưa khả dụng.");
       } finally {
         if (!controller.signal.aborted && isCurrent()) setLoading(false);
       }
@@ -80,7 +81,7 @@ export function FundedPriceEditor({ listingId, api, sharedBusy, acquireMutation,
       return !controller.signal.aborted && isCurrent();
     } catch (failure) {
       if (!controller.signal.aborted && isCurrent()) {
-        setError(failure instanceof Error ? failure.message : "Funded price unavailable.");
+        setError(failure instanceof Error ? failure.message : "Giá thanh toán chưa khả dụng.");
       }
       return false;
     } finally {
@@ -91,7 +92,7 @@ export function FundedPriceEditor({ listingId, api, sharedBusy, acquireMutation,
   async function write(price: string | null) {
     if (!snapshot || saving.current !== null || loading || pendingWrites.has(listingId)) return;
     if (price !== null && !validPrice(price)) {
-      setError("Enter a canonical positive integer amount in base units (up to uint256).");
+      setError("Nhập số nguyên dương dạng chuẩn theo đơn vị cơ sở (tối đa uint256).");
       return;
     }
     const release = acquireMutation();
@@ -111,7 +112,7 @@ export function FundedPriceEditor({ listingId, api, sharedBusy, acquireMutation,
       if (!controller.signal.aborted && isCurrent()) {
         setLoaded({ api, listingId, snapshot: updated });
         setValue(updated.price_per_gpu_second_base_units ?? "");
-        setNotice("Stored funded price refreshed. This does not confirm provider readiness or a quote.");
+        setNotice("Đã tải lại giá thanh toán đã lưu. Điều này không xác nhận nhà cung cấp sẵn sàng hay có báo giá.");
       }
     } catch (failure) {
       if (controller.signal.aborted || !isCurrent()) return;
@@ -121,11 +122,11 @@ export function FundedPriceEditor({ listingId, api, sharedBusy, acquireMutation,
         const reloaded = await refresh();
         if (isCurrent()) setError(reloaded
           ? ambiguous
-            ? "The write result is uncertain. Current stored values were reloaded; review and edit again."
-            : "Listing changed. Current stored values were reloaded; review and edit again."
-          : "The write result could not be confirmed. Refresh stored price before editing again.");
+            ? "Chưa rõ kết quả ghi. Đã tải lại giá trị đang lưu; hãy xem lại rồi chỉnh sửa lần nữa."
+            : "Listing đã thay đổi. Đã tải lại giá trị đang lưu; hãy xem lại rồi chỉnh sửa lần nữa."
+          : "Không xác nhận được kết quả ghi. Hãy tải lại giá đã lưu trước khi chỉnh sửa lần nữa.");
       } else {
-        setError(failure instanceof Error ? failure.message : "Unable to update funded price.");
+        setError(failure instanceof Error ? failure.message : "Không cập nhật được giá thanh toán.");
       }
     } finally {
       if (saving.current === generation) {
@@ -143,27 +144,27 @@ export function FundedPriceEditor({ listingId, api, sharedBusy, acquireMutation,
     void write(value);
   }
 
-  return <section className="listings-panel" aria-label="Funded price editor">
-    <h2>Funded price</h2>
-    <p>Stored price in base units per GPU second. A configured price does not mean this provider is ready for funded jobs.</p>
-    {loading && <p role="status">Loading stored funded price…</p>}
-    {snapshot && <p>Listing version: {snapshot.listing_version} · Price version: {snapshot.price_version}</p>}
+  return <section className="fx-surface listings-panel" aria-label="Chỉnh sửa giá thanh toán">
+    <SectionHeading icon="wallet" title="Giá thanh toán" />
+    <p>Giá lưu theo đơn vị cơ sở cho mỗi GPU giây. Có giá không có nghĩa nhà cung cấp đã sẵn sàng nhận Job có thanh toán.</p>
+    {loading && <p role="status">Đang tải giá thanh toán đã lưu…</p>}
+    {snapshot && <p>Phiên bản Listing: {snapshot.listing_version} · Phiên bản giá: {snapshot.price_version}</p>}
     {error && <p role="alert" className="listings-error">{error}</p>}
     {notice && <p role="status">{notice}</p>}
     {snapshot && <form onSubmit={submit}>
-      <label>Price per GPU second (base units)
+      <label>Giá mỗi GPU giây (đơn vị cơ sở)
         <input inputMode="numeric" autoComplete="off" value={value} disabled={busy || sharedBusy || loading}
-          onChange={event => setValue(event.target.value)} placeholder="Not configured" />
+          onChange={event => setValue(event.target.value)} placeholder="Chưa cấu hình" />
       </label>
-      <div className="listings-actions">
-        <button type="submit" disabled={busy || sharedBusy || loading}>{busy ? "Saving…" : "Set price"}</button>
-        <button type="button" disabled={busy || sharedBusy || loading || snapshot.price_per_gpu_second_base_units === null}
-          onClick={() => { void write(null); }}>Clear price</button>
+      <div className="listings-form-actions">
+        <button type="submit" className="fx-button fx-button--primary" disabled={busy || sharedBusy || loading}>{busy ? "Đang lưu…" : "Đặt giá"}</button>
+        <button type="button" className="fx-button" disabled={busy || sharedBusy || loading || snapshot.price_per_gpu_second_base_units === null}
+          onClick={() => { void write(null); }}>Xóa giá</button>
       </div>
     </form>}
-    <div className="listings-actions">
-      <button type="button" disabled={busy || sharedBusy || loading} onClick={() => { void refresh(); }}>Refresh stored price</button>
-      <button type="button" disabled={busy || sharedBusy} onClick={onClose}>Close</button>
+    <div className="listings-form-actions">
+      <button type="button" className="fx-button" disabled={busy || sharedBusy || loading} onClick={() => { void refresh(); }}>Tải lại giá đã lưu</button>
+      <button type="button" className="fx-button" disabled={busy || sharedBusy} onClick={onClose}>Đóng</button>
     </div>
   </section>;
 }

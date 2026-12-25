@@ -4,6 +4,7 @@ import type { AuthUser } from "../../api/auth";
 import { createJobsApi, jobsScopeForRole, JobsApiError } from "../../api/jobs";
 import type { JobResponse } from "../../api/jobs";
 import type { SessionStore } from "../../api/session";
+import { Icon } from "../design-system/icons";
 import { downloadJobHistoryCsv } from "./jobHistoryExport";
 
 const HISTORY_STATUSES = new Set<JobResponse["status"]>(["COMPLETED", "FAILED", "CANCELLED"]);
@@ -64,7 +65,7 @@ function ClientJobHistoryExportAction({ session, user }: { session: SessionStore
       if (signal.aborted) return;
       setState({
         status: "error",
-        message: error instanceof JobsApiError ? error.message : "Job history could not be exported. Please try again.",
+        message: error instanceof JobsApiError ? error.message : "Không xuất được lịch sử Job. Hãy thử lại.",
       });
     } finally {
       if (activeRequest.current === controller) activeRequest.current = null;
@@ -78,18 +79,18 @@ function ClientJobHistoryExportAction({ session, user }: { session: SessionStore
   }
 
   return (
-    <section className="fx-history-export" aria-label="Job history export">
-      <button type="button" disabled={state.status === "loading"} onClick={exportHistory}>
-        {state.status === "loading" ? "Preparing Job history…" : "Export Job History (CSV)"}
+    <section className="fx-history-export" aria-label="Xuất lịch sử Job">
+      <button type="button" className="fx-button" disabled={state.status === "loading"} onClick={exportHistory}>
+        <Icon name="download" />{state.status === "loading" ? "Đang chuẩn bị lịch sử Job…" : "Xuất CSV"}
       </button>
       {state.status === "loading" && (
         <>
-          <p role="status">Loading page {state.pages + 1}; {state.jobs} terminal Jobs collected. No file is created until every page loads.</p>
-          <button className="fx-history-export__cancel" type="button" onClick={cancelExport}>Cancel export</button>
+          <p role="status">Đang tải trang {state.pages + 1}; đã gom {state.jobs} Job đã kết thúc. Chỉ tạo tệp khi mọi trang đã tải xong.</p>
+          <button className="fx-button" type="button" onClick={cancelExport}>Hủy xuất</button>
         </>
       )}
-      {state.status === "done" && <p role="status">{state.count === 0 ? "No terminal Jobs to export." : `Exported ${state.count} terminal Jobs.`}</p>}
-      {state.status === "cancelled" && <p role="status">Export canceled. No file was created.</p>}
+      {state.status === "done" && <p role="status">{state.count === 0 ? "Không có Job đã kết thúc để xuất." : `Đã xuất ${state.count} Job đã kết thúc.`}</p>}
+      {state.status === "cancelled" && <p role="status">Đã hủy xuất. Không tạo tệp nào.</p>}
       {state.status === "error" && <p role="alert">{state.message}</p>}
     </section>
   );

@@ -54,9 +54,9 @@ describe("Client Job history export action", () => {
     createJobsApiMock.mockReturnValue(apiWith(listJobs));
     render(<JobHistoryExportAction session={SESSION} user={CLIENT} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Export Job History (CSV)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Xuất CSV" }));
 
-    expect(await screen.findByText("Exported 2 terminal Jobs.")).toBeInTheDocument();
+    expect(await screen.findByText("Đã xuất 2 Job đã kết thúc.")).toBeInTheDocument();
     expect(listJobs).toHaveBeenNthCalledWith(1, { scope: "mine", limit: 100 }, expect.any(AbortSignal));
     expect(listJobs).toHaveBeenNthCalledWith(2, { scope: "mine", limit: 100, cursor: "cursor-2" }, expect.any(AbortSignal));
     expect(downloadCsvMock).toHaveBeenCalledOnce();
@@ -71,9 +71,9 @@ describe("Client Job history export action", () => {
     createJobsApiMock.mockReturnValue(apiWith(listJobs));
     render(<JobHistoryExportAction session={SESSION} user={CLIENT} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Export Job History (CSV)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Xuất CSV" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Job history could not be exported. Please try again.");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Không xuất được lịch sử Job. Hãy thử lại.");
     expect(screen.getByRole("alert")).not.toHaveTextContent("untrusted backend detail");
     expect(downloadCsvMock).not.toHaveBeenCalled();
   });
@@ -85,9 +85,9 @@ describe("Client Job history export action", () => {
     createJobsApiMock.mockReturnValue(apiWith(listJobs));
     render(<JobHistoryExportAction session={SESSION} user={CLIENT} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Export Job History (CSV)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Xuất CSV" }));
 
-    expect(await screen.findByText("No terminal Jobs to export.")).toBeInTheDocument();
+    expect(await screen.findByText("Không có Job đã kết thúc để xuất.")).toBeInTheDocument();
     expect(downloadCsvMock).not.toHaveBeenCalled();
   });
 
@@ -100,17 +100,17 @@ describe("Client Job history export action", () => {
     createJobsApiMock.mockReturnValue(apiWith(listJobs));
     render(<JobHistoryExportAction session={SESSION} user={CLIENT} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Export Job History (CSV)" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Cancel export" }));
+    fireEvent.click(screen.getByRole("button", { name: "Xuất CSV" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Hủy xuất" }));
 
     expect(requestSignal?.aborted).toBe(true);
-    expect(await screen.findByText("Export canceled. No file was created.")).toBeInTheDocument();
+    expect(await screen.findByText("Đã hủy xuất. Không tạo tệp nào.")).toBeInTheDocument();
     expect(downloadCsvMock).not.toHaveBeenCalled();
   });
 
   it("does not expose the Client export control to other roles", () => {
     render(<JobHistoryExportAction session={SESSION} user={{ ...CLIENT, role: "WORKER" }} />);
-    expect(screen.queryByRole("button", { name: /Export Job History/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Xuất CSV/ })).not.toBeInTheDocument();
     expect(createJobsApiMock).not.toHaveBeenCalled();
   });
 });

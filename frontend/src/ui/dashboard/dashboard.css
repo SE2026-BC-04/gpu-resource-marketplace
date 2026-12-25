@@ -1,0 +1,25 @@
+.fx-dashboard { display: grid; gap: 18px; }
+.fx-welcome {
+  display: grid; min-height: 176px; align-content: center; justify-items: start; gap: 12px; padding: 20px min(40%, 300px) 20px 22px;
+  border: 1px solid var(--fx-border); border-radius: var(--fx-radius-lg);
+  background: linear-gradient(90deg, var(--fx-surface) 55%, transparent), url("../assets/gpu-hero.webp") right center / auto 108% no-repeat, var(--fx-surface);
+}
+.fx-welcome h2 { margin: 0; font-size: 1.5rem; line-height: 1.3; }
+.fx-welcome p { margin: 0; color: var(--fx-muted); line-height: 1.55; }
+.fx-job-rows > li { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) auto; }
+.fx-listing-rows > li { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1.2fr) auto; }
+.fx-job-rows > li > span:first-child, .fx-listing-rows > li > span:first-child { display: grid; min-width: 0; gap: 3px; }
+.fx-components { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 16px 0 0; padding: 0; list-style: none; }
+.fx-components li { display: flex; min-width: 0; align-items: center; gap: 14px; padding: 16px; border: 1px solid var(--fx-border); border-radius: var(--fx-radius-md); background: var(--fx-surface-raised); }
+.fx-components li > .fx-icon { width: 30px; height: 30px; color: var(--fx-brand); }
+.fx-components li > div { display: grid; gap: 6px; }
+.fx-dashboard-grid .fx-stats { grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); }
+.fx-dashboard-grid .fx-stat { gap: 11px; padding: 14px 12px; }
+@media (max-width: 760px) {
+  .fx-job-rows > li, .fx-listing-rows > li { grid-template-columns: minmax(0, 1fr) auto; }
+  .fx-components { grid-template-columns: 1fr; gap: 10px; }
+}
+@media (max-width: 620px) {
+  .fx-welcome { padding-right: 22px; background: var(--fx-surface); }
+  .fx-welcome .fx-action-link { width: 100%; }
+}

@@ -86,7 +86,7 @@ describe("Listings authenticated API boundary", () => {
 
   it("maps public error codes without displaying raw server messages", async () => {
     const api = createListingsApi(() => "test-token", vi.fn(), vi.fn(async () => json({ error: { code: "LISTING_CAPACITY_BELOW_QUEUED_MAX", message: "secret-sql-password" } }, 409)));
-    await expect(api.patch(LISTING_ID, { total_gpu_count: 2 })).rejects.toThrow("largest queued request");
+    await expect(api.patch(LISTING_ID, { total_gpu_count: 2 })).rejects.toThrow("yêu cầu lớn nhất đang chờ");
     try { await api.patch(LISTING_ID, { total_gpu_count: 2 }); } catch (error) {
       expect(String(error)).not.toContain("secret-sql-password");
     }
@@ -111,7 +111,7 @@ describe("Listings authenticated API boundary", () => {
     const api = createListingsApi(() => "test-token", unauthorized, fetcher);
     const input = { gpu_model: "A100", vram_gb: 80, total_gpu_count: 8 };
     const action = method === "create" ? api.create(input) : api.patch(LISTING_ID, input);
-    await expect(action).rejects.toMatchObject({ code: "PAYLOAD_TOO_LARGE", status: 413, message: "The request is too large. Shorten it and try again." });
+    await expect(action).rejects.toMatchObject({ code: "PAYLOAD_TOO_LARGE", status: 413, message: "Yêu cầu quá lớn. Hãy rút gọn rồi thử lại." });
     expect(fetcher).toHaveBeenCalledOnce();
     expect(unauthorized).not.toHaveBeenCalled();
   });
@@ -134,7 +134,7 @@ describe("Listings authenticated API boundary", () => {
     const api = createListingsApi(() => "test-token", unauthorized, fetcher);
     await expect(api.create({ gpu_model: "A100", vram_gb: 80, total_gpu_count: 8 })).rejects.toMatchObject({
       code, status, requestId,
-      message: expect.stringContaining("open My Listings and refresh before creating again"),
+      message: expect.stringContaining("hãy mở Listing của tôi và làm mới trước khi tạo lại"),
     });
     expect(fetcher).toHaveBeenCalledOnce();
     expect(unauthorized).not.toHaveBeenCalled();
@@ -144,7 +144,7 @@ describe("Listings authenticated API boundary", () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response("not JSON", { status: 201 }));
     const api = createListingsApi(() => "test-token", vi.fn(), fetcher);
     await expect(api.create({ gpu_model: "A100", vram_gb: 80, total_gpu_count: 8 })).rejects.toMatchObject({
-      code: "INVALID_RESPONSE", status: 201, message: expect.stringContaining("before creating again"),
+      code: "INVALID_RESPONSE", status: 201, message: expect.stringContaining("trước khi tạo lại"),
     });
     expect(fetcher).toHaveBeenCalledOnce();
   });
@@ -163,7 +163,7 @@ describe("Listings authenticated API boundary", () => {
     expect(error).toBeInstanceOf(ListingsApiError);
     expect(error).toMatchObject({
       code: "INVALID_RESPONSE", status: 503, requestId,
-      message: expect.stringContaining("before creating again"),
+      message: expect.stringContaining("trước khi tạo lại"),
     });
     expect(String(error)).not.toContain("private-response-secret");
     expect(String(error)).not.toContain("untrusted-request-text");

@@ -14,7 +14,7 @@ const USER: AuthUser = {
 };
 
 beforeEach(() => {
-  window.location.hash = "";
+  window.location.hash = "#/login";
 });
 
 afterEach(cleanup);
@@ -57,23 +57,35 @@ describe("Foxism route foundation", () => {
 
   it("shows the App Shell and truthful Explorer setup state, then navigates locally", async () => {
     signIn();
-    await screen.findByRole("heading", { name: "Client Dashboard" });
-    expect(screen.getByRole("button", { name: "Export Job History (CSV)" })).toBeInTheDocument();
+    await screen.findByRole("heading", { name: "Tổng quan" });
     fireEvent.click(screen.getByRole("link", { name: "Explorer" }));
 
-    expect(await screen.findByRole("heading", { name: "Blockchain Explorer" })).toBeInTheDocument();
-    expect(screen.getByText("Network connection is not configured")).toBeInTheDocument();
-    expect(screen.getByText("No chain, wallet, token or transaction data is available in this preview.")).toBeInTheDocument();
-    expect(screen.queryByText(/block height|wallet balance|transaction count/i)).not.toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Explorer công khai" })).toBeInTheDocument();
+    expect(screen.getByText("Mạng chưa được cấu hình")).toBeInTheDocument();
+    expect(screen.getByText("Chưa có dữ liệu chuỗi, ví, token hay giao dịch nào trong bản này.")).toBeInTheDocument();
+    expect(screen.queryByText(/chiều cao khối|số dư|số giao dịch/i)).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Explorer" })).toHaveAttribute("aria-current", "page");
 
-    fireEvent.click(screen.getByRole("link", { name: "Skip to content" }));
+    fireEvent.click(screen.getByRole("link", { name: "Tới nội dung chính" }));
     expect(document.activeElement).toHaveAttribute("id", "main-content");
-    expect(screen.getByRole("heading", { name: "Blockchain Explorer" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Explorer công khai" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("link", { name: "My Jobs" }));
-    expect(await screen.findByRole("heading", { name: "My Jobs" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "My Jobs" })).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByRole("link", { name: "Job của tôi" }));
+    expect(await screen.findByRole("heading", { name: "Job của tôi" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Job của tôi" })).toHaveAttribute("aria-current", "page");
+
+    fireEvent.click(screen.getByRole("link", { name: "Lịch sử Job" }));
+    expect(await screen.findByRole("button", { name: "Xuất CSV" })).toBeInTheDocument();
+  });
+
+  it("opens and closes the navigation from the menu button", async () => {
+    signIn();
+    const menu = await screen.findByRole("button", { name: "Menu" });
+    expect(menu).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(menu);
+    expect(menu).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByRole("link", { name: "Explorer" }));
+    expect(menu).toHaveAttribute("aria-expanded", "false");
   });
 
   it("exposes the truthful public Explorer route without creating an authenticated session", async () => {
@@ -86,15 +98,16 @@ describe("Foxism route foundation", () => {
     const session = createSessionStore(api);
     render(<App session={session} />);
 
-    expect(await screen.findByRole("heading", { name: "Blockchain Explorer" })).toBeInTheDocument();
-    expect(screen.getByText("Network connection is not configured")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Foxism home" })).toHaveAttribute("href", "#/");
+    expect(await screen.findByRole("heading", { name: "Explorer công khai" })).toBeInTheDocument();
+    expect(screen.getByText("Mạng chưa được cấu hình")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Trang chủ Foxism" })).toHaveAttribute("href", "#/home");
     expect(screen.queryByRole("button", { name: "Đăng nhập" })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Tài khoản hiện tại" })).not.toBeInTheDocument();
     expect(session.getState().status).toBe("signed-out");
   });
 
-  it("links the public landing page to Explorer and gives the sign-in form a named landmark", () => {
+  it("shows the landing page first and opens a named sign-in landmark from it", async () => {
+    window.location.hash = "";
     const api: AuthApi = {
       login: async () => ({ accessToken: TOKEN, expiresInSeconds: 900, user: USER }),
       me: async () => USER,
@@ -102,8 +115,10 @@ describe("Foxism route foundation", () => {
     };
     render(<App session={createSessionStore(api)} />);
 
-    expect(screen.getByRole("heading", { name: "GPU Resource Marketplace" })).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Sign in to the marketplace" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Public Explorer" })).toHaveAttribute("href", "#/explorer");
+    expect(screen.getByRole("heading", { name: /Khám phá tài nguyên GPU/ })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Mật khẩu")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Explorer" })).toHaveAttribute("href", "#/explorer");
+    fireEvent.click(screen.getByRole("link", { name: "Đăng nhập" }));
+    expect(await screen.findByRole("region", { name: "Đăng nhập vào Foxism" })).toBeInTheDocument();
   });
 });

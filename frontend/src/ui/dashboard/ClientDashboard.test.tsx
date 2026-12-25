@@ -42,16 +42,16 @@ describe("ClientDashboard", () => {
 
     render(<ClientDashboard api={api} user={CLIENT} />);
 
-    expect(await screen.findByRole("heading", { name: "Client Dashboard" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Tổng quan" })).toBeInTheDocument();
     expect(api.listJobs).toHaveBeenCalledWith({ scope: "mine", limit: 20 }, expect.any(AbortSignal));
-    const counts = screen.getByRole("group", { name: "Loaded Job status counts" });
-    for (const label of ["Queued", "Running", "Completed", "Failed", "Cancelled"]) {
+    const counts = screen.getByRole("group", { name: "Số Job đã tải theo trạng thái" });
+    for (const label of ["Đang chờ", "Đang chạy", "Hoàn thành", "Thất bại", "Đã hủy"]) {
       expect(counts).toHaveTextContent(new RegExp(`${label}\\s*1`));
     }
-    expect(screen.getByText(/counts reflect only the 5 Jobs loaded/i)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Open details for Job 33333333-3333-4333-8333-333333333331" })).toHaveAttribute("href", "#/jobs/33333333-3333-4333-8333-333333333331");
-    expect(screen.getByRole("link", { name: "View Job History" })).toHaveAttribute("href", "#/history");
-    expect(screen.queryByText(/wallet|revenue|GPU usage/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/chỉ tính trên 5 Job đã tải/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Xem chi tiết Job 33333333-3333-4333-8333-333333333331" })).toHaveAttribute("href", "#/jobs/33333333-3333-4333-8333-333333333331");
+    expect(screen.getByRole("link", { name: "Xem lịch sử Job" })).toHaveAttribute("href", "#/history");
+    expect(screen.queryByText(/doanh thu|số dư|mức sử dụng GPU/i)).not.toBeInTheDocument();
   });
 
   it("keeps loading and empty states truthful, then permits a retry after a safe error", async () => {
@@ -61,12 +61,12 @@ describe("ClientDashboard", () => {
       .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     render(<ClientDashboard api={apiWith(listJobs)} user={CLIENT} />);
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("The service is temporarily unavailable.");
-    fireEvent.click(screen.getByRole("button", { name: "Retry Jobs" }));
-    expect(await screen.findByText("Loading your Jobs…")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Dịch vụ tạm thời chưa sẵn sàng.");
+    fireEvent.click(screen.getByRole("button", { name: "Tải lại Job" }));
+    expect(await screen.findByText("Đang tải Job của bạn…")).toBeInTheDocument();
     await act(async () => finish({ items: [], next_cursor: null }));
-    expect(await screen.findByText("No Jobs are available in this view yet.")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Browse GPU Listings" })).toHaveAttribute("href", "#/listings");
+    expect(await screen.findByText("Bạn chưa có Job nào")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Khám phá Chợ GPU" })).toHaveAttribute("href", "#/listings");
   });
 
   it("does not display a stale response after the authenticated identity changes", async () => {
@@ -92,11 +92,11 @@ describe("ClientDashboard", () => {
 
     render(<ClientDashboard api={api} user={CLIENT} />);
 
-    const refresh = screen.getByRole("button", { name: "Refresh Jobs" });
+    const refresh = screen.getByRole("button", { name: "Làm mới Job" });
     expect(refresh).toBeDisabled();
     await waitFor(() => expect(pending).toHaveLength(1));
     await act(async () => pending[0]({ items: [first], next_cursor: "opaque-next" }));
-    expect(await screen.findByRole("link", { name: `Open details for Job ${first.id}` })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: `Xem chi tiết Job ${first.id}` })).toBeInTheDocument();
     expect(refresh).toBeEnabled();
 
     fireEvent.click(refresh);
@@ -106,8 +106,8 @@ describe("ClientDashboard", () => {
     expect(listJobs).toHaveBeenCalledTimes(2);
     await act(async () => pending[1]({ items: [refreshed], next_cursor: null }));
 
-    expect(await screen.findByRole("link", { name: `Open details for Job ${refreshed.id}` })).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: `Open details for Job ${first.id}` })).not.toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: `Xem chi tiết Job ${refreshed.id}` })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: `Xem chi tiết Job ${first.id}` })).not.toBeInTheDocument();
     expect(listJobs).toHaveBeenCalledTimes(2);
     expect(listJobs).toHaveBeenNthCalledWith(2, { scope: "mine", limit: 20 }, expect.any(AbortSignal));
   });

@@ -206,18 +206,18 @@ function authOf(requests: SeenRequest[], method: string, path: string): (string 
 test("E2-01/03/06/07/08/14: Login, Bearer use, storage, console and Logout", async ({ context, page }) => {
   const recorder = new Recorder();
   recorder.attach(context);
-  await page.goto("/");
+  await page.goto("/#/login");
 
   const beforeLogin = await recorder.mark();
   const token = await signIn(page, clientLogin, password);
 
   // E2-01: role from the database is shown; exactly one Login, then /me confirms it.
   await expect(page.getByRole("region", { name: "Tài khoản hiện tại" })).toContainText("Client — thuê GPU");
-  await expect(page.getByRole("heading", { name: "Client Dashboard" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Tổng quan" })).toBeVisible();
   const listingsResponse = page.waitForResponse((response) =>
     response.request().method() === "GET" && new URL(response.url()).pathname === "/api/v1/gpu-listings",
   );
-  await page.getByRole("link", { name: "Browse GPU Listings" }).click();
+  await page.getByRole("link", { name: "Khám phá Chợ GPU" }).click();
   await expect(page).toHaveURL(/#\/listings$/);
   expect((await listingsResponse).status()).toBe(200);
   const afterLogin = await recorder.after(beforeLogin);
@@ -254,8 +254,8 @@ test("E2-01/03/06/07/08/14: Login, Bearer use, storage, console and Logout", asy
   expect(logout.headers()["cache-control"]).toBe("no-store");
   await expect(page.getByRole("heading", { name: "Đăng nhập" })).toBeVisible();
   await expect(page.getByRole("status").filter({ hasText: SIGNED_OUT_NOTICE })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Client Dashboard" })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: "My Jobs" })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Tổng quan" })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Job của tôi" })).toHaveCount(0);
   const afterLogout = await recorder.after(beforeLogout);
   // Exactly one Logout request, carrying this session's Bearer. Compared as booleans so a
   // failure never prints the token.
@@ -278,12 +278,12 @@ test("E2-01/03/06/07/08/14: Login, Bearer use, storage, console and Logout", asy
 test("E2-04/05: reload and a new tab do not restore the session", async ({ context, page }) => {
   const recorder = new Recorder();
   recorder.attach(context);
-  await page.goto("/");
+  await page.goto("/#/login");
   const token = await signIn(page, clientLogin, password);
 
   // E2-05: the token lives only in this page's JavaScript; another tab starts signed out.
   const otherTab = await context.newPage();
-  await otherTab.goto("/");
+  await otherTab.goto("/#/login");
   await expect(otherTab.getByRole("heading", { name: "Đăng nhập" })).toBeVisible();
   await expect(otherTab.getByRole("region", { name: "Tài khoản hiện tại" })).toHaveCount(0);
   await otherTab.close();
@@ -304,7 +304,7 @@ test("E2-06 detector self-check: IndexedDB records and HttpOnly cookies are foun
   // Positive control: plant a random canary where the app must never put a token, and require
   // the same detector used above to report each place. The canary is not a credential.
   const canary = `canary-${crypto.randomUUID()}`;
-  await page.goto("/");
+  await page.goto("/#/login");
   expect(await storageLeaks(context, page, [canary])).toEqual(NO_LEAKS);
 
   await context.addCookies([{ name: "e2_probe", value: canary, url: baseURL ?? page.url(), httpOnly: true }]);
@@ -331,7 +331,7 @@ test("E2-06 detector self-check: IndexedDB records and HttpOnly cookies are foun
 });
 
 test("E2-09/14: the request ID is readable by the frontend origin through browser CORS", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/#/login");
   // A real cross-origin fetch from the frontend origin: Chromium enforces CORS here, unlike TestClient.
   const result = await page.evaluate(async ({ api, login }) => {
     const response = await fetch(`${api}/api/v1/auth/login`, {
@@ -362,9 +362,9 @@ test("E2-11: client-side expiry returns to Login without sending the old token",
   await page.clock.install();
   const recorder = new Recorder();
   recorder.attach(context);
-  await page.goto("/");
+  await page.goto("/#/login");
   await signIn(page, clientLogin, password);
-  await expect(page.getByRole("heading", { name: "Client Dashboard" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Tổng quan" })).toBeVisible();
 
   const beforeExpiry = await recorder.mark();
   await page.clock.fastForward("15:01"); // 901 s, past the 900 s token lifetime
@@ -377,14 +377,14 @@ test("E2-11: client-side expiry returns to Login without sending the old token",
 test("E2-12: switching accounts never sends the previous account's token", async ({ context, page }) => {
   const recorder = new Recorder();
   recorder.attach(context);
-  await page.goto("/");
+  await page.goto("/#/login");
   const workerToken = await signIn(page, workerLogin, password);
   await expect(page.getByRole("region", { name: "Tài khoản hiện tại" })).toContainText("Worker — cho thuê GPU");
   await page.getByRole("button", { name: "Đăng xuất" }).click();
 
   const beforeClient = await recorder.mark();
   const clientToken = await signIn(page, clientLogin, password);
-  await expect(page.getByRole("heading", { name: "Client Dashboard" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Tổng quan" })).toBeVisible();
   await page.waitForLoadState("networkidle");
 
   expect(clientToken === workerToken).toBe(false);
@@ -403,9 +403,9 @@ test("E2-12: switching accounts never sends the previous account's token", async
 test("E2-10/02: an account disabled mid-session is signed out; failures look identical", async ({ context, page }) => {
   const recorder = new Recorder();
   recorder.attach(context);
-  await page.goto("/");
+  await page.goto("/#/login");
   const token = await signIn(page, disabledLogin, password);
-  await expect(page.getByRole("heading", { name: "Client Dashboard" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Tổng quan" })).toBeVisible();
 
   // Ask the harness to set this account DISABLED in PostgreSQL (owner connection), then wait.
   writeFileSync(join(controlDir, "disable.request"), "1", "utf8");
@@ -415,7 +415,7 @@ test("E2-10/02: an account disabled mid-session is signed out; failures look ide
   const listingsResponse = page.waitForResponse((response) =>
     response.request().method() === "GET" && new URL(response.url()).pathname === "/api/v1/gpu-listings",
   );
-  await page.getByRole("link", { name: "Browse GPU Listings" }).click();
+  await page.getByRole("link", { name: "Khám phá Chợ GPU" }).click();
   await expect(page).toHaveURL(/#\/listings$/);
   expect((await listingsResponse).status()).toBe(401);
   await expect(page.getByRole("status").filter({ hasText: UNAUTHORIZED_NOTICE })).toBeVisible();
@@ -453,10 +453,10 @@ test("E-UI/U01: Dashboard retry control meets the 44px touch target", async ({ p
   await page.setViewportSize({ width: 390, height: 844 });
   // Keep the authenticated Dashboard real; abort only its Jobs read to exercise the error action.
   await page.route("**/api/v1/jobs**", (route) => route.abort());
-  await page.goto("/");
+  await page.goto("/#/login");
   await signIn(page, clientLogin, password);
 
-  const retry = page.getByRole("button", { name: "Retry Jobs" });
+  const retry = page.getByRole("button", { name: "Tải lại Job" });
   await expect(retry).toBeVisible();
   const bounds = await retry.boundingBox();
   expect(bounds?.height).toBeGreaterThanOrEqual(44);

@@ -12,7 +12,7 @@ test("T16: browser Worker listing reaches a committed Manager terminal outcome",
     throw new Error("The disposable Manager E2E harness must provide seeded accounts and a result path.");
   }
 
-  await page.goto("/");
+  await page.goto("/#/login");
   await page.getByLabel("Tên đăng nhập").fill(workerLogin);
   await page.getByLabel("Mật khẩu").fill(password);
   await page.getByRole("button", { name: "Đăng nhập" }).click();
@@ -22,11 +22,12 @@ test("T16: browser Worker listing reaches a committed Manager terminal outcome",
     response.request().method() === "POST" &&
     new URL(response.url()).pathname === "/api/v1/gpu-listings",
   );
-  await page.getByRole("button", { name: "Create Listing" }).click();
-  await page.getByRole("textbox", { name: "GPU model", exact: true }).fill("T16 Browser GPU");
+  await page.getByRole("link", { name: "Listing của tôi", exact: true }).click();
+  await page.getByRole("button", { name: "Tạo Listing" }).click();
+  await page.getByRole("textbox", { name: "Tên model GPU", exact: true }).fill("T16 Browser GPU");
   await page.getByRole("textbox", { name: "VRAM (GB)", exact: true }).fill("80");
-  await page.getByRole("textbox", { name: "Total GPUs", exact: true }).fill("1");
-  await page.getByRole("button", { name: "Save Listing" }).click();
+  await page.getByRole("textbox", { name: "Tổng số GPU", exact: true }).fill("1");
+  await page.getByRole("button", { name: "Lưu Listing" }).click();
 
   const listingResponse = await listingResponsePromise;
   expect(listingResponse.status()).toBe(201);
@@ -40,24 +41,26 @@ test("T16: browser Worker listing reaches a committed Manager terminal outcome",
   await page.getByLabel("Tên đăng nhập").fill(clientLogin);
   await page.getByLabel("Mật khẩu").fill(password);
   await page.getByRole("button", { name: "Đăng nhập" }).click();
-  await expect(page.getByRole("heading", { name: "Client Dashboard" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Tài khoản hiện tại" })).toContainText(clientLogin);
 
-  await page.getByRole("link", { name: "GPU Listings", exact: true }).click();
+  await page.getByRole("link", { name: "Tổng quan", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Tổng quan" })).toBeVisible();
+  await page.getByRole("link", { name: "Chợ GPU", exact: true }).click();
   await expect(page).toHaveURL(/#\/listings$/);
   await expect(
     page.locator(".listings-grid").getByRole("heading", { name: "T16 Browser GPU" }),
   ).toBeVisible();
-  await page.getByRole("link", { name: "My Jobs", exact: true }).click();
+  await page.getByRole("link", { name: "Job của tôi", exact: true }).click();
   await expect(page).toHaveURL(/#\/jobs$/);
 
   const submitResponsePromise = page.waitForResponse((response) =>
     response.request().method() === "POST" &&
     new URL(response.url()).pathname === "/api/v1/jobs",
   );
-  await page.getByLabel("Accepting Listings").selectOption(listing.id);
-  await page.getByLabel("GPU count").fill("1");
-  await page.getByLabel("Duration (seconds)").fill("60");
-  await page.getByRole("button", { name: "Submit Job" }).click();
+  await page.getByLabel("Listing đang nhận Job").selectOption(listing.id);
+  await page.getByLabel("Số lượng GPU").fill("1");
+  await page.getByLabel("Thời lượng (giây)").fill("60");
+  await page.getByRole("button", { name: "Gửi Job" }).click();
   const submitResponse = await submitResponsePromise;
   expect(submitResponse.status()).toBe(201);
   const jobRequestId = submitResponse.headers()["x-request-id"];
@@ -86,8 +89,8 @@ test("T16: browser Worker listing reaches a committed Manager terminal outcome",
   writeProgress(submitted.status);
 
   const readJobDetail = async () => {
-    await page.getByRole("link", { name: "GPU Listings", exact: true }).click();
-    await page.getByRole("link", { name: "My Jobs", exact: true }).click();
+    await page.getByRole("link", { name: "Chợ GPU", exact: true }).click();
+    await page.getByRole("link", { name: "Job của tôi", exact: true }).click();
     const jobButton = page.getByRole("button", { name: new RegExp(submitted.id) });
     await expect(jobButton).toBeVisible();
     const detailResponsePromise = page.waitForResponse((response) =>

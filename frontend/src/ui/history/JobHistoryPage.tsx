@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 
 import type { AuthUser } from "../../api/auth";
 import { jobsScopeForRole, JobsApiError } from "../../api/jobs";
@@ -6,7 +7,10 @@ import type { JobResponse, JobsApi } from "../../api/jobs";
 import { DisputesApiError } from "../../api/disputes";
 import type { DisputeReadResponse, DisputesApi } from "../../api/disputes";
 import { JobStatusBadge } from "../jobs/JobsPage";
-import { PageIntro, Surface } from "../design-system/components";
+import { EmptyState, Notice, PageIntro, Surface } from "../design-system/components";
+import { formatDateTime } from "../design-system/format";
+import { Icon } from "../design-system/icons";
+import { ROLE_NAMES } from "../shell/routes";
 import "./job-history.css";
 
 const HISTORY_STATUSES = ["COMPLETED", "FAILED", "CANCELLED"] as const;
@@ -25,31 +29,31 @@ type DisputeFilingState = {
 };
 
 const statusOptions: Record<HistoryFilter, string> = {
-  all: "All history",
-  COMPLETED: "Completed",
-  FAILED: "Failed",
-  CANCELLED: "Cancelled",
+  all: "Tất cả Job đã kết thúc",
+  COMPLETED: "Hoàn thành",
+  FAILED: "Thất bại",
+  CANCELLED: "Đã hủy",
 };
 
 function safeError(error: unknown): string {
   if (error instanceof JobsApiError) return error.message;
-  return "Job history could not be loaded. Please try again.";
+  return "Không tải được lịch sử Job. Hãy thử lại.";
 }
 
 function safeDisputeError(error: unknown): string {
   if (error instanceof DisputesApiError) return error.message;
-  return "Dispute status could not be loaded. Please try again.";
+  return "Không tải được trạng thái tranh chấp. Hãy thử lại.";
 }
 
 function safeFilingError(error: unknown): string {
   if (error instanceof DisputesApiError) return error.message;
-  return "Dispute filing could not be confirmed.";
+  return "Chưa xác nhận được việc gửi tranh chấp.";
 }
 
-const disputeStatusLabels = { OPEN: "Open", RESOLVED: "Resolved" } as const;
-const disputeDecisionLabels = { UPHELD: "Upheld", REJECTED: "Rejected" } as const;
+const disputeStatusLabels = { OPEN: "Đang mở", RESOLVED: "Đã giải quyết" } as const;
+const disputeDecisionLabels = { UPHELD: "Chấp nhận", REJECTED: "Bác bỏ" } as const;
 
-export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; disputesApi: DisputesApi; user: AuthUser }) {
+export function JobHistoryPage({ api, disputesApi, user, exportAction }: { api: JobsApi; disputesApi: DisputesApi; user: AuthUser; exportAction?: ReactNode }) {
   const [filter, setFilter] = useState<HistoryFilter>("all");
   const [search, setSearch] = useState("");
   const [cursor, setCursor] = useState<string | undefined>();
@@ -246,41 +250,46 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
   return (
     <div className="job-history">
       <PageIntro
-        eyebrow={user.role === "CLIENT" ? "Your Jobs" : user.role === "WORKER" ? "Assigned Jobs" : "Authorized Jobs"}
-        title="Job History"
-        description="Review completed, failed and cancelled Jobs visible to your signed-in role."
-        actions={<a className="fx-action-link" href="#/jobs">Open Jobs</a>}
+        crumbs={[ROLE_NAMES[user.role], "Lịch sử Job"]}
+        icon="history"
+        title="Lịch sử Job"
+        description="Xem các Job mô phỏng đã kết thúc (hoàn thành, thất bại, đã hủy)."
+        actions={<a className="fx-action-link" href="#/jobs">Mở trang Job</a>}
       />
+      <Notice>Tìm kiếm chỉ áp dụng trên dữ liệu đã tải. Bộ lọc trạng thái dùng API Jobs.</Notice>
 
       <Surface className="job-history__panel">
         <div className="job-history__toolbar">
           <label>
-            Status
-            <select aria-label="Filter history by status" value={filter} onChange={(event) => changeFilter(event.target.value as HistoryFilter)}>
+            Trạng thái
+            <select aria-label="Lọc lịch sử theo trạng thái" value={filter} onChange={(event) => changeFilter(event.target.value as HistoryFilter)}>
               {(Object.keys(statusOptions) as HistoryFilter[]).map((value) => <option key={value} value={value}>{statusOptions[value]}</option>)}
             </select>
           </label>
           <label className="job-history__search">
-            Search loaded Job IDs
-            <input aria-label="Search loaded Job IDs" type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Paste a visible Job ID" />
+            Mã Job
+            <span className="job-history__search-field">
+              <Icon name="search" />
+              <input aria-label="Tìm mã Job đã tải" type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Nhập mã Job" />
+            </span>
           </label>
+          {exportAction}
         </div>
-        <p className="job-history__scope">Search and the All history view apply to loaded results. Status filters use the Jobs API.</p>
 
         {result && result.error !== null && (
           <div role="alert" className="job-history__error">
             <span>{safeError(result.error)}</span>
-            <button type="button" onClick={retry}>{result.error instanceof JobsApiError && result.error.code === "INVALID_CURSOR" ? "Restart from first page" : "Retry history"}</button>
+            <button type="button" onClick={retry}>{result.error instanceof JobsApiError && result.error.code === "INVALID_CURSOR" ? "Bắt đầu lại từ trang đầu" : "Tải lại lịch sử"}</button>
           </div>
         )}
-        {loading && <p role="status">Loading Job history…</p>}
+        {loading && <p role="status">Đang tải lịch sử Job…</p>}
         {!loading && result?.error === null && matchingJobs.length === 0 && (
-          <p className="job-history__empty">{terminalJobs.length === 0
-            ? "No completed, failed or cancelled Jobs are in the loaded results."
-            : "No loaded Job IDs match this search."}</p>
+          <EmptyState title={terminalJobs.length === 0
+            ? "Chưa có Job hoàn thành, thất bại hoặc đã hủy trong kết quả đã tải."
+            : "Không có mã Job đã tải nào khớp tìm kiếm."} />
         )}
         {matchingJobs.length > 0 && (
-          <ul className="job-history__list" aria-label="Job history results">
+          <ul className="job-history__list" aria-label="Kết quả lịch sử Job">
             {matchingJobs.map((job) => {
               const isDisputeOpen = disputeExpandedFor(job.id);
               const canFileDispute = job.status === "COMPLETED" || (job.status === "FAILED" && job.failure_reason !== "SYSTEM_FAULT");
@@ -289,13 +298,13 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
               return (
                 <li key={job.id}>
                   <div className="job-history__identity">
-                    <a href={`#/jobs/${job.id}`} aria-label={`View details for Job ${job.id}`}>{job.id}</a>
+                    <a href={`#/jobs/${job.id}`} aria-label={`Xem chi tiết Job ${job.id}`}>{job.id}</a>
                     <span>Listing {job.listing_id}</span>
                   </div>
                   <div className="job-history__meta">
                     <JobStatusBadge status={job.status} />
-                    <span>{job.gpu_count} GPU · {job.duration_seconds}s</span>
-                    <time dateTime={job.terminal_at ?? job.submitted_at}>{new Date(job.terminal_at ?? job.submitted_at).toLocaleString()}</time>
+                    <span>{job.gpu_count} GPU · {job.duration_seconds} giây</span>
+                    <time dateTime={job.terminal_at ?? job.submitted_at}>{formatDateTime(job.terminal_at ?? job.submitted_at)}</time>
                   </div>
                   {user.role === "CLIENT" && (
                     <div className="job-history__dispute">
@@ -304,7 +313,7 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
                         aria-expanded={isDisputeOpen}
                         aria-controls={`job-dispute-${job.id}`}
                         onClick={() => toggleDispute(job.id)}
-                      >{isDisputeOpen ? "Hide dispute status" : "Check dispute status"}</button>
+                      >{isDisputeOpen ? "Ẩn trạng thái tranh chấp" : "Xem trạng thái tranh chấp"}</button>
                       {canFileDispute && <button
                         type="button"
                         aria-expanded={isFilingFormOpen}
@@ -316,18 +325,18 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
                             setFilingReason("");
                           }
                         }}
-                      >{isFilingFormOpen ? "Hide dispute form" : "File dispute"}</button>}
+                      >{isFilingFormOpen ? "Ẩn biểu mẫu tranh chấp" : "Mở tranh chấp"}</button>}
                       {isFilingFormOpen && <form
                         id={`job-dispute-filing-${job.id}`}
                         className="job-history__dispute-form"
-                        aria-label={`File dispute for Job ${job.id}`}
+                        aria-label={`Mở tranh chấp cho Job ${job.id}`}
                         onSubmit={(event) => {
                           event.preventDefault();
                           void fileDispute(job.id);
                         }}
                       >
-                        <label htmlFor={`job-dispute-reason-${job.id}`}>Dispute reason</label>
-                        <p>The server verifies the accepted result and filing window before it creates a Dispute.</p>
+                        <label htmlFor={`job-dispute-reason-${job.id}`}>Lý do tranh chấp</label>
+                        <p>Máy chủ kiểm tra kết quả đã chấp nhận và thời hạn trước khi tạo tranh chấp.</p>
                         <textarea
                           id={`job-dispute-reason-${job.id}`}
                           required
@@ -338,50 +347,50 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
                           disabled={filingForJob?.pending === true || filingForJob?.retryBlocked === true}
                         />
                         <p id={`job-dispute-reason-count-${job.id}`}>
-                          {filingReasonCodepoints} / 1000 Unicode code points
+                          {filingReasonCodepoints} / 1000 ký tự
                         </p>
-                        {filingForJob?.pending && <p role="status">Submitting dispute…</p>}
+                        {filingForJob?.pending && <p role="status">Đang gửi tranh chấp…</p>}
                         {filingForJob?.error !== null && filingForJob?.error !== undefined && <div role="alert">
                           <span>{safeFilingError(filingForJob.error)}</span>
-                          {filingForJob.outcomeUnknown && <p>The filing outcome is uncertain. Check dispute status before trying again.</p>}
+                          {filingForJob.outcomeUnknown && <p>Chưa rõ tranh chấp đã được gửi hay chưa. Hãy xem trạng thái tranh chấp trước khi thử lại.</p>}
                         </div>}
                         {!filingForJob?.retryBlocked && <button type="submit" disabled={filingForJob?.pending === true || filingReason.trim().length === 0 || filingReasonCodepoints > 1000}>
-                          Submit dispute
+                          Gửi tranh chấp
                         </button>}
                       </form>}
                       <div id={`job-dispute-${job.id}`} className="job-history__dispute-result" hidden={!isDisputeOpen}>
-                        {isDisputeOpen && !currentDisputeResult && <p role="status">Loading dispute record…</p>}
+                        {isDisputeOpen && !currentDisputeResult && <p role="status">Đang tải hồ sơ tranh chấp…</p>}
                         {isDisputeOpen && currentDisputeResult?.dispute && (
                           <>
                             <p className="job-history__dispute-heading" role="status">
-                              Persisted dispute record. Status: {disputeStatusLabels[currentDisputeResult.dispute.status]}.
+                              Hồ sơ tranh chấp đã lưu. Trạng thái: {disputeStatusLabels[currentDisputeResult.dispute.status]}.
                             </p>
                             <dl>
-                              <div><dt>Status</dt><dd>{disputeStatusLabels[currentDisputeResult.dispute.status]}</dd></div>
-                              <div><dt>Decision</dt><dd>{currentDisputeResult.dispute.decision
+                              <div><dt>Trạng thái</dt><dd>{disputeStatusLabels[currentDisputeResult.dispute.status]}</dd></div>
+                              <div><dt>Quyết định</dt><dd>{currentDisputeResult.dispute.decision
                                 ? disputeDecisionLabels[currentDisputeResult.dispute.decision]
-                                : "No decision recorded"}</dd></div>
-                              <div><dt>Reason</dt><dd>{currentDisputeResult.dispute.reason ?? "Not provided"}</dd></div>
-                              <div><dt>Decision reason</dt><dd>{currentDisputeResult.dispute.decision_reason ?? "Not provided"}</dd></div>
-                              <div><dt>Filed</dt><dd><time dateTime={currentDisputeResult.dispute.filed_at}>{new Date(currentDisputeResult.dispute.filed_at).toLocaleString()}</time></dd></div>
+                                : "Chưa có quyết định"}</dd></div>
+                              <div><dt>Lý do</dt><dd>{currentDisputeResult.dispute.reason ?? "Không cung cấp"}</dd></div>
+                              <div><dt>Lý do quyết định</dt><dd>{currentDisputeResult.dispute.decision_reason ?? "Không cung cấp"}</dd></div>
+                              <div><dt>Đã gửi</dt><dd><time dateTime={currentDisputeResult.dispute.filed_at}>{formatDateTime(currentDisputeResult.dispute.filed_at)}</time></dd></div>
                               {currentDisputeResult.dispute.resolved_at !== null && <div>
-                                <dt>Resolved</dt><dd><time dateTime={currentDisputeResult.dispute.resolved_at}>{new Date(currentDisputeResult.dispute.resolved_at).toLocaleString()}</time></dd>
+                                <dt>Giải quyết lúc</dt><dd><time dateTime={currentDisputeResult.dispute.resolved_at}>{formatDateTime(currentDisputeResult.dispute.resolved_at)}</time></dd>
                               </div>}
                             </dl>
-                            <button type="button" onClick={() => checkDispute(job.id)}>Refresh dispute status</button>
+                            <button type="button" onClick={() => checkDispute(job.id)}>Tải lại trạng thái tranh chấp</button>
                           </>
                         )}
                         {isDisputeOpen && currentDisputeResult?.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND" && (
-                          <p role="status">No visible dispute record exists for this Job.</p>
+                          <p role="status">Không có hồ sơ tranh chấp nào hiển thị cho Job này.</p>
                         )}
                         {isDisputeOpen && currentDisputeResult?.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND" && (
-                          <button type="button" onClick={() => checkDispute(job.id)}>Refresh dispute status</button>
+                          <button type="button" onClick={() => checkDispute(job.id)}>Tải lại trạng thái tranh chấp</button>
                         )}
                         {isDisputeOpen && currentDisputeResult?.error !== null && currentDisputeResult?.error !== undefined &&
                           !(currentDisputeResult.error instanceof DisputesApiError && currentDisputeResult.error.code === "DISPUTE_NOT_FOUND") && (
                             <div role="alert">
                               <span>{safeDisputeError(currentDisputeResult.error)}</span>
-                              <button type="button" onClick={() => checkDispute(job.id)}>Retry dispute lookup</button>
+                              <button type="button" onClick={() => checkDispute(job.id)}>Thử lại tra cứu tranh chấp</button>
                             </div>
                           )}
                     </div>
@@ -394,12 +403,12 @@ export function JobHistoryPage({ api, disputesApi, user }: { api: JobsApi; dispu
         )}
 
         <div className="job-history__footer">
-          <span>{terminalJobs.length} terminal Jobs loaded</span>
+          <span>Đã tải {terminalJobs.length} Job đã kết thúc</span>
           <button
             type="button"
             disabled={loading || !result?.nextCursor}
             onClick={() => setCursor(result?.nextCursor ?? undefined)}
-          >Load more history</button>
+          >Tải thêm lịch sử</button>
         </div>
       </Surface>
     </div>

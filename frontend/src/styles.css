@@ -1,7 +1,7 @@
 @import "./ui/design-system/tokens.css";
 
 :root {
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: "Segoe UI", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, Roboto, "Noto Sans", sans-serif;
   color: var(--fx-text);
   background: var(--fx-canvas);
   font-synthesis: none;
@@ -12,9 +12,10 @@
 html { min-width: 320px; background: var(--fx-canvas); }
 body { min-width: 320px; min-height: 100vh; margin: 0; }
 button, input, select, textarea { font: inherit; }
+input::placeholder, textarea::placeholder { color: var(--fx-subtle); opacity: 1; }
 button, a { -webkit-tap-highlight-color: transparent; }
-button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
   outline: 3px solid var(--fx-info);
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 #root { min-height: 100vh; }
