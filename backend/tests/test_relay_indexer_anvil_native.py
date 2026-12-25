@@ -138,7 +138,7 @@ from gpu_marketplace.faucet.service import (
 )
 from gpu_marketplace.repositories.chain_index import PostgresChainIndexStore
 from gpu_marketplace.repositories.chain_relay import PostgresRelayStore
-from gpu_marketplace.repositories.unit_of_work import INDEXER_IDENTITY, RELAY_IDENTITY
+from gpu_marketplace.repositories.unit_of_work import INDEXER_IDENTITY, MANAGER_IDENTITY, RELAY_IDENTITY
 from gpu_marketplace.settlement.policy import Decision
 
 # --- the shared NOT_RUN gate ------------------------------------------------------------------------------------------
@@ -401,7 +401,15 @@ class Rig:
             return RelayValidationContext(binding, fees, obligation=obligation)
 
         return Relay(
-            store, lane, signer_role, self.owner_name, LEASE, sign, send or self.send, validation_context=context
+            store,
+            lane,
+            signer_role,
+            self.owner_name,
+            LEASE,
+            sign,
+            send or self.send,
+            validation_context=context,
+            manifest_binding=binding,
         )
 
     # -- the finalized view of the chain, read from Anvil at head - FINALITY_DEPTH --
@@ -464,7 +472,41 @@ class Rig:
     def step(self, relay: Relay, ref: UUID):
         item = relay.store.read_pending(ref)
         assert item is not None
-        return relay.step(item, self.observe(relay.store, relay, item))
+        if item.action.kind is not p.ActionKind.MINT_CLAIM:
+            return relay.step(item, self.observe(relay.store, relay, item))
+
+        from gpu_marketplace.faucet.eligibility import decide
+        from gpu_marketplace.chain_relay.relay import RelaySelection
+        from gpu_marketplace.chain_relay.runtime import run_manager_verified_relay_cycle
+        from faucet.test_option_a_manager_native_identity import _owned_resources, _shutdown, RESOURCES
+
+        class SelectedRelay:
+            def __getattr__(self, name):
+                return getattr(relay, name)
+
+            def select_pending(self, limit):
+                assert limit == 1
+                return RelaySelection((item,), False)
+
+        async def run() -> object:
+            owner, admission, executors = _owned_resources(lambda _completion: None)
+            verifier = owner.create_postgres_faucet_reservation_verifier(
+                unit_of_work=unit(self.engines["manager"], MANAGER_IDENTITY),
+                rule=decide,
+                mint_amount=LIMITS.amount,
+                resource_vector=RESOURCES,
+            )
+            try:
+                return await run_manager_verified_relay_cycle(
+                    relay=SelectedRelay(),
+                    reservation_verifier=verifier,
+                    limit=1,
+                    observe=lambda selected: self.observe(relay.store, relay, selected),
+                )
+            finally:
+                await _shutdown(admission, executors)
+
+        return asyncio.run(run())
 
     # -- the real Indexer: three streams --
 

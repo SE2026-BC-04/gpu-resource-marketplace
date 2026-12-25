@@ -7,24 +7,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from sqlalchemy import text
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import sessionmaker
-from test_chain_relay_postgres import engines, make_relay  # noqa: F401 - native fixtures
-from test_faucet_service_store_native_postgres import close as close_claim_action
-from test_faucet_service_store_native_postgres import (  # noqa: F401 - native fixtures
-    database,
-    logins,
-    relay,
-    reserved,
-    state_of,
-)
-from test_faucet_store_postgres import LIMITS, MANAGER_LOGIN, make_store, store  # noqa: F401 - native fixtures
-from test_manager_phase3_chain_index_resource_adapter import _owned_resources, _shutdown
-from test_rollout_readiness_postgres import owner  # noqa: F401 - native fixture
-
-from gpu_marketplace.common.uow_cleanup import CleanupDisposition
+from gpu_marketplace.common.uow_cleanup import CleanupDisposition, CleanupEvidence
 from gpu_marketplace.faucet.eligibility import decide
 from gpu_marketplace.faucet.finish import (
     FinishCallDisposition,
@@ -46,6 +29,22 @@ from gpu_marketplace.repositories.unit_of_work import (
     CommitUnknown,
     PostgresUnitOfWork,
 )
+from sqlalchemy import event, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session, sessionmaker
+from test_chain_relay_postgres import engines, make_relay  # noqa: F401 - native fixtures
+from test_faucet_service_store_native_postgres import close as close_claim_action
+from test_faucet_service_store_native_postgres import (  # noqa: F401 - native fixtures
+    database,
+    logins,
+    relay,
+    reserved,
+    state_of,
+)
+from test_faucet_store_postgres import LIMITS, MANAGER_LOGIN, make_store, store  # noqa: F401 - native fixtures
+from test_manager_phase3_chain_index_resource_adapter import _owned_resources, _shutdown
+from test_rollout_readiness_postgres import owner  # noqa: F401 - native fixture
 
 _RESOURCES = ManagerResourceVector(1, 1, 1)
 
@@ -111,6 +110,7 @@ def test_faucet_sweeper_factory_rejects_relay_identity_before_admission(monkeypa
             rule=None,
             mint_amount=1,
             operation_key=("native-test", "wrong-relay-login"),
+            on_report=lambda _report: None,
         )
 
 
@@ -244,6 +244,7 @@ def test_native_finish_sweep_uses_manager_faucet_grants_and_one_readback(
                 rule=decide,
                 mint_amount=LIMITS.amount,
                 operation_key=("native-faucet-test", "manager-finish", unknown_commit, hide_readback),
+                on_report=lambda _report: None,
             )
             report = await run_cycle()
 
@@ -275,6 +276,156 @@ def test_native_finish_sweep_uses_manager_faucet_grants_and_one_readback(
             assert read_calls == (3 if unknown_commit else 2)  # discovery + initial claim read + one readback
             assert read_sessions == [(MANAGER_LOGIN, "read committed")] * read_calls
             assert write_sessions == [(MANAGER_LOGIN, "read committed")]
+            assert admission.snapshot().db_ownership_complete
+            assert admission.snapshot().completed_operations == read_calls + write_calls
+        finally:
+            await _shutdown(admission, executors)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        engine.dispose()
+
+
+def test_native_finish_sweep_reconciles_invalidated_commit_with_one_fresh_readback(
+    database,
+    logins,
+    relay,
+    store,
+) -> None:
+    """A committed finish with a discarded Manager checkout is reconciled once."""
+    made = reserved(store, database)
+    close_claim_action(relay, database, made, "SUCCEEDED")
+    engine = logins.engine(MANAGER_LOGIN)
+    invalidated_driver_checks: list[bool] = []
+
+    class InvalidateAfterCommitSession(Session):
+        def commit(self) -> None:
+            # Keep the exact checkout alive through SQLAlchemy's after_commit hook.
+            self.info["native_finish_connection"] = self.connection()
+            super().commit()
+
+    @event.listens_for(InvalidateAfterCommitSession, "after_commit")
+    def invalidate_only_this_checkout(session: Session) -> None:
+        connection = session.info.pop("native_finish_connection", None)
+        if connection is None:
+            return
+        connection.invalidate()
+        invalidated_driver_checks.append(connection.invalidated)
+        # The database COMMIT has completed. The caller must retain UNKNOWN until
+        # the attached cleanup report proves physical discard and a fresh read settles.
+        raise RuntimeError("native disposable finish commit answer lost after COMMIT")
+
+    unit = PostgresUnitOfWork(
+        sessionmaker(engine, class_=InvalidateAfterCommitSession),
+        identity=MANAGER_IDENTITY,
+        lock_timeout_ms=10_000,
+        statement_timeout_ms=15_000,
+    )
+    read_calls = 0
+    write_calls = 0
+    read_sessions: list[tuple[str, str]] = []
+    write_sessions: list[tuple[str, str]] = []
+    original_read = unit.read
+    original_write = unit.write
+
+    def counted_read(work, *, report=None, budget_ms=None):
+        nonlocal read_calls
+        read_calls += 1
+
+        def observed(tx):
+            read_sessions.append(
+                tuple(tx.execute(text("SELECT current_user, current_setting('transaction_isolation')")).one())
+            )
+            return work(tx)
+
+        return original_read(observed, report=report)
+
+    def counted_write(work, *, report=None, budget_ms=None):
+        nonlocal write_calls
+        write_calls += 1
+
+        def observed(tx):
+            write_sessions.append(
+                tuple(tx.execute(text("SELECT current_user, current_setting('transaction_isolation')")).one())
+            )
+            return work(tx)
+
+        return original_write(observed, report=report)
+
+    unit.read = counted_read
+    unit.write = counted_write
+
+    async def scenario() -> None:
+        owner, admission, executors = _owned_resources(lambda _completion: None)
+        submitted_groups: list[Phase3ManagerGroup] = []
+        submitted_owner_ids: list[tuple[str, str] | str | None] = []
+        original_submit = owner.submit_phase3_db
+
+        def record_submit(
+            group,
+            resources,
+            operation,
+            /,
+            *args,
+            owner_identity=None,
+            on_observed=None,
+        ):
+            submitted_groups.append(group)
+            submitted_owner_ids.append(owner_identity)
+            return original_submit(
+                group,
+                resources,
+                operation,
+                *args,
+                owner_identity=owner_identity,
+                on_observed=on_observed,
+            )
+
+        owner.submit_phase3_db = record_submit
+        try:
+            _sweeper, run_cycle = owner.create_postgres_faucet_finish_sweeper(
+                unit_of_work=unit,
+                resource_vector=_RESOURCES,
+                owner_identity=("native-faucet-test", "invalidated-finish"),
+                config=_sweep_config(),
+                deployment=made.action.deployment,
+                clock=_Clock(),
+                alarm=_Alarm(),
+                rule=decide,
+                mint_amount=LIMITS.amount,
+                operation_key=("native-faucet-test", "invalidated-finish"),
+                on_report=lambda _report: None,
+            )
+            report = await run_cycle()
+
+            assert report.stop is StopReason.COMPLETED
+            assert report.minted == 1 and report.failed == 0 and report.unknown == 0
+            assert len(report.reconciliations) == 1
+            reconciliation = report.reconciliations[0]
+            assert reconciliation.claim_id == made.action.action_id
+            assert reconciliation.resolution is FinishReconciliationResolution.COMMITTED
+            assert reconciliation.close_disposition is FinishCallDisposition.SETTLED
+            assert reconciliation.close_outcome_type == "CommitUnknown"
+            assert reconciliation.close_cleanup is CleanupDisposition.INVALIDATED
+            assert CleanupEvidence.PHYSICAL_DISCARD in reconciliation.close_cleanup_evidence
+            assert reconciliation.readback_disposition is FinishReadbackDisposition.AUTHORITATIVE
+            assert reconciliation.readback_cleanup is CleanupDisposition.CLEAN
+            assert reconciliation.result.value == "MINTED"
+            assert reconciliation.close_operation_id != reconciliation.readback_operation_id
+
+            # The stored row is a disposable test oracle; the Manager report above
+            # is the authority for reconciliation and its typed evidence.
+            assert state_of(database, made.action.action_id) == ("MINTED", 2)
+            assert invalidated_driver_checks == [True]
+            assert write_calls == 1  # no retry after the one durable finish write
+            assert read_calls == 3  # discovery, claim read, one new admitted readback
+            assert read_sessions == [(MANAGER_LOGIN, "read committed")] * read_calls
+            assert write_sessions == [(MANAGER_LOGIN, "read committed")]
+            assert submitted_groups == [Phase3ManagerGroup.RELAYER] * (read_calls + write_calls)
+            assert submitted_owner_ids == [
+                ("native-faucet-test", "invalidated-finish")
+            ] * (read_calls + write_calls)
             assert admission.snapshot().db_ownership_complete
             assert admission.snapshot().completed_operations == read_calls + write_calls
         finally:
@@ -387,6 +538,7 @@ def test_native_non_authoritative_readback_stops_before_next_reserved_claim(
                 rule=decide,
                 mint_amount=LIMITS.amount,
                 operation_key=("native-faucet-test", "readback-barrier", readback_failure),
+                on_report=lambda _report: None,
             )
             report = await run_cycle()
 

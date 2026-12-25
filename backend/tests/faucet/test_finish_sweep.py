@@ -6,6 +6,7 @@ real latency or an Indexer.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field, replace
 from uuid import uuid4
 
@@ -15,6 +16,7 @@ from gpu_marketplace.chain_accounts.ports import ClaimState, ClaimStatus, Finish
 from gpu_marketplace.common.chain_values import DeploymentKey
 from gpu_marketplace.faucet.discovery import ReservedClaimPage, ReservedClaimRef
 from gpu_marketplace.faucet.finish import (
+    FinishOperationUnresolved,
     ClaimFinisher,
     FinishCallDisposition,
     FinishDbCallEvidence,
@@ -150,12 +152,123 @@ def world() -> FakeWorld:
     return FakeWorld(FakeClock())
 
 
+class AsyncFakeWorld(FakeWorld):
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__(clock)
+        self.async_calls: list[tuple[str, object]] = []
+
+    async def list_reserved_async(self, deployment, after, limit):
+        self.async_calls.append(("discovery", after))
+        await asyncio.sleep(0)
+        return self.list_reserved(deployment, after, limit)
+
+    async def finish_async(self, claim_id, expected_version):
+        self.async_calls.append(("finish", claim_id))
+        await asyncio.sleep(0)
+        return self.finish(claim_id, expected_version)
+
+
 # ---------------------------------------------------------------- configuration: typed, positive, bounded, no default
 
 
 def test_config_has_no_defaults() -> None:
     with pytest.raises(TypeError):
         SweepConfig()  # type: ignore[call-arg]
+
+
+def test_async_sweep_preserves_report_and_call_order() -> None:
+    async def scenario() -> None:
+        async_world = AsyncFakeWorld(FakeClock())
+        claim_id = async_world.add(1)
+        async_world.outcome[claim_id] = FinishResult.MINTED
+        sweeper = build(async_world)
+
+        report = await sweeper.run_cycle_async()
+
+        assert report.minted == 1 and report.asked == 1
+        assert [kind for kind, _ in async_world.async_calls] == ["discovery", "finish"]
+
+    asyncio.run(scenario())
+
+
+def test_async_sweep_reschedules_still_open_without_failing() -> None:
+    async def scenario() -> None:
+        world = AsyncFakeWorld(FakeClock())
+        world.add(1)
+        report = await build(world).run_cycle_async()
+        assert report.still_open == 1
+        assert report.failed == 0
+
+    asyncio.run(scenario())
+
+
+def test_async_admission_refusal_is_deferred_until_next_scan() -> None:
+    async def scenario() -> None:
+        world = AsyncFakeWorld(FakeClock())
+        claim = world.add(1)
+        world.outcome[claim] = FinishNotRun("capacity")
+        sweeper = build(world)
+        first = await sweeper.run_cycle_async()
+        assert first.not_run == 1 and first.failed == 0
+        assert first.not_run_reasons == ("capacity",)
+        assert sweeper.tracked_count == 0
+        world.outcome[claim] = FinishResult.MINTED
+        second = await sweeper.run_cycle_async()
+        assert second.minted == 1
+        assert world.asks == [claim, claim]
+
+    asyncio.run(scenario())
+
+
+def test_threaded_admission_refusal_reason_is_retained(world: FakeWorld) -> None:
+    claim = world.add(1)
+    world.outcome[claim] = FinishNotRun("capacity")
+    sweeper = build(world)
+    report = sweeper.run_cycle()
+    assert report.not_run == 1 and report.failed == 0
+    assert report.not_run_reasons == ("capacity",)
+    assert sweeper.tracked_count == 0
+
+
+def test_async_unknown_close_retains_evidence_and_stops_page() -> None:
+    async def scenario() -> None:
+        world = AsyncFakeWorld(FakeClock())
+        claim = world.add(1)
+        later = world.add(2)
+        world.outcome[claim] = _unknown(claim)
+        alarm = FakeAlarm()
+        report = await build(world, alarm=alarm).run_cycle_async()
+        assert report.stop is StopReason.FINISH_RECONCILIATION_UNRESOLVED
+        assert report.unknown == 1 and report.unknown_outcomes[0].claim_id == claim
+        assert world.asks == [claim] and later not in world.asks
+        assert alarm.unsettled == [(claim[:4], "UNKNOWN_CLOSE")]
+
+    asyncio.run(scenario())
+
+
+def test_async_sweep_stops_when_manager_cleanup_ownership_is_unresolved() -> None:
+    async def scenario() -> None:
+        async_world = AsyncFakeWorld(FakeClock())
+        async_world.add(1)
+
+        class UnresolvedFinisher:
+            async def finish_async(self, _claim_id, _version):
+                raise FinishOperationUnresolved
+
+        sweeper = FinishSweeper(
+            config=config(),
+            deployment=DEPLOYMENT,
+            discovery=async_world,
+            finisher=UnresolvedFinisher(),
+            clock=async_world.clock,
+            alarm=FakeAlarm(),
+        )
+
+        with pytest.raises(FinishOperationUnresolved):
+            await sweeper.run_cycle_async()
+        assert [kind for kind, _ in async_world.async_calls] == ["discovery"]
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(

@@ -7,6 +7,7 @@ a readback and the store's own matching of the action, its quarantine included, 
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import replace
 from inspect import signature
@@ -29,6 +30,7 @@ from gpu_marketplace.faucet import finish as finish_module
 from gpu_marketplace.faucet.finish import (
     ClaimFinisher,
     ClaimFinishStore,
+    FinishOperationUnresolved,
     FinishAttemptReport,
     FinishCallDisposition,
     FinishDbCallEvidence,
@@ -645,3 +647,112 @@ def test_a_readback_that_is_not_this_claim_fails_closed(bench: Bench, view: obje
     with pytest.raises(FaucetStoreConflict):
         bench.finish()
     assert bench.store.finish_calls == []
+
+
+def test_async_finisher_awaits_pre_read_and_write_as_separate_calls(bench: Bench) -> None:
+    async def scenario() -> None:
+        events: list[str] = []
+
+        class AsyncStore:
+            async def read_claim_by_id_async(self, claim_id):
+                events.append("read")
+                await asyncio.sleep(0)
+                return bench.store.read_claim_by_id(claim_id)
+
+            async def finish_claim_async(self, claim_id, version):
+                events.append("write")
+                await asyncio.sleep(0)
+                return bench.store.finish_claim(claim_id, version)
+
+        bench.store.decision = FinishResult.MINTED
+        result = await ClaimFinisher(AsyncStore()).finish_async(CLAIM_ID, 3)
+
+        assert result is FinishResult.MINTED
+        assert events == ["read", "write"]
+
+    asyncio.run(scenario())
+
+
+def test_async_finisher_unknown_commit_uses_a_new_readback_call(bench: Bench) -> None:
+    async def scenario() -> None:
+        events: list[str] = []
+
+        class AsyncStore:
+            async def read_claim_by_id_async(self, claim_id):
+                events.append("read")
+                await asyncio.sleep(0)
+                return bench.store.read_claim_by_id(claim_id)
+
+            async def finish_claim_async(self, claim_id, version):
+                events.append("write")
+                await asyncio.sleep(0)
+                return bench.store.finish_claim(claim_id, version)
+
+        bench.store.decision = FinishResult.MINTED
+        bench.store.unknown_commit = "applied"
+        result = await ClaimFinisher(AsyncStore()).finish_async(CLAIM_ID, 3)
+
+        assert result is FinishResult.MINTED
+        assert events == ["read", "write", "read"]
+        assert len(bench.store.finish_calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_async_finisher_propagates_unresolved_manager_ownership() -> None:
+    async def scenario() -> None:
+        class UnresolvedStore:
+            async def read_claim_by_id_async(self, _claim_id):
+                raise FinishOperationUnresolved
+
+            async def finish_claim_async(self, _claim_id, _version):
+                pytest.fail("no write can follow an unresolved read")
+
+        with pytest.raises(FinishOperationUnresolved):
+            await ClaimFinisher(UnresolvedStore()).finish_async(CLAIM_ID, 3)
+
+    asyncio.run(scenario())
+
+
+def test_async_unknown_commit_with_refused_readback_stops(bench: Bench) -> None:
+    from gpu_marketplace.faucet.finish import FinishNotRun
+
+    async def scenario() -> None:
+        class Store:
+            reads = 0
+
+            async def read_claim_by_id_async(self, claim_id):
+                self.reads += 1
+                if self.reads == 2:
+                    raise FinishNotRun
+                return bench.store.read_claim_by_id(claim_id)
+
+            async def finish_claim_async(self, claim_id, version):
+                return bench.store.finish_claim(claim_id, version)
+
+        bench.store.decision = FinishResult.MINTED
+        bench.store.unknown_commit = "applied"
+        with pytest.raises(FinishOperationUnresolved):
+            await ClaimFinisher(Store()).finish_async(CLAIM_ID, 3)
+        assert len(bench.store.finish_calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_async_unknown_commit_with_regressed_reserved_version_stops(bench: Bench) -> None:
+    async def scenario() -> None:
+        class Store:
+            reads = 0
+
+            async def read_claim_by_id_async(self, claim_id):
+                self.reads += 1
+                row = bench.store.read_claim_by_id(claim_id)
+                return replace(row, version=2) if self.reads == 2 else row
+
+            async def finish_claim_async(self, claim_id, version):
+                raise CommitOutcomeUnknown
+
+        with pytest.raises(FinishOperationUnresolved):
+            await ClaimFinisher(Store()).finish_async(CLAIM_ID, 3)
+
+    asyncio.run(scenario())

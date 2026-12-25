@@ -19,7 +19,12 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Protocol, TypeVar
 from uuid import UUID, uuid4
 
-from gpu_marketplace.common.uow_cleanup import UowCleanupReportSink
+from gpu_marketplace.common.uow_cleanup import (
+    CleanupDisposition,
+    CleanupEvidence,
+    UowCleanupReport,
+    UowCleanupReportSink,
+)
 from gpu_marketplace.manager.allocation_ports import (
     Allocated,
     AllocationOutcome,
@@ -146,6 +151,15 @@ from gpu_marketplace.repositories.finalization_contract import (
     SettlementKind,
     UnresolvedReason,
 )
+
+
+def _is_exact_clean_uow_report(report: object) -> bool:
+    return (
+        type(report) is UowCleanupReport
+        and report.disposition is CleanupDisposition.CLEAN
+        and report.evidence
+        == frozenset({CleanupEvidence.SESSION_CLOSED, CleanupEvidence.CHECKOUT_ENDED})
+    )
 from gpu_marketplace.repositories.deadline_fallback import PostgresDeadlineSettlement
 from gpu_marketplace.repositories.active_worker_keys import PostgresActiveWorkerKeyReadV1
 from gpu_marketplace.repositories.trusted_verification_read import (
@@ -224,6 +238,24 @@ class SchedulerAllocationCommitAttempted(RuntimeError):
     """A provider translated a post-COMMIT result into a generic dependency error."""
 
 
+class FaucetSweepReportDeliveryError(RuntimeError):
+    """Report delivery failed; preserve the sanitized report for the owner."""
+
+    def __init__(self, report):
+        self.report = report
+        super().__init__("faucet sweep report delivery failed")
+
+
+def _deliver_faucet_sweep_report(sweeper, on_report):
+    """Deliver the completed report on the sweep thread before it returns."""
+    report = sweeper.run_cycle()
+    try:
+        on_report(report)
+    except Exception as error:
+        raise FaucetSweepReportDeliveryError(report) from error
+    return report
+
+
 class _ManagerObservedFaucetUnitOfWork:
     """Capture only typed completion/cleanup metadata around each admitted UoW."""
 
@@ -240,7 +272,12 @@ class _ManagerObservedFaucetUnitOfWork:
     def last_call(self):
         return getattr(self._local, "last_call", None)
 
+    def clear_last_call(self):
+        self._local.last_call = None
+
     def _run(self, kind, work, report):
+        # Never let a failed or invalid call expose the preceding call's evidence.
+        self._local.last_call = None
         from gpu_marketplace.faucet.finish import (
             FinishCallDisposition,
             FinishDbCallEvidence,
@@ -258,12 +295,19 @@ class _ManagerObservedFaucetUnitOfWork:
         def capture(value) -> None:
             cleanup["report"] = value
             if report is not None:
-                report(value)
+                try:
+                    report(value)
+                except BaseException:
+                    cleanup["delivery_failed"] = True
+                    raise
 
         try:
             result = getattr(self._unit_of_work, kind)(work, report=capture)
         except Exception as error:
-            if isinstance(error, ManagerUnitOfWorkNotRun):
+            if cleanup.get("delivery_failed"):
+                disposition = FinishCallDisposition.UNRESOLVED
+                outcome_type = type(error).__name__
+            elif isinstance(error, ManagerUnitOfWorkNotRun):
                 disposition = FinishCallDisposition.REFUSED
                 outcome_type = type(error).__name__
             elif isinstance(error, ManagerUnitOfWorkUnresolved):
@@ -284,6 +328,8 @@ class _ManagerObservedFaucetUnitOfWork:
                 disposition,
                 cleanup.get("report"),
                 outcome_type,
+                ({"busy": "capacity", "closed": "closed"}.get(error.reason, "unavailable")
+                 if isinstance(error, ManagerUnitOfWorkNotRun) else None),
             )
             raise
         else:
@@ -309,12 +355,14 @@ class _ManagerObservedFaucetStore:
         return getattr(self._local, "last_call", None)
 
     def read_claim_by_id(self, claim_id):
+        self._unit_of_work.clear_last_call()
         try:
             return self._store.read_claim_by_id(claim_id)
         finally:
             self._local.last_call = self._unit_of_work.last_call()
 
     def finish_claim(self, claim_id, expected_version):
+        self._unit_of_work.clear_last_call()
         try:
             return self._store.finish_claim(claim_id, expected_version)
         finally:
@@ -973,6 +1021,7 @@ class ManagerOwnedResources:
         rule,
         mint_amount: int,
         operation_key: Hashable,
+        on_report: Callable,
     ):
         """Build a finish sweep whose every UoW has its own RELAYER admission.
 
@@ -992,6 +1041,8 @@ class ManagerOwnedResources:
 
         if unit_of_work._identity is not MANAGER_IDENTITY:
             raise ValueError("a faucet finish sweep requires the gpm_manager_app database identity")
+        if not callable(on_report):
+            raise TypeError("a synchronous report owner is required")
 
         threaded = self.create_threaded_unit_of_work(
             unit_of_work,
@@ -1014,7 +1065,7 @@ class ManagerOwnedResources:
         async def run_cycle():
             return await self.run_threaded_operation(
                 operation_key,
-                lambda _operation: sweeper.run_cycle(),
+                lambda _operation: _deliver_faucet_sweep_report(sweeper, on_report),
             )
 
         return sweeper, run_cycle
@@ -1055,6 +1106,161 @@ class ManagerOwnedResources:
             unit_of_work=unit_of_work,
             stream=stream,
             resource_vector=resource_vector,
+        )
+
+    def create_postgres_faucet_reservation_verifier(
+        self,
+        *,
+        unit_of_work: PostgresUnitOfWork,
+        rule,
+        mint_amount: int,
+        resource_vector: ManagerResourceVector,
+    ) -> _ManagerOwnedFaucetReservationVerifier:
+        """Bind each reservation read to one operation-bound RELAYER UoW.
+
+        ``rule`` and ``mint_amount`` are the already-composed Faucet policy
+        inputs. They are required because ``PostgresFaucetStore`` owns both
+        reservation and read ports; this adapter does not choose either value.
+        The returned async port submits exactly one read for each verification.
+        """
+        from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY
+
+        if Phase3ResourceLane.RELAYER not in self._admission.lanes:
+            raise ManagerCompositionError(
+                missing_dependencies=(Phase3ManagerGroup.RELAYER.value + " resource lane",)
+            )
+        if type(unit_of_work) is not PostgresUnitOfWork:
+            raise TypeError("faucet reservation verification requires the real PostgreSQL unit of work")
+        if unit_of_work._identity is not MANAGER_IDENTITY:
+            raise ValueError("faucet reservation verification requires the gpm_manager_app database identity")
+        if not callable(rule):
+            raise TypeError("the composed Faucet eligibility rule is required")
+        if type(mint_amount) is not int or not 1 <= mint_amount <= 2**256 - 1:
+            raise ValueError("the composed Faucet mint amount must be a positive uint256")
+        if type(resource_vector) is not ManagerResourceVector:
+            raise TypeError("faucet reservation verification requires explicit Manager capacity")
+        if resource_vector != ManagerResourceVector(1, 1, 1):
+            raise ValueError("each faucet reservation verification reserves one executor, DB, and outstanding slot")
+        return _ManagerOwnedFaucetReservationVerifier(
+            owner=self,
+            unit_of_work=unit_of_work,
+            rule=rule,
+            mint_amount=mint_amount,
+            resource_vector=resource_vector,
+        )
+
+    def create_postgres_faucet_finish_store(
+        self,
+        *,
+        unit_of_work: PostgresUnitOfWork,
+        deployment,
+        rule,
+        mint_amount: int,
+        resource_vector: ManagerResourceVector,
+    ) -> "_ManagerOwnedFaucetFinishStore":
+        """Bind each Faucet finish/discovery UoW to its own RELAYER admission."""
+        from gpu_marketplace.common.chain_values import DeploymentKey
+        from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY
+
+        if Phase3ResourceLane.RELAYER not in self._admission.lanes:
+            raise ManagerCompositionError(
+                missing_dependencies=(Phase3ManagerGroup.RELAYER.value + " resource lane",)
+            )
+        if type(unit_of_work) is not PostgresUnitOfWork:
+            raise TypeError("faucet finish requires the real PostgreSQL unit of work")
+        if unit_of_work._identity is not MANAGER_IDENTITY:
+            raise ValueError("faucet finish requires the gpm_manager_app database identity")
+        if type(deployment) is not DeploymentKey:
+            raise TypeError("faucet finish requires an explicit DeploymentKey")
+        if not callable(rule):
+            raise TypeError("the composed Faucet eligibility rule is required")
+        if type(mint_amount) is not int or not 1 <= mint_amount <= 2**256 - 1:
+            raise ValueError("the composed Faucet mint amount must be a positive uint256")
+        if type(resource_vector) is not ManagerResourceVector:
+            raise TypeError("faucet finish requires explicit Manager resource capacity")
+        if resource_vector != ManagerResourceVector(1, 1, 1):
+            raise ValueError("each faucet finish UoW reserves one executor, DB, and outstanding slot")
+        return _ManagerOwnedFaucetFinishStore(
+            owner=self,
+            unit_of_work=unit_of_work,
+            deployment=deployment,
+            rule=rule,
+            mint_amount=mint_amount,
+            resource_vector=resource_vector,
+        )
+
+    def create_postgres_faucet_relayer_runner(
+        self,
+        *,
+        relay,
+        manifest_binding,
+        manager_unit_of_work: PostgresUnitOfWork,
+        rule,
+        mint_amount: int,
+        resource_vector: ManagerResourceVector,
+        selection_limit: int,
+        observe: Callable,
+        max_attempts_per_cycle: int,
+        wait_before_retry: Callable[[asyncio.Event], Awaitable[bool]],
+        wait_after_cycle: Callable[[asyncio.Event], Awaitable[bool]],
+    ) -> GroupRunner:
+        """Compose only the fail-closed Relay cycle behind the A-SUP RELAYER lane.
+
+        Every value that controls policy, capacity, observation, or retry is
+        supplied by the production composition. Relay persistence remains on
+        its own restricted identity. Every reservation read is one Manager
+        operation. No Manager operation wraps Relay selection, signing or chain
+        RPC. The separately prepared finish-sweep factory remains unmounted
+        until the approved runtime composition explicitly owns that lifecycle.
+        """
+        from gpu_marketplace.chain_relay import ports as p
+        from gpu_marketplace.chain_relay.runtime import (
+            create_relay_group_runner,
+            run_manager_verified_relay_cycle,
+        )
+        from gpu_marketplace.repositories.chain_relay import PostgresRelayStore
+        from gpu_marketplace.repositories.unit_of_work import RELAY_IDENTITY
+        from gpu_marketplace.chain_relay.transaction_validation import RelayManifestBinding
+
+        if type(relay.store) is not PostgresRelayStore:
+            raise TypeError("Faucet relayer requires the real PostgreSQL Relay store")
+        if relay.store._unit._identity is not RELAY_IDENTITY:
+            raise ValueError("Relay persistence requires the gpm_relay_app database identity")
+        if relay.role is not p.SignerRole.FAUCET_MINTER:
+            raise ValueError("the Faucet reservation verifier only composes the FAUCET_MINTER Relay")
+        if type(manifest_binding) is not RelayManifestBinding:
+            raise ManagerCompositionError(missing_dependencies=("canonical Faucet manifest binding",))
+        if type(relay.manifest_binding) is not RelayManifestBinding or relay.manifest_binding != manifest_binding:
+            raise ValueError("Relay transaction validation must use the canonical manifest binding")
+        if not callable(relay.validation_context):
+            raise ManagerCompositionError(missing_dependencies=("Relay validation context",))
+        if getattr(relay.validation_context, "_faucet_reservation_guard", False):
+            raise ValueError("production composition must use the Manager-owned reservation verifier")
+        if not callable(observe):
+            raise TypeError("an explicit Relay observation port is required")
+        if type(selection_limit) is not int or selection_limit < 1:
+            raise ValueError("selection_limit must be explicitly positive")
+
+        verifier = self.create_postgres_faucet_reservation_verifier(
+            unit_of_work=manager_unit_of_work,
+            rule=rule,
+            mint_amount=mint_amount,
+            resource_vector=resource_vector,
+        )
+
+        async def relay_cycle():
+            return await run_manager_verified_relay_cycle(
+                relay=relay,
+                reservation_verifier=verifier,
+                limit=selection_limit,
+                observe=observe,
+            )
+
+        return create_relay_group_runner(
+            resume_cycle=relay_cycle,
+            max_attempts_per_cycle=max_attempts_per_cycle,
+            wait_before_retry=wait_before_retry,
+            wait_after_cycle=wait_after_cycle,
         )
 
     def create_postgres_escrow_indexer_runner(
@@ -3338,6 +3544,251 @@ class _ManagerOwnedChainIndexStore:
         return await self._run_one(
             lambda store: store.read_batch(self._stream, first_block, last_block)
         )
+
+
+class _ManagerOwnedFaucetReservationVerifier:
+    """Async Faucet read port; each exact reservation check is one RELAYER DB operation."""
+
+    def __init__(self, *, owner, unit_of_work, rule, mint_amount, resource_vector) -> None:
+        self._owner = owner
+        self._unit_of_work = unit_of_work
+        self._rule = rule
+        self._mint_amount = mint_amount
+        self._resource_vector = resource_vector
+
+    async def verify_reservation(self, obligation_id, action_id, deployment):
+        """Read one exact reservation using Manager identity and a fresh cleanup report.
+
+        Validate the entire key before admission. The store has no write path in
+        this adapter; unknown admission/cleanup outcomes propagate to the caller
+        and must fail closed there.
+        """
+        from gpu_marketplace.chain_relay.runtime import RelayManagerUowUnresolved
+        from gpu_marketplace.common.chain_values import DeploymentKey
+        from gpu_marketplace.repositories.unit_of_work import MANAGER_IDENTITY
+
+        if type(obligation_id) is not UUID:
+            raise TypeError("obligation_id must be a UUID")
+        if type(action_id) is not bytes or len(action_id) != 32:
+            raise ValueError("action_id must be exactly 32 bytes")
+        if type(deployment) is not DeploymentKey:
+            raise TypeError("deployment must be an exact DeploymentKey")
+        if self._unit_of_work._identity is not MANAGER_IDENTITY:
+            raise ValueError("faucet verifier lost the Manager database identity")
+        if asyncio.current_task() is not None and asyncio.current_task().cancelling():
+            raise asyncio.CancelledError
+
+        reports = []
+
+        def verify(report_sink):
+            from gpu_marketplace.repositories.faucet import PostgresFaucetStore
+
+            def observe_report(report):
+                reports.append(report)
+                report_sink(report)
+
+            store = PostgresFaucetStore(
+                _OperationBoundReadUnitOfWork(self._unit_of_work, observe_report),
+                self._rule,
+                self._mint_amount,
+            )
+            return store.verify_reservation(obligation_id, action_id, deployment)
+
+        loop = asyncio.get_running_loop()
+        observed: asyncio.Future[ManagerResourceCompletion] = loop.create_future()
+
+        def note_observed(completion: ManagerResourceCompletion) -> None:
+            if not observed.done():
+                observed.set_result(completion)
+
+        handle = self._owner.submit_phase3_db(
+            Phase3ManagerGroup.RELAYER,
+            self._resource_vector,
+            verify,
+            owner_identity=("faucet-reservation", str(obligation_id)),
+            on_observed=note_observed,
+        )
+        result = None
+        operation_error: BaseException | None = None
+        try:
+            result = await handle.wait()
+        except asyncio.CancelledError:
+            # The admission owner retains an accepted DB worker through cleanup/drain.
+            raise
+        except Exception as error:  # noqa: BLE001 - a failed Manager read is indeterminate and never permits send
+            operation_error = error
+
+        completion = await asyncio.shield(observed)
+        operation_id = completion.operation.operation_id
+        snapshot = self._owner._admission.snapshot()
+        unresolved_ownership = tuple(
+            item
+            for item in snapshot.unresolved_db_ownership
+            if item.operation.operation_id == operation_id
+        )
+        if unresolved_ownership:
+            raise RelayManagerUowUnresolved from None
+        unresolved_delivery = tuple(
+            item
+            for item in self._owner._admission.unresolved_outcome_completions()
+            if item.operation.operation_id == operation_id
+        )
+        if unresolved_delivery:
+            raise RelayManagerUowUnresolved from None
+        if len(reports) != 1 or not _is_exact_clean_uow_report(reports[0]):
+            raise RelayManagerUowUnresolved from None
+        if operation_error is not None:
+            raise operation_error
+        return result
+
+
+class _ManagerOwnedFaucetFinishStore:
+    """Async finish ports; each method submits exactly one Manager-owned UoW."""
+
+    def __init__(
+        self,
+        *,
+        owner,
+        unit_of_work,
+        deployment,
+        rule,
+        mint_amount,
+        resource_vector,
+    ) -> None:
+        self._owner = owner
+        self._unit_of_work = unit_of_work
+        self._deployment = deployment
+        self._rule = rule
+        self._mint_amount = mint_amount
+        self._resource_vector = resource_vector
+        self._deployment_identity = (
+            f"{deployment.chain_id}:{deployment.contract.hex()}:{deployment.deployment_id.hex()}"
+        )
+
+    async def list_reserved_async(self, deployment, after, limit):
+        if deployment != self._deployment:
+            raise ValueError("the FinishSweeper is bound to one Faucet deployment")
+        return await self._run_one(
+            "discovery",
+            self._deployment_identity,
+            lambda store: self._discover(store, deployment, after, limit),
+        )
+
+    async def read_claim_by_id_async(self, claim_id):
+        if type(claim_id) is not bytes or len(claim_id) != 32:
+            raise ValueError("claim_id must be exactly 32 bytes")
+        return await self._run_one(
+            "claim-read",
+            claim_id.hex(),
+            lambda store: store.read_claim_by_id(claim_id),
+        )
+
+    async def finish_claim_async(self, claim_id, expected_version):
+        if type(claim_id) is not bytes or len(claim_id) != 32:
+            raise ValueError("claim_id must be exactly 32 bytes")
+        if type(expected_version) is not int or expected_version < 1:
+            raise ValueError("expected_version must be positive")
+        return await self._run_one(
+            "claim-finish",
+            claim_id.hex(),
+            lambda store: store.finish_claim(claim_id, expected_version),
+        )
+
+    @staticmethod
+    def _discover(store, deployment, after, limit):
+        from gpu_marketplace.repositories.faucet_discovery import (
+            PostgresReservedClaimDiscovery,
+        )
+
+        return PostgresReservedClaimDiscovery(store).list_reserved(
+            deployment, after, limit
+        )
+
+    async def _run_one(self, operation_name, identity, call):
+        from gpu_marketplace.faucet.finish import FinishNotRun, FinishOperationUnresolved
+        from gpu_marketplace.manager.bounded_executor import ExecutorCapacityError, ExecutorClosedError
+        from gpu_marketplace.manager.resource_admission import (
+            ManagerResourceAdmissionClosedError,
+            ManagerResourceCapacityError,
+            ManagerResourceLaneUnavailableError,
+        )
+        from gpu_marketplace.repositories.faucet import PostgresFaucetStore
+
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            raise asyncio.CancelledError
+
+        reports = []
+
+        def run(report_sink):
+            def observe_report(report):
+                reports.append(report)
+                report_sink(report)
+
+            store = PostgresFaucetStore(
+                _OperationBoundReadUnitOfWork(self._unit_of_work, observe_report),
+                self._rule,
+                self._mint_amount,
+            )
+            return call(store)
+
+        loop = asyncio.get_running_loop()
+        observed: asyncio.Future[ManagerResourceCompletion] = loop.create_future()
+
+        def note_observed(completion: ManagerResourceCompletion) -> None:
+            if not observed.done():
+                observed.set_result(completion)
+
+        try:
+            handle = self._owner.submit_phase3_db(
+                Phase3ManagerGroup.RELAYER,
+                self._resource_vector,
+                run,
+                owner_identity=(
+                    "faucet-finish-uow",
+                    f"{operation_name}:{identity}",
+                ),
+                on_observed=note_observed,
+            )
+        except (ExecutorCapacityError, ManagerResourceCapacityError):
+            raise FinishNotRun("capacity") from None
+        except (ExecutorClosedError, ManagerResourceAdmissionClosedError):
+            raise FinishNotRun("closed") from None
+        except ManagerResourceLaneUnavailableError:
+            raise FinishNotRun("unavailable") from None
+        result = None
+        operation_error: BaseException | None = None
+        try:
+            result = await handle.wait()
+        except asyncio.CancelledError:
+            # The Manager owns the accepted worker and report through drain.
+            # Do not submit a readback or any later sweep UoW on this path.
+            raise
+        except BaseException as error:
+            operation_error = error
+
+        completion = await asyncio.shield(observed)
+        operation_id = completion.operation.operation_id
+        snapshot = self._owner._admission.snapshot()
+        unresolved_ownership = tuple(
+            item
+            for item in snapshot.unresolved_db_ownership
+            if item.operation.operation_id == operation_id
+        )
+        if unresolved_ownership:
+            raise FinishOperationUnresolved from None
+        unresolved_delivery = tuple(
+            item
+            for item in self._owner._admission.unresolved_outcome_completions()
+            if item.operation.operation_id == operation_id
+        )
+        if unresolved_delivery:
+            raise FinishOperationUnresolved from None
+        if len(reports) != 1 or not _is_exact_clean_uow_report(reports[0]):
+            raise FinishOperationUnresolved from None
+        if operation_error is not None:
+            raise operation_error
+        return result
 
 
 def build_postgres_manager_composition(

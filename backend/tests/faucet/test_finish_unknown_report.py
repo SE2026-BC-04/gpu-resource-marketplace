@@ -26,7 +26,7 @@ from gpu_marketplace.faucet.finish import (
     UnknownFinishOutcome,
 )
 from gpu_marketplace.faucet.finish_sweep import FinishSweeper, StopReason, SweepConfig
-from gpu_marketplace.manager.composition import create_relay_finish_tail_cycle
+from gpu_marketplace.manager.composition import _ManagerObservedFaucetUnitOfWork, create_relay_finish_tail_cycle
 
 CLAIM_ID = b"\xc1" * 32
 DEPLOYMENT = DeploymentKey(31337, b"\x10" * 20, b"\x20" * 32)
@@ -46,6 +46,164 @@ def _clean_report(disposition: CleanupDisposition = CleanupDisposition.CLEAN) ->
         ),
     }
     return UowCleanupReport(disposition, evidence[disposition])
+
+
+@pytest.mark.parametrize("second_report", [None, UowCleanupReport(
+    CleanupDisposition.NO_OWNERSHIP_ACQUIRED, frozenset({CleanupEvidence.NO_ACQUISITION})
+)])
+def test_observed_uow_does_not_reuse_previous_cleanup_after_missing_report(second_report) -> None:
+    class Unit:
+        def __init__(self):
+            self.calls = 0
+
+        def read(self, work, *, report):
+            self.calls += 1
+            if self.calls == 1:
+                report(_clean_report())
+            elif second_report is not None:
+                report(second_report)
+            return "done"
+
+    unit = _ManagerObservedFaucetUnitOfWork(Unit())
+    assert unit.read(lambda _: None) == "done"
+    assert unit.last_call().disposition is FinishCallDisposition.SETTLED
+    with pytest.raises(ValueError, match="cleanup evidence"):
+        unit.read(lambda _: None)
+    assert unit.last_call() is None
+
+
+def test_observed_store_does_not_reuse_evidence_if_provider_refuses_before_uow() -> None:
+    from gpu_marketplace.manager.composition import _ManagerObservedFaucetStore
+
+    class Unit:
+        def read(self, work, *, report):
+            report(_clean_report())
+            return "ok"
+
+    observed = _ManagerObservedFaucetUnitOfWork(Unit())
+
+    class Store:
+        def read_claim_by_id(self, claim_id):
+            if claim_id == b"bad":
+                raise ValueError("invalid input")
+            return observed.read(lambda _: None)
+
+    store = _ManagerObservedFaucetStore(Store(), observed)
+    assert store.read_claim_by_id(b"good") == "ok"
+    assert store.last_uow_call() is not None
+    with pytest.raises(ValueError):
+        store.read_claim_by_id(b"bad")
+    assert store.last_uow_call() is None
+
+
+def test_observed_uow_preserves_sanitized_capacity_refusal() -> None:
+    from gpu_marketplace.manager.threaded_unit_of_work import ManagerUnitOfWorkNotRun
+
+    class Unit:
+        def read(self, work, *, report):
+            raise ManagerUnitOfWorkNotRun("busy")
+
+    unit = _ManagerObservedFaucetUnitOfWork(Unit())
+    with pytest.raises(ManagerUnitOfWorkNotRun):
+        unit.read(lambda _: None)
+    assert unit.last_call().refusal_reason == "capacity"
+
+
+def test_observed_uow_report_sink_failure_is_unresolved() -> None:
+    class Unit:
+        def read(self, work, *, report):
+            report(_clean_report())
+            return "ok"
+
+    def reject(_report):
+        raise RuntimeError("sink failed")
+
+    unit = _ManagerObservedFaucetUnitOfWork(Unit())
+    with pytest.raises(RuntimeError):
+        unit.read(lambda _: None, report=reject)
+    assert unit.last_call().disposition is FinishCallDisposition.UNRESOLVED
+
+
+def test_finish_report_is_delivered_before_worker_returns() -> None:
+    from gpu_marketplace.manager.composition import _deliver_faucet_sweep_report
+
+    events = []
+    report = object()
+
+    class Sweeper:
+        def run_cycle(self):
+            events.append("sweep")
+            return report
+
+    def deliver(value):
+        assert value is report
+        events.append("delivered")
+
+    assert _deliver_faucet_sweep_report(Sweeper(), deliver) is report
+    assert events == ["sweep", "delivered"]
+
+
+def test_cancelled_sweep_delivers_report_before_cancellation_escapes() -> None:
+    import threading
+    from gpu_marketplace.manager.composition import _deliver_faucet_sweep_report
+    from gpu_marketplace.manager.threaded_unit_of_work import ManagerThreadedOperations
+
+    async def scenario():
+        entered, release = threading.Event(), threading.Event()
+        reports = []
+        report = object()
+
+        class Sweeper:
+            def run_cycle(self):
+                entered.set()
+                assert release.wait(5)
+                return report
+
+        owner = ManagerThreadedOperations()
+        task = asyncio.create_task(owner.run("faucet", lambda _: _deliver_faucet_sweep_report(Sweeper(), reports.append)))
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await owner.drain()
+        assert reports == [report]
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_sweep_retains_report_sink_failure_as_cause() -> None:
+    import threading
+    from gpu_marketplace.manager.composition import _deliver_faucet_sweep_report
+    from gpu_marketplace.manager.threaded_unit_of_work import ManagerThreadedOperations
+
+    async def scenario():
+        entered, release = threading.Event(), threading.Event()
+        report = object()
+
+        class Sweeper:
+            def run_cycle(self):
+                entered.set()
+                assert release.wait(5)
+                return report
+
+        def fail(_report):
+            raise RuntimeError("report sink unavailable")
+
+        owner = ManagerThreadedOperations()
+        task = asyncio.create_task(owner.run("faucet", lambda _: _deliver_faucet_sweep_report(Sweeper(), fail)))
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+        assert isinstance(caught.value.__cause__, RuntimeError)
+        assert caught.value.__cause__.report is report
+        await owner.drain()
+
+    asyncio.run(scenario())
 
 
 def _call(kind: str, outcome: str, cleanup: CleanupDisposition) -> FinishDbCallEvidence:

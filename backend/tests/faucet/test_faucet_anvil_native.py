@@ -563,6 +563,7 @@ class Harness:
             sign,
             send or (lambda raw: chain.send_raw(raw)),
             validation_context=context,
+            manifest_binding=binding,
         )
 
     def binding(self) -> RelayManifestBinding:
@@ -610,7 +611,41 @@ class Harness:
     def step(self, relay: Relay, ref: UUID):
         item = relay.store.read_pending(ref)
         assert item is not None
-        return relay.step(item, self.observe(relay.store, item))
+        return self.step_item(relay, item)
+
+    def step_item(self, relay: Relay, item: p.PendingAction):
+        # This helper selects an explicit fixture action; all reservation reads
+        # still use the real Manager identity and canonical per-UoW admission.
+        import asyncio
+        from gpu_marketplace.chain_relay.relay import RelaySelection
+        from gpu_marketplace.chain_relay.runtime import run_manager_verified_relay_cycle
+        from faucet.test_option_a_manager_native_identity import _owned_resources, _shutdown, RESOURCES
+
+        class SelectedRelay:
+            def __getattr__(self, name):
+                return getattr(relay, name)
+
+            def select_pending(self, limit):
+                assert limit == 1
+                return RelaySelection((item,), False)
+
+        async def run():
+            owner, admission, executors = _owned_resources(lambda _completion: None)
+            verifier = owner.create_postgres_faucet_reservation_verifier(
+                unit_of_work=self.make_finisher()._unit,
+                rule=decide,
+                mint_amount=LIMITS.amount,
+                resource_vector=RESOURCES,
+            )
+            try:
+                return await run_manager_verified_relay_cycle(
+                    relay=SelectedRelay(), reservation_verifier=verifier, limit=1,
+                    observe=lambda selected: self.observe(relay.store, selected),
+                )
+            finally:
+                await _shutdown(admission, executors)
+
+        return asyncio.run(run())
 
     def index(self, claim_id: bytes) -> None:
         """The Indexer's rows, copied from the real chain: every block from the deployment block to the head, the mint
@@ -954,14 +989,14 @@ def test_4b_mint_destination_is_compute_token_not_the_valid_minter_address(harne
 
     relay = harness.relay(store, send=capture_send)
     assert relay.lane.signer == minter and relay.role is p.SignerRole.FAUCET_MINTER
-    assert relay.step(wrong_pending, harness.observe(store, wrong_pending)) == "VALIDATION_REFUSED"
+    assert harness.step_item(relay, wrong_pending) == "VALIDATION_REFUSED"
     assert store.read_attempts(ref) == () and sent == []
     assert chain.nonce_of(minter) == 0 and not chain.is_minted(claim_id)
     assert chain.balance_of(account.address) == 0 and chain.total_supply() == 0
 
     valid_pending = store.read_pending(ref)
     assert valid_pending is not None
-    assert relay.step(valid_pending, harness.observe(store, valid_pending)) == "SUBMITTED"
+    assert harness.step_item(relay, valid_pending) == "SUBMITTED"
     saved_attempts = store.read_attempts(ref)
     assert len(saved_attempts) == 1
     valid_tx = _decode_type2(saved_attempts[0].signed_tx)
