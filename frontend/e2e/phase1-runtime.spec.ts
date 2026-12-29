@@ -275,17 +275,17 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   expect(await unchanged.json()).toMatchObject({ id: listing.id, status: "ACTIVE", total_gpu_count: 4 });
   await page.setViewportSize({ width: 1440, height: 900 });
 
-  await page.getByRole("link", { name: "Job của tôi" }).click();
+  await page.getByRole("link", { name: "Thuê GPU" }).click();
   await expect(page).toHaveURL(/#\/jobs$/);
-  await expect(page.getByRole("heading", { name: "Job của tôi" })).toBeVisible();
-  await page.getByLabel("Listing đang nhận Job").selectOption(listing.id);
+  await expect(page.getByRole("heading", { name: "Thuê GPU", exact: true })).toBeVisible();
+  await page.getByLabel("GPU / Listing đang cho thuê").selectOption(listing.id);
   await page.getByLabel("Số lượng GPU").fill("1");
   await page.getByLabel("Thời lượng (giây)").fill("60");
   const submitResponsePromise = page.waitForResponse((response) =>
     response.request().method() === "POST" &&
     new URL(response.url()).pathname === "/api/v1/jobs",
   );
-  await page.getByRole("button", { name: "Gửi Job" }).click();
+  await page.getByRole("button", { name: "Đặt thuê GPU" }).click();
   const submitResponse = await submitResponsePromise;
   expect(submitResponse.status()).toBe(201);
   const job = await submitResponse.json() as { id: string; status: string; listing_id: string };
@@ -293,7 +293,7 @@ test("Worker creates a Listing and Client submits, views, and cancels a Job", as
   expect(job.listing_id).toBe(listing.id);
   await expect(page).toHaveURL(/#\/jobs$/);
 
-  await expect(page.getByText(new RegExp(`Đã gửi Job ${job.id}`))).toBeVisible();
+  await expect(page.getByText(new RegExp(`Đã tạo yêu cầu thuê GPU \\(Job ${job.id}\\)`))).toBeVisible();
   const jobListItem = page.getByRole("button", { name: new RegExp(job.id) });
   await expect(jobListItem).toBeVisible();
   await expect(jobListItem.getByRole("status")).toHaveText("Đang chờ");

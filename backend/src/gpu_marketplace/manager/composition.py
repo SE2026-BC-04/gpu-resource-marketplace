@@ -1575,6 +1575,7 @@ class ManagerOwnedResources:
         scan_interval_seconds: float,
         is_transient_failure: Callable[[Exception], bool],
         job_purge_owner=None,
+        local_demo_realtime_rental: bool = False,
         wait_for_interval: WaitForInterval | None = None,
         monotonic_clock: Callable[[], float] | None = None,
     ) -> GroupRunner:
@@ -1656,6 +1657,7 @@ class ManagerOwnedResources:
                             unit_of_work,
                             listing_id=locator.listing_id,
                             signer=signer,
+                            **({'local_demo_realtime_rental': True} if local_demo_realtime_rental else {}),
                         ),
                         unit_of_work,
                     )
@@ -3322,6 +3324,7 @@ class SchedulerResourceAdapter:
         *,
         listing_id: UUID,
         signer: SignerReadiness,
+        local_demo_realtime_rental: bool = False,
     ) -> OperationHandle[AllocationOutcome]:
         """Run the real TX-ALLOCATE provider with this operation's report sink.
 
@@ -3336,7 +3339,8 @@ class SchedulerResourceAdapter:
             )
             try:
                 return PostgresAllocationTransaction(
-                    operation_uow
+                    operation_uow,
+                    **({"local_demo_realtime_rental": True} if local_demo_realtime_rental else {}),
                 ).allocate_one_listing(listing_id, signer)
             except DependencyUnavailable:
                 write_result = operation_uow.last_write_result

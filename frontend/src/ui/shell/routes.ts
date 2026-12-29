@@ -3,7 +3,7 @@ import type { IconName } from "../design-system/icons";
 
 export const APP_ROUTES = ["workspace", "listings", "jobs", "history", "explorer"] as const;
 export type AppRoute = (typeof APP_ROUTES)[number];
-export type PublicView = "home" | "login" | "explorer";
+export type PublicView = "home" | "login" | "explorer" | "activate-account";
 
 const JOB_ID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -32,6 +32,17 @@ export function publicViewFromHash(hash: string, hasNotice: boolean): PublicView
   return segment === "" && !hasNotice ? "home" : "login";
 }
 
+type TerminalJobStatus = "COMPLETED" | "FAILED" | "CANCELLED";
+
+export function activeJobStatusFromHash(hash: string): "QUEUED" | "RUNNING" | undefined {
+  const status = new URLSearchParams(hash.split("?", 2)[1]).get("status");
+  return status === "QUEUED" || status === "RUNNING" ? status : undefined;
+}
+
+export function terminalJobStatusFromHash(hash: string): TerminalJobStatus | undefined {
+  const status = new URLSearchParams(hash.split("?", 2)[1]).get("status");
+  return status === "COMPLETED" || status === "FAILED" || status === "CANCELLED" ? status : undefined;
+}
 export function listingScopeFromHash(hash: string): "mine" | "marketplace" {
   if (routeFromHash(hash) !== "listings") return "marketplace";
   const query = hash.split("?", 2)[1];
@@ -49,20 +60,30 @@ export function jobDetailsHref(jobId: string): string {
   return `#/jobs/${jobId}`;
 }
 
+export function rentalListingFromHash(hash: string): string | null {
+  if (routeFromHash(hash) !== "jobs" || jobIdFromHash(hash)) return null;
+  const listingId = new URLSearchParams(hash.split("?", 2)[1]).get("listing");
+  return listingId && JOB_ID_V4.test(listingId) ? listingId : null;
+}
+
 export const MY_LISTINGS_HREF = "#/listings?scope=mine";
 
 export const ROLE_NAMES: Record<UserRole, string> = { CLIENT: "Client", WORKER: "Worker", ADMIN: "Admin" };
 
 export interface NavigationItem { route: AppRoute; href: string; label: string; icon: IconName }
 
-const jobLabels: Record<UserRole, string> = { CLIENT: "Job của tôi", WORKER: "Job được giao", ADMIN: "Tất cả Job" };
+const jobLabels: Record<UserRole, string> = { CLIENT: "Thuê GPU", WORKER: "Job được giao", ADMIN: "Tất cả Job" };
 
-export function navigationForRole(role: UserRole): NavigationItem[] {
+export function jobsPageTitle(role: UserRole, activeJobsOnly: boolean): string {
+  return activeJobsOnly && role === "ADMIN" ? "Job đang hoạt động" : jobLabels[role];
+}
+
+export function navigationForRole(role: UserRole, activeJobsOnly = false): NavigationItem[] {
   return [
     { route: "workspace", href: routeHref("workspace"), label: "Tổng quan", icon: "home" },
     ...(role === "WORKER" ? [{ route: "listings", href: MY_LISTINGS_HREF, label: "Listing của tôi", icon: "server" } as const] : []),
     { route: "listings", href: routeHref("listings"), label: "Chợ GPU", icon: "layers" },
-    { route: "jobs", href: routeHref("jobs"), label: jobLabels[role], icon: "briefcase" },
+    { route: "jobs", href: routeHref("jobs"), label: jobsPageTitle(role, activeJobsOnly), icon: "briefcase" },
     { route: "history", href: routeHref("history"), label: "Lịch sử Job", icon: "history" },
     { route: "explorer", href: routeHref("explorer"), label: "Explorer", icon: "globe" },
   ];

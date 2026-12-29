@@ -95,13 +95,32 @@ export function Notice({ tone = "info", title, children }: { tone?: "info" | "br
   );
 }
 
-export function StatCard({ icon, label, value, tone = "brand", testId }: {
+export function StatCard({ icon, label, value, tone = "brand", testId, onClick, selected, href }: {
   icon: IconName; label: string; value: ReactNode; tone?: "brand" | "success" | "pending" | "error" | "info" | "neutral"; testId?: string;
+  onClick?: () => void; selected?: boolean; href?: string;
 }) {
+  const content = <>
+    <span className={"fx-stat-icon fx-stat-icon--" + tone}><Icon name={icon} /></span>
+    <div><span>{label}</span><strong>{value}</strong></div>
+  </>;
+  if (href) return <a className="fx-stat fx-stat--interactive" href={href} data-testid={testId}>{content}</a>;
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        className={"fx-stat fx-stat--interactive" + (selected ? " is-selected" : "")}
+        data-testid={testId}
+        aria-expanded={selected === true}
+        aria-controls={selected ? "admin-metric-detail" : undefined}
+        onClick={onClick}
+      >
+        {content}
+      </button>
+    );
+  }
   return (
     <div className="fx-stat" data-testid={testId}>
-      <span className={"fx-stat-icon fx-stat-icon--" + tone}><Icon name={icon} /></span>
-      <div><span>{label}</span><strong>{value}</strong></div>
+      {content}
     </div>
   );
 }

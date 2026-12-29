@@ -76,15 +76,16 @@ _INSERT_ATTEMPT = text(
 _INSERT_OUTBOX = text(
     "INSERT INTO execution_outbox "
     "(event_id, attempt_id, event_type, dispatch_payload, next_retry_at) "
-    "VALUES (:event_id, :attempt_id, 'EXECUTE_JOB', :payload, :started_at)"
+    "VALUES (:event_id, :attempt_id, 'EXECUTE_JOB', :payload, :dispatch_at)"
 ).bindparams(bindparam("payload", type_=JSONB))
 
 
 class PostgresAllocationTransaction:
     """Allocate at most the true locked FIFO head; return after UoW cleanup."""
 
-    def __init__(self, unit_of_work: PostgresUnitOfWork) -> None:
+    def __init__(self, unit_of_work: PostgresUnitOfWork, *, local_demo_realtime_rental: bool = False) -> None:
         self._unit_of_work = unit_of_work
+        self._local_demo_realtime_rental = local_demo_realtime_rental
 
     def allocate_one_listing(
         self, listing_id: UUID, signer: SignerReadiness
@@ -171,7 +172,9 @@ class PostgresAllocationTransaction:
             transaction.execute(
                 _INSERT_OUTBOX,
                 {"event_id": event_id, "attempt_id": attempt_id,
-                 "payload": payload, "started_at": now},
+                 "payload": payload,
+                 # The local lease lives in the DB while the Simulator stays idle.
+                 "dispatch_at": finish_due if self._local_demo_realtime_rental else now},
             )
             return Allocated(head.id, attempt_id, event_id)
 

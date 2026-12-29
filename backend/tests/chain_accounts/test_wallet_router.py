@@ -513,8 +513,20 @@ def test_a_transport_without_a_current_binding_renderer_is_refused() -> None:
 
 
 def test_the_api_application_does_not_mount_the_wallet_router() -> None:
-    from pathlib import Path
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import sessionmaker
 
-    import gpu_marketplace.api.app as app_module
+    from gpu_marketplace.api.app import create_app
+    from gpu_marketplace.common.config import Settings
 
-    assert "wallet_router" not in Path(app_module.__file__).read_text(encoding="utf-8")
+    settings = Settings(
+        jwt_secret="a" * 64,
+        listing_cursor_secret="b" * 64,
+        jobs_cursor_secret="c" * 64,
+    )
+    app = create_app(settings, account_sessions=sessionmaker(), database_probe=lambda: True,
+                     auth_schema_probe=lambda: True)
+    with TestClient(app) as client:
+        assert client.post("/api/v1/wallet/challenges", json={}).status_code == 404
+        assert client.get("/api/v1/wallet/bindings/current").status_code == 404
+        assert client.post("/api/test-profile/wallet-payment/quote", json={}).status_code == 404

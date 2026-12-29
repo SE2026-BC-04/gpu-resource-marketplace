@@ -8,7 +8,9 @@ from uuid import uuid4
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from gpu_marketplace.api.admin_dashboard import create_admin_dashboard_router
@@ -18,8 +20,11 @@ from gpu_marketplace.api.disposable_callback_profile import DisposableCallbackPr
 from gpu_marketplace.api.disposable_attachment_profile import DisposableAttachmentProfile
 from gpu_marketplace.api.dispute_filing import create_dispute_filing_router
 from gpu_marketplace.api.dispute_read import create_dispute_read_router
+from gpu_marketplace.api.local_demo_accounts import create_local_demo_accounts_router
 from gpu_marketplace.api.network_explorer import create_network_explorer_router
 from gpu_marketplace.api.deployment_context import ValidatedDeploymentContext, validated_funded_cap
+from gpu_marketplace.api.disposable_wallet_payment import DisposableWalletPaymentProfile
+from gpu_marketplace.api.disposable_wallet_profile import DisposableWalletProfile
 from gpu_marketplace.common.config import Settings
 from gpu_marketplace.common.database import (
     authentication_schema_is_ready,
@@ -57,6 +62,8 @@ from gpu_marketplace.repositories.jobs import (
 from gpu_marketplace.repositories.listings import PostgresListingUnitOfWork
 from gpu_marketplace.repositories.network_explorer import PostgresNetworkExplorerReader
 from gpu_marketplace.repositories.result_ingress import PostgresResultIngress
+from gpu_marketplace.repositories.unit_of_work import API_IDENTITY, PostgresUnitOfWork
+from gpu_marketplace.repositories.wallet import PostgresWalletStore
 from gpu_marketplace.repositories.worker_reputation import (
     PostgresWorkerReputationReader,
 )
@@ -75,6 +82,11 @@ def create_app(
     auth_schema_probe: Callable[[], bool] | None = None,
     account_sessions: sessionmaker[Session] | None = None,
     disposable_callback_profile: DisposableCallbackProfile | None = None,
+    disposable_wallet_profile: DisposableWalletProfile | None = None,
+    disposable_wallet_payment_profile: DisposableWalletPaymentProfile | None = None,
+    local_demo_accounts_enabled: bool = False,
+    local_demo_accounts_database_url: str | None = None,
+    local_demo_accounts_state_path: str | None = None,
     deployment_manifest_context: ValidatedDeploymentContext | None = None,
     network_explorer_manifest: PublicNetworkManifest | None = None,
     network_explorer_freshness_check: FreshnessCheck | None = None,
@@ -100,9 +112,24 @@ def create_app(
         disposable_attachment_profile
     ) is not DisposableAttachmentProfile:
         raise TypeError("disposable_attachment_profile must be a validated TEST_PROFILE")
+    if disposable_wallet_profile is not None and type(disposable_wallet_profile) is not DisposableWalletProfile:
+        raise TypeError("disposable_wallet_profile must be a validated TEST_PROFILE")
+    if disposable_wallet_payment_profile is not None and type(
+        disposable_wallet_payment_profile
+    ) is not DisposableWalletPaymentProfile:
+        raise TypeError("disposable_wallet_payment_profile must be a validated TEST_PROFILE")
+    if disposable_wallet_payment_profile is not None and disposable_wallet_profile is None:
+        raise ValueError("Wallet Payment TEST_PROFILE requires the Wallet TEST_PROFILE")
+    if type(local_demo_accounts_enabled) is not bool:
+        raise TypeError("local_demo_accounts_enabled must be a boolean")
+    if local_demo_accounts_enabled and (
+        type(local_demo_accounts_database_url) is not str or not local_demo_accounts_database_url
+    ):
+        raise ValueError("local demo account TEST_PROFILE requires its disposable owner database URL")
     configure_logging(resolved_settings.log_level)
 
     engine: Engine | None = None
+    local_demo_account_engine: Engine | None = None
     if account_sessions is None:
         engine = create_engine(resolved_settings.database_url)
         account_sessions = sessionmaker(bind=engine)
@@ -116,6 +143,31 @@ def create_app(
             (lambda: authentication_schema_is_ready(engine)) if engine is not None else (lambda: True)
         )
     assert account_sessions is not None
+
+    local_demo_account_sessions = None
+    if local_demo_accounts_enabled:
+        assert local_demo_accounts_database_url is not None
+        api_target = make_url(resolved_settings.database_url)
+        demo_target = make_url(local_demo_accounts_database_url)
+        if (
+            demo_target.drivername != api_target.drivername
+            or (demo_target.host, demo_target.port, demo_target.database)
+            != (api_target.host, api_target.port, api_target.database)
+            or demo_target.username == api_target.username
+        ):
+            raise ValueError("local demo account owner URL must target this database under a separate login")
+        local_demo_account_engine = create_engine(local_demo_accounts_database_url)
+        with local_demo_account_engine.connect() as connection:
+            identity = connection.execute(
+                text(
+                    "SELECT current_user, pg_get_userbyid(datdba) "
+                    "FROM pg_database WHERE datname = current_database()"
+                )
+            ).one()
+            if identity[0] != identity[1]:
+                local_demo_account_engine.dispose()
+                raise ValueError("local demo account TEST_PROFILE database login must own its database")
+        local_demo_account_sessions = sessionmaker(bind=local_demo_account_engine)
 
     callback_owner: CallbackCleanupOwner | None = None
     if disposable_callback_profile is not None:
@@ -179,12 +231,58 @@ def create_app(
     jobs_submit_service = JobSubmitService(
         store=PostgresJobSubmissionStore(account_sessions), audit_writer=audit_writer
     )
+    wallet_router = None
+    wallet_store = None
+    if disposable_wallet_profile is not None:
+        from datetime import UTC, datetime, timedelta
+
+        from gpu_marketplace.chain_accounts.recovery_adapter import CoincurveAddressRecovery
+        from gpu_marketplace.chain_accounts.wallet_limiter import InProcessWalletRateLimit
+        from gpu_marketplace.chain_accounts.wallet_router import create_wallet_router
+        from gpu_marketplace.chain_accounts.wallet_service import WalletConfig
+        from gpu_marketplace.chain_accounts.wallet_transport import WalletHttpTransport
+
+        profile = disposable_wallet_profile
+        wallet_store = PostgresWalletStore(
+            PostgresUnitOfWork(
+                account_sessions,
+                identity=API_IDENTITY,
+                lock_timeout_ms=5_000,
+                statement_timeout_ms=10_000,
+            )
+        )
+        wallet_router = create_wallet_router(
+            wallets=wallet_store,
+            config=WalletConfig(
+                profile.chain_id,
+                profile.domain,
+                profile.uri,
+                timedelta(seconds=profile.challenge_ttl_seconds),
+            ),
+            recovery=CoincurveAddressRecovery(),
+            clock=lambda: datetime.now(UTC),
+            principal_dependency=principal_dependency,
+            rate_limit=InProcessWalletRateLimit(
+                window=timedelta(seconds=profile.limiter_window_seconds),
+                max_requests=profile.limiter_max_requests,
+                max_entries=profile.limiter_max_entries,
+                monotonic=time.monotonic,
+            ),
+            transport=WalletHttpTransport(),
+            max_body_bytes=profile.max_body_bytes,
+        )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         logger.info("api_started")
         try:
-            yield
+            if local_demo_accounts_enabled and disposable_wallet_payment_profile is not None:
+                from gpu_marketplace.api.disposable_wallet_refunds import local_refunds
+
+                async with local_refunds(account_sessions, disposable_wallet_payment_profile):
+                    yield
+            else:
+                yield
         finally:
             logger.info("api_stopped")
             try:
@@ -208,6 +306,8 @@ def create_app(
                 finally:
                     if engine is not None:
                         engine.dispose()
+                    if local_demo_account_engine is not None:
+                        local_demo_account_engine.dispose()
 
     app = FastAPI(
         title="GPU Resource Marketplace API",
@@ -224,7 +324,35 @@ def create_app(
     app.state.jobs_submit_service = jobs_submit_service
     app.state.callback_cleanup_owner = callback_owner
     app.state.attachment_consumer = attachment_consumer
+    app.state.disposable_wallet_profile = disposable_wallet_profile
+    app.state.disposable_wallet_payment_profile = disposable_wallet_payment_profile
     app.include_router(create_auth_router(service=auth_service))
+    if local_demo_accounts_enabled:
+        assert local_demo_account_sessions is not None
+        app.include_router(
+            create_local_demo_accounts_router(
+                sessions=local_demo_account_sessions,
+                state_path=local_demo_accounts_state_path,
+                principal_provider=principal_dependency,
+            )
+        )
+    if wallet_router is not None:
+        app.include_router(wallet_router)
+    if disposable_wallet_payment_profile is not None:
+        from gpu_marketplace.api.disposable_wallet_payment_router import (
+            create_disposable_wallet_payment_router,
+        )
+
+        assert wallet_store is not None
+        app.include_router(
+            create_disposable_wallet_payment_router(
+                profile=disposable_wallet_payment_profile,
+                wallet_store=wallet_store,
+                principal_provider=principal_dependency,
+                submit_service=jobs_submit_service,
+                jobs_read_service=jobs_read_service,
+            )
+        )
     app.include_router(
         create_network_explorer_router(
             PostgresNetworkExplorerReader(

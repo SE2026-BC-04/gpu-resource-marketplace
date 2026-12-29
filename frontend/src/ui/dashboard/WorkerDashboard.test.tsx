@@ -44,6 +44,19 @@ describe("WorkerDashboard", () => {
     expect(screen.getByRole("link", { name: "Quản lý Listing" })).toHaveAttribute("href", "#/listings?scope=mine");
   });
 
+  it("summarises active assigned work and sends records to separate local views", async () => {
+    const listJobs = vi.fn<JobsApi["listJobs"]>()
+      .mockResolvedValueOnce({ items: [], next_cursor: null })
+      .mockResolvedValueOnce({ items: [JOB], next_cursor: null });
+    render(<WorkerDashboard activeJobsOnly jobsApi={jobsApi(listJobs)} listingsApi={fakeApi()} />);
+
+    await waitFor(() => expect(screen.getByRole("group", { name: "Số liệu Worker đã tải" })).toHaveTextContent("Job đang hoạt động1"));
+    expect(listJobs).toHaveBeenNthCalledWith(1, { scope: "assigned", limit: 20, status: "QUEUED" }, expect.any(AbortSignal));
+    expect(listJobs).toHaveBeenNthCalledWith(2, { scope: "assigned", limit: 20, status: "RUNNING" }, expect.any(AbortSignal));
+    expect(screen.queryByRole("list", { name: "Job được giao gần đây" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Xem Job đang hoạt động" })).toHaveAttribute("href", "#/jobs");
+    expect(screen.getByRole("link", { name: "Xem lịch sử Job" })).toHaveAttribute("href", "#/history");
+  });
   it("keeps Listings visible when Jobs fail, shows no invented number and reloads both on demand", async () => {
     const listings = fakeApi();
     const listJobs = vi.fn<JobsApi["listJobs"]>()

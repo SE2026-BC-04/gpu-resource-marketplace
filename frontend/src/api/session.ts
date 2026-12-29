@@ -5,11 +5,14 @@ export type SignedOutReason = "signed-out" | "expired" | "unauthorized";
 
 export type SessionState =
   | { status: "signed-out"; reason?: SignedOutReason }
+  | { status: "restoring" }
   | { status: "signed-in"; user: AuthUser };
 
 export interface SessionStore {
   getState(): SessionState;
   subscribe(listener: () => void): () => void;
+  /** Completes local-demo restore and /me verification when a saved tab session exists. */
+  ready(): Promise<void>;
   /** Current bearer token for API clients (Listings, Jobs); null when signed out or past its deadline. */
   getAccessToken(): string | null;
   signIn(loginName: string, password: string, signal?: AbortSignal): Promise<AuthUser>;
@@ -34,15 +37,55 @@ const browserTimers: Timers = {
   clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
+interface LocalDemoSessionRecord {
+  accessToken: string;
+  issuedAt: number;
+  expiresAt: number;
+}
+
+interface SessionStoreOptions {
+  /** Only the disposable local demo may keep its short-lived token across reloads. */
+  persistLocalDemo?: boolean;
+  storage?: Storage;
+}
+
+const LOCAL_DEMO_SESSION_KEY = "gpu-marketplace.local-demo-session.v1";
+const LOCAL_DEMO_SESSION_TTL_MS = 15 * 60 * 1000;
+const TOKEN_SHAPE = /^[\x21-\x7e]{1,4096}$/;
+
+function isLocalDemoSessionRecord(value: unknown, now: number): value is LocalDemoSessionRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return Object.keys(record).sort().join(",") === "accessToken,expiresAt,issuedAt"
+    && typeof record.accessToken === "string"
+    && TOKEN_SHAPE.test(record.accessToken)
+    && typeof record.issuedAt === "number"
+    && Number.isFinite(record.issuedAt)
+    && record.issuedAt <= now
+    && typeof record.expiresAt === "number"
+    && Number.isFinite(record.expiresAt)
+    && record.expiresAt - record.issuedAt === LOCAL_DEMO_SESSION_TTL_MS
+    && now < record.expiresAt;
+}
+
 /**
- * Session held only in this JavaScript closure (P1C-AC-07): never written to Web Storage,
- * IndexedDB, cookies or the URL, so a page reload always starts signed out.
+ * Standard sessions stay in this JavaScript closure. The disposable local demo may opt into a
+ * tab-scoped 15-minute record so a reload can revalidate the same JWT through /me.
  */
-export function createSessionStore(api: AuthApi, timers: Timers = browserTimers): SessionStore {
+export function createSessionStore(api: AuthApi, timers: Timers = browserTimers, options: SessionStoreOptions = {}): SessionStore {
   let state: SessionState = { status: "signed-out" };
   let token: string | null = null;
   let deadline = 0;
   let expiry: unknown = null;
+  let restorePromise: Promise<void> = Promise.resolve();
+  let storage: Storage | undefined;
+  if (options.persistLocalDemo) {
+    try {
+      storage = options.storage ?? (typeof window === "undefined" ? undefined : window.sessionStorage);
+    } catch {
+      storage = undefined;
+    }
+  }
   // Bumped on every sign-in/sign-out so a slow, older request cannot restore a session.
   let generation = 0;
   const listeners = new Set<() => void>();
@@ -55,9 +98,44 @@ export function createSessionStore(api: AuthApi, timers: Timers = browserTimers)
   function clear(reason: SignedOutReason): void {
     generation += 1;
     token = null;
+    try { storage?.removeItem(LOCAL_DEMO_SESSION_KEY); } catch { /* storage can be unavailable */ }
     if (expiry !== null) timers.clearTimeout(expiry);
     expiry = null;
     publish({ status: "signed-out", reason });
+  }
+
+  function scheduleExpiry(): void {
+    if (expiry !== null) timers.clearTimeout(expiry);
+    expiry = timers.setTimeout(() => clear("expired"), Math.max(0, deadline - timers.now()));
+  }
+
+  if (storage) {
+    let saved: unknown;
+    try {
+      const raw = storage.getItem(LOCAL_DEMO_SESSION_KEY);
+      if (raw !== null) saved = JSON.parse(raw);
+    } catch {
+      saved = undefined;
+    }
+    if (isLocalDemoSessionRecord(saved, timers.now())) {
+      token = saved.accessToken;
+      deadline = saved.expiresAt;
+      state = { status: "restoring" };
+      const attempt = ++generation;
+      scheduleExpiry();
+      restorePromise = api.me(token).then((user) => {
+        if (attempt !== generation || token !== saved.accessToken) return;
+        if (timers.now() >= deadline) {
+          clear("expired");
+          return;
+        }
+        publish({ status: "signed-in", user });
+      }).catch(() => {
+        if (attempt === generation && token === saved.accessToken) clear("unauthorized");
+      });
+    } else {
+      try { storage.removeItem(LOCAL_DEMO_SESSION_KEY); } catch { /* storage can be unavailable */ }
+    }
   }
 
   return {
@@ -66,6 +144,7 @@ export function createSessionStore(api: AuthApi, timers: Timers = browserTimers)
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    ready: () => restorePromise,
     getAccessToken() {
       // A sleeping device may not run the timer on time, so check the deadline on every use too.
       if (token !== null && timers.now() >= deadline) clear("expired");
@@ -98,7 +177,14 @@ export function createSessionStore(api: AuthApi, timers: Timers = browserTimers)
       token = result.accessToken;
       deadline = expiresAt;
       // The server rejects the token at exp anyway; this only returns the UI to Login on time.
-      expiry = timers.setTimeout(() => clear("expired"), Math.max(0, deadline - timers.now()));
+      scheduleExpiry();
+      try {
+        storage?.setItem(LOCAL_DEMO_SESSION_KEY, JSON.stringify({
+          accessToken: token,
+          issuedAt: startedAt,
+          expiresAt: deadline,
+        } satisfies LocalDemoSessionRecord));
+      } catch { /* session can continue in memory when tab storage is unavailable */ }
       publish({ status: "signed-in", user: current });
       return current;
     },

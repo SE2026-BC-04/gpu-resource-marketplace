@@ -1,9 +1,55 @@
 .fx-login { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 14px; }
 .fx-login-art {
+  position: relative; isolation: isolate;
   display: grid; min-height: 560px; align-content: start; justify-items: center; padding: 48px 20px; border: 1px solid var(--fx-border);
   border-radius: var(--fx-radius-lg); background: linear-gradient(180deg, var(--fx-canvas) 45%, transparent 75%), url("../assets/gpu-hero.webp") center bottom / 118% auto no-repeat, var(--fx-canvas); text-align: center;
 }
-.fx-login-art .fx-login-mark { width: 118px; height: 118px; }
+.fx-login-network {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: -1;
+  height: 64%;
+  max-height: 410px;
+  border-radius: inherit;
+  pointer-events: none;
+  container-type: size;
+  background:
+    radial-gradient(ellipse at 50% 46%, rgb(8 11 18 / 64%), rgb(8 11 18 / 16%) 80%),
+    url("../assets/foxism-login-network.webp") 57% center / cover no-repeat;
+  mask-image: linear-gradient(#000 48%, transparent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .fx-login-network::before,
+  .fx-login-network::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-position: 57% center;
+    /* Project the glow centers onto the same 16:9 crop as the source image. */
+    background-size: max(100%, 177.7778cqh) max(100%, 56.25cqw);
+    background-repeat: no-repeat;
+    mix-blend-mode: screen;
+  }
+  .fx-login-network::before {
+    background-image:
+      radial-gradient(circle 17px at 45.7% 28%, rgb(255 199 114 / 65%), transparent),
+      radial-gradient(circle 19px at 65.5% 17.5%, rgb(255 174 92 / 55%), transparent),
+      radial-gradient(circle 20px at 85.2% 61%, rgb(255 191 104 / 58%), transparent);
+    animation: fx-login-glimmer 5.6s ease-in-out infinite;
+  }
+  .fx-login-network::after {
+    background-image:
+      radial-gradient(circle 16px at 34% 17.7%, rgb(255 187 104 / 52%), transparent),
+      radial-gradient(circle 20px at 55.9% 49.7%, rgb(255 177 96 / 57%), transparent),
+      radial-gradient(circle 18px at 72.8% 71.2%, rgb(255 199 114 / 52%), transparent);
+    animation: fx-login-glimmer 7.3s ease-in-out -2.1s infinite;
+  }
+}
+@keyframes fx-login-glimmer {
+  0%, 100% { opacity: .14; }
+  49% { opacity: .68; }
+  72% { opacity: .36; }
+}.fx-login-art .fx-login-mark { width: 118px; height: 118px; }
 .fx-login-art strong { font-size: 2.6rem; line-height: 1.2; }
 .fx-login-art span { color: var(--fx-muted); font-size: 1.25rem; }
 .fx-login-panel { display: grid; align-content: center; padding: clamp(20px, 3.5vw, 48px); }
@@ -26,6 +72,20 @@
 .auth-account dt { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .auth-account dd { overflow: hidden; max-width: 210px; margin: 0; color: var(--fx-muted); font-size: .8rem; text-overflow: ellipsis; white-space: nowrap; }
 .auth-account dd:first-of-type { color: var(--fx-text); font-size: .93rem; font-weight: 650; }
+.auth-session-restore { display: grid; min-height: 100vh; place-items: center; margin: 0; color: var(--fx-muted); background: var(--fx-canvas); }
+.auth-wallet-test { position: relative; flex: 0 0 auto; }
+.auth-wallet-test > summary { display: inline-flex; list-style: none; cursor: pointer; }
+.auth-wallet-test > summary::-webkit-details-marker { display: none; }
+.auth-wallet-test[open] > summary { border-color: var(--fx-brand); }
+.auth-wallet-content {
+  position: absolute; z-index: 5; inset-block-start: calc(100% + 10px); inset-inline-end: 0;
+  display: grid; width: min(390px, calc(100vw - 24px)); max-height: min(70vh, 560px); gap: 10px; overflow: auto;
+  padding: 16px; border: 1px solid var(--fx-border-strong); border-radius: var(--fx-radius-md);
+  background: var(--fx-surface-raised); box-shadow: 0 18px 48px rgb(0 0 0 / 48%);
+}
+.auth-wallet-content > p { margin: 0; }
+.auth-wallet-content .fx-button { justify-self: start; }
+.auth-wallet-content .auth-notice, .auth-wallet-address { overflow-wrap: anywhere; }
 @media (max-width: 900px) {
   .fx-login { grid-template-columns: 1fr; }
   .fx-login-art { display: none; }

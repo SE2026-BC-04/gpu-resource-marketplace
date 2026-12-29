@@ -6,7 +6,10 @@ import { JobsApiError } from "../../api/jobs";
 import { ListingsApiError } from "../../api/listings";
 import type { JobCollectionResponse, JobResponse, JobsApi } from "../../api/jobs";
 import type { Listing, ListingPage, ListingsApi } from "../../api/listings";
-import { JobsPage } from "./JobsPage";
+import { config } from "../../config";
+import { JobsPage, SubmitJobForm } from "./JobsPage";
+import type { WalletPaymentProgress, WalletPaymentResult } from "../../api/walletPayment";
+import { getLocalJobName } from "./localJobLabels";
 
 const JOB_ID = "33333333-3333-4333-8333-333333333333";
 const JOB_A = "33333333-3333-4333-8333-333333333331";
@@ -81,7 +84,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function setup(role: UserRole = "CLIENT", overrides: Partial<JobsApi> = {}, listings?: ListingsApi) {
+function setup(role: UserRole = "CLIENT", overrides: Partial<JobsApi> = {}, listings?: ListingsApi, localJobNamesEnabled?: boolean, activeJobsOnly?: boolean) {
   const api: JobsApi = {
     listJobs: vi.fn().mockResolvedValue({ items: [job()], next_cursor: null } satisfies JobCollectionResponse),
     getJob: vi.fn().mockResolvedValue(job()),
@@ -90,7 +93,7 @@ function setup(role: UserRole = "CLIENT", overrides: Partial<JobsApi> = {}, list
     cancelJob: vi.fn().mockResolvedValue(job("CANCELLED")),
     ...overrides,
   };
-  render(<JobsPage api={api} user={user(role)} listingsApi={listings} />);
+  render(<JobsPage api={api} user={user(role)} listingsApi={listings} localJobNamesEnabled={localJobNamesEnabled} activeJobsOnly={activeJobsOnly} />);
   return api;
 }
 
@@ -107,6 +110,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  localStorage.clear();
 });
 
 describe("GPU-005 Jobs frontend foundation", () => {
@@ -116,23 +120,87 @@ describe("GPU-005 Jobs frontend foundation", () => {
     const submitJob = vi.fn().mockResolvedValue(job("QUEUED"));
     const api = setup("CLIENT", { submitJob }, listingsApi(list));
 
-    const listingSelect = await screen.findByRole("combobox", { name: "Listing đang nhận Job" });
+    const listingSelect = await screen.findByRole("combobox", { name: "GPU / Listing đang cho thuê" });
     expect(list).toHaveBeenCalledWith(
       { scope: "marketplace", status: "ACTIVE", limit: 20, cursor: undefined },
       expect.any(AbortSignal),
     );
-    expect(screen.getByText(/Listing và số GPU trống là ảnh chụp/)).toBeInTheDocument();
+    expect(screen.getByText(/Số GPU còn trống là ảnh chụp/)).toBeInTheDocument();
     expect(screen.getByRole("option", { name: /GPU Worker · NVIDIA A100 · 80 GB · 3 GPU trống/ })).toBeInTheDocument();
 
     fireEvent.change(listingSelect, { target: { value: LISTING_ID } });
-    fireEvent.click(screen.getByRole("button", { name: "Gửi Job" }));
+    fireEvent.click(screen.getByRole("button", { name: "Đặt thuê GPU" }));
 
     await waitFor(() => expect(submitJob).toHaveBeenCalledWith(expect.objectContaining({
       request: expect.objectContaining({ listing_id: LISTING_ID, gpu_count: 1, duration_seconds: 60 }),
     })));
-    expect(await screen.findByText(new RegExp(`Đã gửi Job ${JOB_ID}`))).toBeInTheDocument();
+    expect(await screen.findByText(new RegExp(`Đã tạo yêu cầu thuê GPU \\(Job ${JOB_ID}\\)`))).toBeInTheDocument();
     expect(api.submitJob).toHaveBeenCalledOnce();
   });
+
+  it("stores a local Job name and displays it without adding it to the API request", async () => {
+    const submitJob = vi.fn().mockResolvedValue(job("QUEUED"));
+    setup("CLIENT", { submitJob }, undefined, true);
+
+    fireEvent.change(screen.getByRole("textbox", { name: /Tên lượt thuê/ }), { target: { value: "  Thử mô hình A100  " } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Mã Listing (UUIDv4)" }), { target: { value: LISTING_ID } });
+    fireEvent.click(screen.getByRole("button", { name: "Đặt thuê GPU" }));
+
+    await waitFor(() => expect(submitJob).toHaveBeenCalledOnce());
+    expect(submitJob).toHaveBeenCalledWith({
+      key: expect.any(String),
+      request: { listing_id: LISTING_ID, gpu_count: 1, duration_seconds: 60 },
+    });
+    expect(getLocalJobName(JOB_ID)).toBe("Thử mô hình A100");
+    await waitFor(() => expect(screen.getAllByText("Thử mô hình A100")).toHaveLength(2));
+    expect(await findInDetail("Thử mô hình A100")).toBeInTheDocument();
+  });
+
+  it("keeps the GPU chosen in the marketplace and sends form submission through the wallet", async () => {
+    const originalPaymentFlag = config.walletPaymentTestEnabled;
+    config.walletPaymentTestEnabled = true;
+    try {
+      const payment = deferred<WalletPaymentResult>();
+      const onSubmit = vi.fn();
+      const onPaidSubmit = vi.fn((_attempt, report: WalletPaymentProgress) => {
+        report("funding");
+        return payment.promise;
+      });
+      const api = listingsApi(vi.fn().mockResolvedValue({ items: [], next_cursor: null }));
+      api.get = vi.fn().mockResolvedValue(listing());
+      render(
+        <SubmitJobForm
+          listingsApi={api}
+          initialListingId={LISTING_ID}
+          onSubmit={onSubmit}
+          onPaidSubmit={onPaidSubmit}
+          onSubmitted={vi.fn()}
+          localJobNamesEnabled={false}
+        />,
+      );
+
+      const action = screen.getByRole("button", { name: "Thanh toán FXTC và đặt thuê GPU" });
+      await waitFor(() => expect(action).toBeEnabled());
+      expect(screen.getByRole("combobox", { name: "GPU / Listing đang cho thuê" })).toHaveValue(LISTING_ID);
+      expect(api.get).toHaveBeenCalledWith(LISTING_ID, expect.any(AbortSignal));
+
+      fireEvent.submit((action as HTMLButtonElement).form!);
+      expect(onSubmit).not.toHaveBeenCalled();
+      expect(onPaidSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({ request: { listing_id: LISTING_ID, gpu_count: 1, duration_seconds: 60 } }),
+        expect.any(Function),
+      );
+      expect(screen.getByText("Mở ví để xác nhận thanh toán FXTC.")).toBeInTheDocument();
+      expect(screen.getByRole("spinbutton", { name: "Số lượng GPU" })).toBeDisabled();
+
+      await act(async () => { payment.reject(new Error()); });
+      expect(screen.getByRole("alert")).toHaveTextContent("Chưa xác định được kết quả thanh toán.");
+      expect(screen.getByRole("button", { name: "Thanh toán FXTC và đặt thuê GPU" })).toBeDisabled();
+    } finally {
+      config.walletPaymentTestEnabled = originalPaymentFlag;
+    }
+  });
+
 
   it("allows queued submission on an ACTIVE Listing with no free GPUs", async () => {
     const fullyAllocated = listing(LISTING_ID, {
@@ -143,18 +211,18 @@ describe("GPU-005 Jobs frontend foundation", () => {
     const submitJob = vi.fn().mockResolvedValue(job("QUEUED"));
     const api = setup("CLIENT", { submitJob }, listingsApi(list));
 
-    const select = await screen.findByRole("combobox", { name: "Listing đang nhận Job" });
+    const select = await screen.findByRole("combobox", { name: "GPU / Listing đang cho thuê" });
     expect(await screen.findByRole("option", {
       name: /GPU Worker · NVIDIA A100 · 80 GB · 0 GPU trống/,
     })).toBeInTheDocument();
 
     fireEvent.change(select, { target: { value: LISTING_ID } });
-    fireEvent.click(screen.getByRole("button", { name: "Gửi Job" }));
+    fireEvent.click(screen.getByRole("button", { name: "Đặt thuê GPU" }));
 
     await waitFor(() => expect(submitJob).toHaveBeenCalledWith(expect.objectContaining({
       request: expect.objectContaining({ listing_id: LISTING_ID, gpu_count: 1, duration_seconds: 60 }),
     })));
-    expect(await screen.findByText(new RegExp(`Đã gửi Job ${JOB_ID}`))).toBeInTheDocument();
+    expect(await screen.findByText(new RegExp(`Đã tạo yêu cầu thuê GPU \\(Job ${JOB_ID}\\)`))).toBeInTheDocument();
     expect(api.submitJob).toHaveBeenCalledOnce();
   });
 
@@ -177,7 +245,7 @@ describe("GPU-005 Jobs frontend foundation", () => {
       .mockResolvedValueOnce({ items: [listing(secondId, { worker: { ...listing().worker, display_name: "Second Worker" } })], next_cursor: null });
     setup("CLIENT", {}, listingsApi(list));
 
-    const select = await screen.findByRole("combobox", { name: "Listing đang nhận Job" });
+    const select = await screen.findByRole("combobox", { name: "GPU / Listing đang cho thuê" });
     expect(screen.queryByRole("option", { name: /Paused Worker/ })).not.toBeInTheDocument();
     expect(await screen.findByRole("option", {
       name: /Fully Allocated Worker · NVIDIA A100 · 80 GB · 0 GPU trống/,
@@ -207,7 +275,7 @@ describe("GPU-005 Jobs frontend foundation", () => {
       .mockResolvedValueOnce({ items: [recoveredFirstPage], next_cursor: null });
     setup("CLIENT", {}, listingsApi(list));
 
-    const select = await screen.findByRole("combobox", { name: "Listing đang nhận Job" });
+    const select = await screen.findByRole("combobox", { name: "GPU / Listing đang cho thuê" });
     await screen.findByRole("option", { name: /Old first-page Worker/ });
     fireEvent.click(screen.getByRole("button", { name: "Tải thêm Listing" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Không tải được Listing.");
@@ -231,8 +299,8 @@ describe("GPU-005 Jobs frontend foundation", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Không tải được Listing.");
     expect(screen.queryByText(/provider secret/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Thử tải lại Listing" }));
-    expect(await screen.findByText("Hiện không có Listing nào nhận Job.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Gửi Job" })).toBeDisabled();
+    expect(await screen.findByText("Hiện chưa có GPU nào sẵn sàng cho thuê.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Đặt thuê GPU" })).toBeDisabled();
     expect(list).toHaveBeenCalledTimes(2);
   });
 
@@ -262,7 +330,7 @@ describe("GPU-005 Jobs frontend foundation", () => {
   );
 
   it.each([
-    ["CLIENT", "Job của tôi", "mine"],
+    ["CLIENT", "Thuê GPU", "mine"],
     ["WORKER", "Job được giao", "assigned"],
     ["ADMIN", "Tất cả Job", "all"],
   ] as const)("uses role-scoped list reads for %s", async (role, title, scope) => {
@@ -325,6 +393,56 @@ describe("GPU-005 Jobs frontend foundation", () => {
       { scope: "mine", limit: 20, cursor: undefined }, expect.any(AbortSignal)));
   });
 
+  it("uses only active rental queries in the local Client list and links to history", async () => {
+    const queued = job("QUEUED", JOB_A);
+    const running = job("RUNNING", JOB_A);
+    const listJobs = vi.fn<JobsApi["listJobs"]>()
+      .mockResolvedValueOnce({ items: [queued, job("QUEUED", JOB_B)], next_cursor: "queued-next" })
+      .mockResolvedValueOnce({ items: [running], next_cursor: null })
+      .mockResolvedValueOnce({ items: [job("QUEUED", JOB_B)], next_cursor: "queued-next" })
+      .mockResolvedValueOnce({ items: [], next_cursor: null });
+    setup("CLIENT", { listJobs }, undefined, undefined, true);
+
+    const rentals = within(screen.getByRole("region", { name: "Lượt thuê đang hoạt động" }));
+    await rentals.findByText(JOB_A);
+    expect(rentals.getAllByText(JOB_A)).toHaveLength(1);
+    expect(rentals.getByRole("button", { name: new RegExp(JOB_A) })).toHaveTextContent("Đang chạy");
+    expect(rentals.queryByRole("option", { name: "Hoàn thành" })).not.toBeInTheDocument();
+    expect(rentals.getByRole("link", { name: "Xem lịch sử lượt thuê" })).toHaveAttribute("href", "#/history");
+    expect(listJobs).toHaveBeenNthCalledWith(1, { scope: "mine", limit: 20, status: "QUEUED" }, expect.any(AbortSignal));
+    expect(listJobs).toHaveBeenNthCalledWith(2, { scope: "mine", limit: 20, status: "RUNNING" }, expect.any(AbortSignal));
+
+    fireEvent.change(rentals.getByLabelText("Lọc theo trạng thái"), { target: { value: "QUEUED" } });
+    fireEvent.click(await rentals.findByRole("button", { name: "Trang sau" }));
+    await waitFor(() => expect(listJobs).toHaveBeenNthCalledWith(4,
+      { scope: "mine", limit: 20, status: "QUEUED", cursor: "queued-next" }, expect.any(AbortSignal)));
+  });
+
+  it.each([
+    ["WORKER", "assigned"],
+    ["ADMIN", "all"],
+  ] as const)("requests live %s lists using the existing role scope", async (role, scope) => {
+    const listJobs = vi.fn<JobsApi["listJobs"]>().mockResolvedValue({ items: [], next_cursor: null });
+    setup(role, { listJobs }, undefined, undefined, true);
+    expect(await screen.findByText("Không có Job đang hoạt động.")).toBeInTheDocument();
+    expect(listJobs).toHaveBeenNthCalledWith(1, { scope, limit: 20, status: "QUEUED" }, expect.any(AbortSignal));
+    expect(listJobs).toHaveBeenNthCalledWith(2, { scope, limit: 20, status: "RUNNING" }, expect.any(AbortSignal));
+    expect(screen.queryByRole("option", { name: "Thất bại" })).not.toBeInTheDocument();
+  });
+  it("can still open a completed rental deep link with an empty active list", async () => {
+    const listJobs = vi.fn().mockResolvedValue({ items: [], next_cursor: null });
+    const completed = { ...job("COMPLETED"), terminal_at: "2026-10-26T08:01:00.000000Z" };
+    const api: JobsApi = {
+      listJobs, getJob: vi.fn().mockResolvedValue(completed), getSignedResult: vi.fn().mockResolvedValue(null),
+      submitJob: vi.fn(), cancelJob: vi.fn(),
+    };
+    render(<JobsPage api={api} user={user("CLIENT")} selectedJobId={JOB_ID} activeJobsOnly />);
+
+    expect(await screen.findByText("Không có lượt thuê đang hoạt động.")).toBeInTheDocument();
+    const detail = within(await screen.findByRole("region", { name: "Chi tiết Job" }));
+    expect(detail.getByText("Hoàn thành")).toBeInTheDocument();
+    expect(api.getJob).toHaveBeenCalledWith(JOB_ID, expect.any(AbortSignal));
+  });
   it("loads a safe detail projection and shows Cancel only for a Client's QUEUED Job", async () => {
     setup("CLIENT");
     fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
@@ -344,6 +462,74 @@ describe("GPU-005 Jobs frontend foundation", () => {
     fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
     expect(await findInDetail("Đang chạy")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Hủy Job" })).not.toBeInTheDocument();
+  });
+
+  it("counts down a local rental and waits for the terminal Job before saying the GPU was released", async () => {
+    const originalDemoFlag = config.localDemoAccountsEnabled;
+    config.localDemoAccountsEnabled = true;
+    vi.useFakeTimers();
+    const start = new Date("2026-10-26T08:00:00.000Z");
+    vi.setSystemTime(start);
+    const queued = { ...job("QUEUED"), duration_seconds: 2 };
+    const running = { ...queued, status: "RUNNING" as const, started_at: start.toISOString() };
+    let current: JobResponse = queued;
+    try {
+      setup("ADMIN", { listJobs: vi.fn().mockResolvedValue({ items: [queued], next_cursor: null }), getJob: vi.fn(async () => current) });
+      await act(async () => {});
+      fireEvent.click(screen.getByRole("button", { name: /Thuê 2 GPU/ }));
+      await act(async () => {});
+      expect(screen.getByText("Đồng hồ bắt đầu khi GPU được phân bổ.")).toBeInTheDocument();
+
+      current = { ...running, started_at: new Date(start.getTime() + 2000).toISOString() };
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      const timer = screen.getByRole("timer", { name: "Thời gian giữ GPU còn lại" });
+      expect(timer).toHaveTextContent("00:00:02");
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(timer).toHaveTextContent("00:00:01");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(timer).toHaveTextContent("00:00:00");
+      expect(screen.getByText(/Đang chờ hệ thống xác nhận trả GPU/)).toBeInTheDocument();
+      expect(screen.queryByText("Đã trả GPU.")).not.toBeInTheDocument();
+
+      current = { ...current, status: "COMPLETED", terminal_at: new Date(start.getTime() + 6000).toISOString() };
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(screen.getByText("Đã trả GPU.")).toBeInTheDocument();
+      expect(screen.queryByRole("timer")).not.toBeInTheDocument();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+      config.localDemoAccountsEnabled = originalDemoFlag;
+    }
+  });
+
+  it("shows the public Worker name for an Admin Job without expanding its ID projection", async () => {
+    const listings = listingsApi(vi.fn());
+    listings.get = vi.fn().mockResolvedValue(listing());
+    const completed = { ...job("COMPLETED"), worker_id: undefined, started_at: "2026-10-26T08:00:01.000000Z" };
+    setup("ADMIN", { getJob: vi.fn().mockResolvedValue(completed) }, listings);
+
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await findInDetail("GPU Worker")).toBeInTheDocument();
+    expect(await findInDetail("Worker thực hiện")).toBeInTheDocument();
+    expect(listings.get).toHaveBeenCalledWith(LISTING_ID, expect.any(AbortSignal));
+    expect(screen.queryByText(WORKER_ID)).not.toBeInTheDocument();
+  });
+
+  it("does not show a Worker name when the Listing does not match the Job Worker", async () => {
+    const active = listing();
+    const listings = listingsApi(vi.fn().mockResolvedValue({ items: [active], next_cursor: null }));
+    listings.get = vi.fn().mockResolvedValue({
+      ...active,
+      worker: { ...active.worker, id: JOB_A, display_name: "Worker không khớp" },
+    });
+    setup("CLIENT", {}, listings);
+
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_ID) }));
+    expect(await findInDetail("Nhà cung cấp GPU")).toBeInTheDocument();
+    expect(await findInDetail("Chưa xác minh được tên Worker")).toBeInTheDocument();
+    expect(screen.queryByText("Worker không khớp")).not.toBeInTheDocument();
+    expect(screen.getByText(WORKER_ID)).toBeInTheDocument();
   });
 
   it("lets a Client load and inspect the accepted Signed Result for a terminal Job", async () => {
@@ -485,7 +671,7 @@ describe("GPU-005 Jobs frontend foundation", () => {
     const detailRegion = await screen.findByRole("region", { name: "Chi tiết Job" });
     expect(await within(detailRegion).findByText(JOB_A)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Mã Listing (UUIDv4)"), { target: { value: LISTING_ID } });
-    fireEvent.click(screen.getByRole("button", { name: "Gửi Job" }));
+    fireEvent.click(screen.getByRole("button", { name: "Đặt thuê GPU" }));
 
     const selectedB = await screen.findByRole("button", { name: new RegExp(JOB_B) });
     await waitFor(() => expect(selectedB).toHaveAttribute("aria-current", "true"));
@@ -508,7 +694,7 @@ describe("GPU-005 Jobs frontend foundation", () => {
     fireEvent.click(await screen.findByRole("button", { name: new RegExp(JOB_A) }));
     await waitFor(() => expect(api.getJob).toHaveBeenCalledWith(JOB_A, expect.any(AbortSignal)));
     fireEvent.change(screen.getByLabelText("Mã Listing (UUIDv4)"), { target: { value: LISTING_ID } });
-    fireEvent.click(screen.getByRole("button", { name: "Gửi Job" }));
+    fireEvent.click(screen.getByRole("button", { name: "Đặt thuê GPU" }));
     expect(await within(await screen.findByRole("region", { name: "Chi tiết Job" })).findByText(JOB_B)).toBeInTheDocument();
 
     await act(async () => {
@@ -777,21 +963,21 @@ describe("GPU-005 Jobs frontend foundation", () => {
     fireEvent.change(screen.getByLabelText("Mã Listing (UUIDv4)"), { target: { value: LISTING_ID } });
     fireEvent.change(screen.getByLabelText("Số lượng GPU"), { target: { value: "2" } });
     fireEvent.change(screen.getByLabelText("Thời lượng (giây)"), { target: { value: "60" } });
-    const submit = screen.getByRole("button", { name: "Gửi Job" });
+    const submit = screen.getByRole("button", { name: "Đặt thuê GPU" });
     fireEvent.click(submit);
     fireEvent.click(submit);
-    await screen.findByRole("button", { name: "Gửi lại yêu cầu cũ" });
+    await screen.findByRole("button", { name: "Thử lại yêu cầu thuê" });
     expect(submitJob).toHaveBeenCalledTimes(1);
     expect(screen.getByLabelText("Số lượng GPU")).toBeDisabled();
 
     const firstAttempt = submitJob.mock.calls[0][0];
-    fireEvent.click(screen.getByRole("button", { name: "Gửi lại yêu cầu cũ" }));
+    fireEvent.click(screen.getByRole("button", { name: "Thử lại yêu cầu thuê" }));
     await waitFor(() => expect(submitJob).toHaveBeenCalledTimes(2));
     expect(submitJob.mock.calls[1][0]).toBe(firstAttempt);
     expect(submitJob.mock.calls[1][0].key).toBe(firstAttempt.key);
     expect(submitJob.mock.calls[1][0].request).toEqual({ listing_id: LISTING_ID, gpu_count: 2, duration_seconds: 60 });
     resolveRetry.finish();
-    expect(await screen.findByText(new RegExp(`Đã gửi Job ${JOB_ID}`))).toBeInTheDocument();
+    expect(await screen.findByText(new RegExp(`Đã tạo yêu cầu thuê GPU \\(Job ${JOB_ID}\\)`))).toBeInTheDocument();
   });
 
   it("reuses the key for the same rejected logical submission and creates a new one only after input changes", async () => {
@@ -801,15 +987,15 @@ describe("GPU-005 Jobs frontend foundation", () => {
       .mockResolvedValueOnce(job());
     setup("CLIENT", { submitJob });
     fireEvent.change(screen.getByLabelText("Mã Listing (UUIDv4)"), { target: { value: LISTING_ID } });
-    fireEvent.click(screen.getByRole("button", { name: "Gửi Job" }));
+    fireEvent.click(screen.getByRole("button", { name: "Đặt thuê GPU" }));
     await screen.findByText("Khóa yêu cầu này đã được dùng với nội dung khác.");
-    fireEvent.click(screen.getByRole("button", { name: "Gửi Job" }));
+    fireEvent.click(screen.getByRole("button", { name: "Đặt thuê GPU" }));
     await waitFor(() => expect(submitJob).toHaveBeenCalledTimes(2));
     expect(submitJob.mock.calls[1][0].key).toBe(submitJob.mock.calls[0][0].key);
 
     fireEvent.change(screen.getByLabelText("Số lượng GPU"), { target: { value: "2" } });
-    fireEvent.click(screen.getByRole("button", { name: "Gửi Job" }));
-    await screen.findByText(new RegExp(`Đã gửi Job ${JOB_ID}`));
+    fireEvent.click(screen.getByRole("button", { name: "Đặt thuê GPU" }));
+    await screen.findByText(new RegExp(`Đã tạo yêu cầu thuê GPU \\(Job ${JOB_ID}\\)`));
     expect(submitJob).toHaveBeenCalledTimes(3);
     expect(submitJob.mock.calls[2][0].key).not.toBe(submitJob.mock.calls[0][0].key);
     expect(submitJob.mock.calls[2][0].request.gpu_count).toBe(2);
@@ -819,7 +1005,7 @@ describe("GPU-005 Jobs frontend foundation", () => {
     const unsafe = { ...job(), client_id: "private-client-id", simulation_reference: { expected_digest: "secret" } };
     setup("ADMIN", { listJobs: vi.fn().mockResolvedValue({ items: [unsafe], next_cursor: null }) });
     expect(await screen.findByText(JOB_ID)).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Gửi Job mô phỏng" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Đặt thuê GPU" })).not.toBeInTheDocument();
     expect(screen.queryByText("private-client-id")).not.toBeInTheDocument();
     expect(screen.queryByText("secret")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Hủy Job" })).not.toBeInTheDocument();

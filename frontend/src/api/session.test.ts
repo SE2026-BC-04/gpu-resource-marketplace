@@ -16,7 +16,10 @@ function fakeApi(overrides: Partial<AuthApi> = {}) {
   };
 }
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  sessionStorage.clear();
+});
 
 describe("volatile session store", () => {
   it("signs in through Login then /me and exposes the token only in memory", async () => {
@@ -39,6 +42,44 @@ describe("volatile session store", () => {
     const reloaded = createSessionStore(fakeApi());
     expect(reloaded.getState()).toEqual({ status: "signed-out" });
     expect(reloaded.getAccessToken()).toBeNull();
+  });
+
+  it("restores only local-demo sessions through /me and keeps the original 15-minute deadline", async () => {
+    let now = 1_000;
+    const timers = { now: () => now, setTimeout: () => 0, clearTimeout: () => undefined };
+    const api = fakeApi();
+    const first = createSessionStore(api, timers, { persistLocalDemo: true });
+    await first.signIn("demo_client_01", "pw");
+    expect(sessionStorage.length).toBe(1);
+
+    now = 900_999;
+    const reloaded = createSessionStore(api, timers, { persistLocalDemo: true });
+    expect(reloaded.getState()).toEqual({ status: "restoring" });
+    await reloaded.ready();
+    expect(api.me).toHaveBeenLastCalledWith(TOKEN);
+    expect(reloaded.getState()).toEqual({ status: "signed-in", user: CLIENT });
+    expect(reloaded.getAccessToken()).toBe(TOKEN);
+
+    now = 901_000;
+    expect(reloaded.getAccessToken()).toBeNull();
+    expect(reloaded.getState()).toEqual({ status: "signed-out", reason: "expired" });
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it("clears a restored local-demo token if /me rejects it", async () => {
+    sessionStorage.setItem("gpu-marketplace.local-demo-session.v1", JSON.stringify({
+      accessToken: TOKEN,
+      issuedAt: 1_000,
+      expiresAt: 901_000,
+    }));
+    const api = fakeApi({ me: vi.fn().mockRejectedValue(new AuthApiError("UNAUTHORIZED", 401)) });
+    const store = createSessionStore(api, { now: () => 2_000, setTimeout: () => 0, clearTimeout: () => undefined }, { persistLocalDemo: true });
+
+    expect(store.getState()).toEqual({ status: "restoring" });
+    await store.ready();
+    expect(store.getState()).toEqual({ status: "signed-out", reason: "unauthorized" });
+    expect(store.getAccessToken()).toBeNull();
+    expect(sessionStorage.length).toBe(0);
   });
 
   it("keeps no token when /me rejects it or names another user, and logs the issued token out", async () => {

@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 
 import type { AuthUser } from "../../api/auth";
+import type { LocalWalletOverview } from "../../api/walletPayment";
 import { jobsScopeForRole, JobsApiError, JOB_STATUSES } from "../../api/jobs";
 import type { JobResponse, JobsApi, JobStatus } from "../../api/jobs";
 import { JobStatusBadge, safeJobErrorMessage } from "../jobs/JobsPage";
+import { getJobDisplayTitle } from "../jobs/localJobLabels";
 import { jobStatusLabels } from "../jobs/labels";
 import { EmptyState, PageIntro, SectionHeading, StatCard, StatusPill, Surface } from "../design-system/components";
-import { formatDateTime } from "../design-system/format";
+import { formatDateTime, formatFxToken } from "../design-system/format";
 import { Icon } from "../design-system/icons";
 import type { IconName } from "../design-system/icons";
 import "./dashboard.css";
@@ -30,7 +32,66 @@ function errorMessage(error: unknown): string {
   return "Không tải được Job. Hãy thử lại.";
 }
 
-export function ClientDashboard({ api, user }: { api: JobsApi; user: AuthUser }) {
+type ReadWallet = (signal: AbortSignal) => Promise<LocalWalletOverview | null>;
+type WalletResult =
+  | { status: "loading" | "unlinked" | "error" }
+  | { status: "ready"; wallet: LocalWalletOverview };
+
+function ClientWalletCard({ readWallet }: { readWallet?: ReadWallet }) {
+  const [result, setResult] = useState<WalletResult>({ status: "loading" });
+  const [reload, setReload] = useState(0);
+
+  useEffect(() => {
+    if (!readWallet) return;
+    const controller = new AbortController();
+    readWallet(controller.signal).then(
+      (wallet) => {
+        if (!controller.signal.aborted) setResult(wallet ? { status: "ready", wallet } : { status: "unlinked" });
+      },
+      () => {
+        if (!controller.signal.aborted) setResult({ status: "error" });
+      },
+    );
+    return () => controller.abort();
+  }, [readWallet, reload]);
+
+  const status = readWallet ? result.status : "disabled";
+  const labels = {
+    disabled: "Chưa bật", loading: "Đang kiểm tra", unlinked: "Chưa liên kết",
+    error: "Tạm gián đoạn", ready: "Đã liên kết",
+  } as const;
+
+  return (
+    <Surface aria-label="Ví và thanh toán">
+      <SectionHeading icon="wallet" title="Ví và thanh toán">
+        <StatusPill tone={status === "ready" ? "success" : status === "error" ? "error" : "neutral"}>{labels[status]}</StatusPill>
+      </SectionHeading>
+      {status === "disabled" && <p className="fx-hint">Thanh toán FXTC chưa bật trong phiên bản này.</p>}
+      {status === "loading" && <p className="fx-hint" role="status">Đang đọc trạng thái ví từ Anvil.</p>}
+      {status === "unlinked" && <p className="fx-hint">Mở <strong>Ví local</strong> trên thanh đầu trang để liên kết ví Anvil.</p>}
+      {status === "error" && <p className="fx-hint" role="status">Chưa tải được số dư FXTC. Bạn có thể thử lại.</p>}
+      {readWallet && result.status === "ready" && (
+        <div className="fx-client-wallet-balance">
+          <span className="fx-hint">Số dư khả dụng</span>
+          <strong>{formatFxToken(result.wallet.balanceBaseUnits).replace(".", ",")} FXTC</strong>
+          <span className="fx-id" title={result.wallet.address}>
+            {result.wallet.address.slice(0, 8)}…{result.wallet.address.slice(-6)} · Anvil local
+          </span>
+        </div>
+      )}
+      {readWallet && (
+        <div className="fx-client-wallet-actions">
+          {status === "ready" && <a className="fx-text-link" href="#/jobs">Thuê GPU<Icon name="arrow" /></a>}
+          <button className="fx-button" type="button" disabled={status === "loading"} onClick={() => {
+            setResult({ status: "loading" });
+            setReload((version) => version + 1);
+          }}><Icon name="refresh" />Làm mới ví</button>
+        </div>
+      )}
+    </Surface>
+  );
+}
+export function ClientDashboard({ api, user, readWallet }: { api: JobsApi; user: AuthUser; readWallet?: ReadWallet }) {
   const [reload, setReload] = useState(0);
   const requestKey = JSON.stringify([user.id, user.role, reload]);
   const requestKeyRef = useRef(requestKey);
@@ -90,7 +151,7 @@ export function ClientDashboard({ api, user }: { api: JobsApi; user: AuthUser })
           )}
 
           <Surface>
-            <SectionHeading icon="briefcase" title="Job gần đây">
+            <SectionHeading icon="briefcase" title="Lượt thuê gần đây">
               <button
                 type="button"
                 className="fx-button"
@@ -104,28 +165,28 @@ export function ClientDashboard({ api, user }: { api: JobsApi; user: AuthUser })
                 <p>Hãy khám phá Chợ GPU để chọn tài nguyên và tạo Job mô phỏng.</p>
               </EmptyState>
             ) : (
-              <ul className="fx-rows fx-job-rows" aria-label="Job gần đây">
-                {jobs.slice(0, 5).map((job) => (
-                  <li key={job.id}>
-                    <span>
-                      <a className="fx-id" href={`#/jobs/${job.id}`} aria-label={`Xem chi tiết Job ${job.id}`}>{job.id}</a>
-                      <small className="fx-id">Listing {job.listing_id}</small>
-                    </span>
-                    <JobStatusBadge status={job.status} />
-                    <time dateTime={job.submitted_at}>{formatDateTime(job.submitted_at)}</time>
-                    <small>{job.gpu_count} GPU</small>
-                  </li>
-                ))}
+              <ul className="fx-rows fx-job-rows" aria-label="Lượt thuê gần đây">
+                {jobs.slice(0, 5).map((job) => {
+                  const title = getJobDisplayTitle(job);
+                  return (
+                    <li key={job.id}>
+                      <span>
+                        <a className={title ? "fx-job-title" : "fx-id"} href={`#/jobs/${job.id}`} aria-label={title ? `Xem chi tiết: ${title}` : `Xem chi tiết Job ${job.id}`}>{title ?? job.id}</a>
+                        {!title && <small className="fx-id">Listing {job.listing_id}</small>}
+                      </span>
+                      <JobStatusBadge status={job.status} />
+                      <time dateTime={job.submitted_at}>{formatDateTime(job.submitted_at)}</time>
+                      <small>{job.gpu_count} GPU</small>
+                    </li>
+                  );
+                })}
               </ul>
             ))}
-            <a className="fx-text-link" href="#/jobs">Xem tất cả Job<Icon name="arrow" /></a>
+            <a className="fx-text-link" href="#/jobs">Xem các lượt thuê<Icon name="arrow" /></a>
           </Surface>
         </div>
         <div>
-          <Surface>
-            <SectionHeading icon="wallet" title="Ví và thanh toán"><StatusPill tone="pending">Chờ backend</StatusPill></SectionHeading>
-            <p className="fx-hint">Chức năng ví sẽ khả dụng sau khi hệ thống thanh toán được tích hợp.</p>
-          </Surface>
+          <ClientWalletCard key={user.id} readWallet={readWallet} />
           <Surface>
             <SectionHeading icon="history" title="Job đã kết thúc" />
             <p className="fx-hint">Tra cứu, xuất CSV và xem tranh chấp của các Job đã hoàn thành, thất bại hoặc đã hủy.</p>

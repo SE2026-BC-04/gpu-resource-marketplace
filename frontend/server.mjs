@@ -14,6 +14,18 @@ const apiBaseUrl = new URL(configuredApiBaseUrl);
 if (!["http:", "https:"].includes(apiBaseUrl.protocol) || apiBaseUrl.username || apiBaseUrl.password) {
   throw new Error("GPU_MARKETPLACE_PUBLIC_API_URL must be an HTTP(S) URL without credentials");
 }
+const walletTestChainId = process.env.GPU_MARKETPLACE_WALLET_TEST_CHAIN_ID;
+if (walletTestChainId && walletTestChainId !== "31337") {
+  throw new Error("GPU_MARKETPLACE_WALLET_TEST_CHAIN_ID must be local Anvil chain id 31337");
+}
+const walletPaymentTest = process.env.GPU_MARKETPLACE_WALLET_PAYMENT_TEST_PROFILE;
+if (walletPaymentTest && walletPaymentTest !== "1") {
+  throw new Error("GPU_MARKETPLACE_WALLET_PAYMENT_TEST_PROFILE must be 1 when enabled");
+}
+const localDemoAccounts = process.env.GPU_MARKETPLACE_LOCAL_DEMO_ACCOUNTS_TEST_PROFILE;
+if (localDemoAccounts && localDemoAccounts !== "1") {
+  throw new Error("GPU_MARKETPLACE_LOCAL_DEMO_ACCOUNTS_TEST_PROFILE must be 1 when enabled");
+}
 const contentTypes = {
   ".css": "text/css; charset=utf-8",
   ".html": "text/html; charset=utf-8",
@@ -24,6 +36,7 @@ const contentTypes = {
   ".svg": "image/svg+xml",
   ".txt": "text/plain; charset=utf-8",
   ".webp": "image/webp",
+  ".woff2": "font/woff2",
 };
 
 const server = createServer(async (request, response) => {
@@ -41,10 +54,14 @@ const server = createServer(async (request, response) => {
   }
 
   if (pathname === "/runtime-config.js") {
-    const body =
-      "window.__GPU_MARKETPLACE_CONFIG__ = Object.freeze({ apiBaseUrl: " +
-      JSON.stringify(apiBaseUrl.toString().replace(/\/$/, "")) +
-      " });\n";
+    const runtimeConfig = { apiBaseUrl: apiBaseUrl.toString().replace(/\/$/, "") };
+    if (walletTestChainId === "31337") runtimeConfig.walletTestChainId = 31337;
+    if (walletPaymentTest === "1" && walletTestChainId === "31337") {
+      runtimeConfig.walletPaymentTestEnabled = true;
+    }
+    if (localDemoAccounts === "1") runtimeConfig.localDemoAccountsEnabled = true;
+    const entries = Object.entries(runtimeConfig).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ");
+    const body = `window.__GPU_MARKETPLACE_CONFIG__ = Object.freeze({ ${entries} });\n`;
     response.writeHead(200, {
       "Cache-Control": "no-store",
       "Content-Length": Buffer.byteLength(body),

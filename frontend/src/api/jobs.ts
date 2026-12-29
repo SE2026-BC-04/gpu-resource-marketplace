@@ -336,6 +336,22 @@ export function createJobsApi(session: SessionStore, fetcher?: typeof fetch): Jo
   return createJobsApiFromAuthorizedFetch(send);
 }
 
+export const ACTIVE_JOB_STATUSES = ["QUEUED", "RUNNING"] as const;
+export type ActiveJobStatus = typeof ACTIVE_JOB_STATUSES[number];
+
+export async function readActiveJobs(api: JobsApi, scope: JobScope, signal: AbortSignal) {
+  const [queued, running] = await Promise.all(ACTIVE_JOB_STATUSES.map((status) =>
+    api.listJobs({ scope, limit: 20, status }, signal),
+  ));
+  // A Job can move from queued to running between reads. Prefer its running row.
+  const unique = new Map([...queued.items, ...running.items].map((job) => [job.id, job]));
+  return {
+    items: [...unique.values()].sort((a, b) =>
+      b.submitted_at.localeCompare(a.submitted_at) || b.id.localeCompare(a.id)),
+    next_cursor: null,
+    moreActive: queued.next_cursor !== null || running.next_cursor !== null,
+  };
+}
 export function jobsScopeForRole(role: UserRole): JobScope {
   if (role === "CLIENT") return "mine";
   if (role === "WORKER") return "assigned";

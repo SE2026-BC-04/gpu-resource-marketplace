@@ -5,6 +5,8 @@ import type { AuthUser } from "../../api/auth";
 import type { JobCollectionResponse, JobResponse, JobsApi } from "../../api/jobs";
 import { DisputesApiError } from "../../api/disputes";
 import type { DisputeReadResponse, DisputesApi } from "../../api/disputes";
+import { config } from "../../config";
+import { setLocalJobName } from "../jobs/localJobLabels";
 import { JobHistoryPage } from "./JobHistoryPage";
 
 const CLIENT: AuthUser = { id: "8bf66294-daf8-42fa-a167-50a3a43b7b66", loginName: "client-one", role: "CLIENT" };
@@ -51,6 +53,44 @@ function dispute(jobId: string, overrides: Partial<DisputeReadResponse> = {}): D
 }
 
 describe("JobHistoryPage", () => {
+  it("starts a linked Admin history view with its terminal filter", async () => {
+    const failed = job("33333333-3333-4333-8333-333333333398", "FAILED");
+    const listJobs = vi.fn().mockResolvedValue({ items: [failed], next_cursor: null });
+    render(<JobHistoryPage api={apiWith(listJobs)} disputesApi={disputesApiWith()}
+      user={{ ...CLIENT, role: "ADMIN" }} initialFilter="FAILED" />);
+
+    expect(await screen.findByRole("link", { name: "Xem chi tiết Job " + failed.id })).toHaveAttribute("href", "#/jobs/" + failed.id);
+    expect(screen.getByLabelText("Lọc lịch sử theo trạng thái")).toHaveValue("FAILED");
+    expect(listJobs).toHaveBeenCalledWith({ scope: "all", limit: 20, status: "FAILED" }, expect.any(AbortSignal));
+  });
+
+  it("shows local demo titles and reveals the raw Job ID only through the detail link", async () => {
+    const originalDemoFlag = config.localDemoAccountsEnabled;
+    config.localDemoAccountsEnabled = true;
+    const seeded = job("173ab93f-7df9-4df0-b3fe-80304f34c0cb", "FAILED");
+    const named = job("33333333-3333-4333-8333-333333333399", "COMPLETED");
+    const legacy = job("33333333-3333-4333-8333-333333333398", "COMPLETED");
+    setLocalJobName(named.id, "Kiểm thử ảnh riêng");
+    try {
+      const list = vi.fn().mockResolvedValue({ items: [seeded, named, legacy], next_cursor: null });
+      render(<JobHistoryPage api={apiWith(list)} disputesApi={disputesApiWith()} user={CLIENT} />);
+
+      const seededLink = await screen.findByRole("link", { name: "Xem chi tiết: Kiểm tra tải GPU kéo dài" });
+      expect(seededLink).toHaveAttribute("href", "#/jobs/" + seeded.id);
+      expect(screen.getByRole("link", { name: "Xem chi tiết: Kiểm thử ảnh riêng" })).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Xem chi tiết: Thuê 1 GPU · 60 giây" })).toBeInTheDocument();
+      expect(screen.queryByText(seeded.id)).not.toBeInTheDocument();
+      expect(screen.queryByText("Listing " + seeded.listing_id)).not.toBeInTheDocument();
+
+      fireEvent.change(screen.getByRole("searchbox", { name: "Tìm tên lượt thuê đã tải" }), { target: { value: "tải gpu" } });
+      expect(seededLink).toBeInTheDocument();
+      expect(screen.queryByText("Kiểm thử ảnh riêng")).not.toBeInTheDocument();
+    } finally {
+      config.localDemoAccountsEnabled = originalDemoFlag;
+      setLocalJobName(named.id, "");
+    }
+  });
+
   it("uses the server cursor and status filter, searches loaded IDs, and links to safe Job details", async () => {
     const failed = job("33333333-3333-4333-8333-333333333341", "FAILED");
     const listJobs = vi.fn<JobsApi["listJobs"]>()

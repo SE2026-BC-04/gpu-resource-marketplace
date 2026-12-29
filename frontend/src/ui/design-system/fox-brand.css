@@ -1,0 +1,30 @@
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("/fonts/space-grotesk-latin-700.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+
+.fx-brand-copy strong,
+.fx-login-art strong {
+  font-family: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  font-weight: 700;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .fx-fox-head {
+    transform-box: view-box;
+    transform-origin: center;
+    animation: fx-fox-bob 2.4s ease-in-out 2;
+  }
+
+  .fx-fox-pupils {
+    transition: transform 110ms ease-out;
+  }
+}
+
+@keyframes fx-fox-bob {
+  0%, 100% { transform: translateY(0) rotate(-1deg); }
+  50% { transform: translateY(-4.5%) rotate(1deg); }
+}
