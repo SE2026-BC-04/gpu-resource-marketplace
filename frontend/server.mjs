@@ -60,7 +60,8 @@ const server = createServer(async (request, response) => {
       runtimeConfig.walletPaymentTestEnabled = true;
     }
     if (localDemoAccounts === "1") runtimeConfig.localDemoAccountsEnabled = true;
-    const body = `window.__GPU_MARKETPLACE_CONFIG__ = Object.freeze(${JSON.stringify(runtimeConfig)});\n`;
+    const entries = Object.entries(runtimeConfig).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ");
+    const body = `window.__GPU_MARKETPLACE_CONFIG__ = Object.freeze({ ${entries} });\n`;
     response.writeHead(200, {
       "Cache-Control": "no-store",
       "Content-Length": Buffer.byteLength(body),
