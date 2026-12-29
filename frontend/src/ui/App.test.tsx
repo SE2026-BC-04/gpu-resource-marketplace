@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AuthApiError } from "../api/auth";
@@ -56,7 +56,7 @@ describe("App shell with Login", () => {
   it.each([
     ["CLIENT", "Client — thuê GPU"],
     ["WORKER", "Worker — cho thuê GPU"],
-    ["ADMIN", "Admin — chỉ xem"],
+    ["ADMIN", "Admin — quản lý demo"],
   ] as const)("runs Login -> Me -> Logout for %s", async (role, label) => {
     const consoleSpies = (["log", "info", "warn", "error", "debug"] as const).map((name) => vi.spyOn(console, name));
     const { api, user } = setup({}, role);
@@ -203,7 +203,8 @@ describe("App shell with Login", () => {
     fillAndSubmit(user.loginName);
 
     expect(await screen.findByRole("heading", { name: "Tổng quan" })).toBeInTheDocument();
-    expect(await screen.findByText("11.998")).toBeInTheDocument();
+    const summary = await screen.findByRole("group", { name: "Số liệu tổng hợp của hệ thống" });
+    expect(within(summary).getByText("11.998")).toBeInTheDocument();
     expect(await screen.findByText("API báo sẵn sàng.")).toBeInTheDocument();
     expect(fetcher).toHaveBeenCalledWith(
       expect.stringContaining("/api/v1/dashboard/admin"),

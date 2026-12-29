@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import { JobsApiError } from "../../api/jobs";
+import { JobsApiError, readActiveJobs } from "../../api/jobs";
 import type { JobResponse, JobsApi } from "../../api/jobs";
 import { ListingsApiError } from "../../api/listings";
 import type { Listing, ListingsApi } from "../../api/listings";
@@ -9,6 +9,7 @@ import { formatCount, formatDateTime, formatSuccessRate } from "../design-system
 import { Icon } from "../design-system/icons";
 import { JobStatusBadge, safeJobErrorMessage } from "../jobs/JobsPage";
 import { MY_LISTINGS_HREF } from "../shell/routes";
+import { getJobDisplayTitle } from "../jobs/localJobLabels";
 import "./dashboard.css";
 
 type Loaded<T> = { status: "loading" } | { status: "error"; message: string } | { status: "ready"; items: T[] };
@@ -28,7 +29,7 @@ function useLoaded<T>(read: (signal: AbortSignal) => Promise<{ items: T[] }>, me
   return state;
 }
 
-export function WorkerDashboard({ jobsApi, listingsApi }: { jobsApi: JobsApi; listingsApi: ListingsApi }) {
+export function WorkerDashboard({ jobsApi, listingsApi, activeJobsOnly = false }: { jobsApi: JobsApi; listingsApi: ListingsApi; activeJobsOnly?: boolean }) {
   const [revision, setRevision] = useState(0);
   const listings = useLoaded<Listing>(
     (signal) => listingsApi.list({ scope: "mine", limit: 20 }, signal),
@@ -36,7 +37,7 @@ export function WorkerDashboard({ jobsApi, listingsApi }: { jobsApi: JobsApi; li
     revision,
   );
   const jobs = useLoaded<JobResponse>(
-    (signal) => jobsApi.listJobs({ scope: "assigned", limit: 20 }, signal),
+    (signal) => activeJobsOnly ? readActiveJobs(jobsApi, "assigned", signal) : jobsApi.listJobs({ scope: "assigned", limit: 20 }, signal),
     (error) => error instanceof JobsApiError ? safeJobErrorMessage(error) : "Không tải được Job được giao.",
     revision,
   );
@@ -57,10 +58,10 @@ export function WorkerDashboard({ jobsApi, listingsApi }: { jobsApi: JobsApi; li
       <div className="fx-stats" role="group" aria-label="Số liệu Worker đã tải">
         <StatCard icon="layers" label="Listing đang hoạt động" value={mine ? formatCount(mine.filter((item) => item.status === "ACTIVE").length) : "--"} />
         <StatCard icon="chip" label="Tổng GPU" value={mine ? formatCount(mine.reduce((total, item) => total + item.total_gpu_count, 0)) : "--"} />
-        <StatCard icon="briefcase" label="Job được giao" value={jobs.status === "ready" ? formatCount(jobs.items.length) : "--"} />
+        <StatCard icon="briefcase" label={activeJobsOnly ? "Job đang hoạt động" : "Job được giao"} value={jobs.status === "ready" ? formatCount(jobs.items.length) : "--"} />
         <StatCard icon="shield" label="Uy tín (tỷ lệ thành công)" value={mine?.[0] ? formatSuccessRate(mine[0].worker.reputation.success_rate) : "--"} />
       </div>
-      <p className="fx-hint">Số liệu chỉ tính trên trang dữ liệu đầu tiên (tối đa 20 Listing và 20 Job), không phải tổng của tài khoản.</p>
+      <p className="fx-hint">{activeJobsOnly ? "Số liệu dựa trên các Listing và Job đang hoạt động đã tải." : "Số liệu chỉ tính trên trang dữ liệu đầu tiên (tối đa 20 Listing và 20 Job), không phải tổng của tài khoản."}</p>
       <div className="fx-dashboard-grid">
         <div>
           <Surface>
@@ -84,25 +85,33 @@ export function WorkerDashboard({ jobsApi, listingsApi }: { jobsApi: JobsApi; li
             )}
           </Surface>
           <Surface>
-            <SectionHeading icon="briefcase" title="Job gần đây">
-              <a className="fx-text-link" href="#/jobs">Xem Job<Icon name="arrow" /></a>
+            <SectionHeading icon="briefcase" title={activeJobsOnly ? "Công việc của bạn" : "Job gần đây"}>
+              {!activeJobsOnly && <a className="fx-text-link" href="#/jobs">Xem Job<Icon name="arrow" /></a>}
             </SectionHeading>
             {jobs.status === "loading" && <p role="status">Đang tải Job được giao…</p>}
             {jobs.status === "error" && <p className="fx-alert" role="alert">{jobs.message}</p>}
-            {jobs.status === "ready" && jobs.items.length === 0 && <EmptyState title="Chưa có Job được giao"><p>Job sẽ xuất hiện sau khi hệ thống xác nhận phân bổ.</p></EmptyState>}
-            {jobs.status === "ready" && jobs.items.length > 0 && (
+            {jobs.status === "ready" && jobs.items.length === 0 && <EmptyState title={activeJobsOnly ? "Bạn chưa có Job đang hoạt động" : "Chưa có Job được giao"}><p>Job sẽ xuất hiện sau khi hệ thống xác nhận phân bổ.</p></EmptyState>}
+            {activeJobsOnly ? (
+              <div className="fx-worker-job-links">
+                <a className="fx-text-link" href="#/jobs">Xem Job đang hoạt động<Icon name="arrow" /></a>
+                <a className="fx-text-link" href="#/history">Xem lịch sử Job<Icon name="arrow" /></a>
+              </div>
+            ) : jobs.status === "ready" && jobs.items.length > 0 && (
               <ul className="fx-rows fx-job-rows" aria-label="Job được giao gần đây">
-                {jobs.items.slice(0, 5).map((job) => (
-                  <li key={job.id}>
-                    <span>
-                      <a className="fx-id" href={`#/jobs/${job.id}`} aria-label={`Xem chi tiết Job ${job.id}`}>{job.id}</a>
-                      <small>{job.duration_seconds} giây</small>
-                    </span>
-                    <JobStatusBadge status={job.status} />
-                    <time dateTime={job.submitted_at}>{formatDateTime(job.submitted_at)}</time>
-                    <small>{job.gpu_count} GPU</small>
-                  </li>
-                ))}
+                {jobs.items.slice(0, 5).map((job) => {
+                  const title = getJobDisplayTitle(job);
+                  return (
+                    <li key={job.id}>
+                      <span>
+                        <a className={title ? "fx-job-title" : "fx-id"} href={`#/jobs/${job.id}`} aria-label={title ? `Xem chi tiết: ${title}` : `Xem chi tiết Job ${job.id}`}>{title ?? job.id}</a>
+                        <small>{job.duration_seconds} giây</small>
+                      </span>
+                      <JobStatusBadge status={job.status} />
+                      <time dateTime={job.submitted_at}>{formatDateTime(job.submitted_at)}</time>
+                      <small>{job.gpu_count} GPU</small>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </Surface>

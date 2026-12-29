@@ -1,4 +1,6 @@
-import type { ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
+
+import "./fox-brand.css";
 
 const paths = {
   home: <path d="M4 11 12 4l8 7v9h-5v-6H9v6H4z" />,
@@ -52,16 +54,80 @@ export function Icon({ name, className = "" }: { name: IconName; className?: str
 }
 
 export function FoxMark({ className = "fx-brand-mark" }: { className?: string }) {
+  const eyeMask = useId();
+  const markRef = useRef<SVGSVGElement>(null);
+  const pupilsRef = useRef<SVGGElement>(null);
+
+  useEffect(() => {
+    const mark = markRef.current;
+    const pupils = pupilsRef.current;
+    if (!mark || !pupils) return;
+
+    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    let frame = 0;
+    let pointerX = 0;
+    let pointerY = 0;
+
+    const followPointer = (event: PointerEvent) => {
+      if (event.pointerType === "touch" || reducedMotion?.matches) return;
+      pointerX = event.clientX;
+      pointerY = event.clientY;
+      if (!frame) {
+        frame = window.requestAnimationFrame(() => {
+          frame = 0;
+          const box = mark.getBoundingClientRect();
+          if (!box.width || !box.height) return;
+          const x = pointerX - (box.left + box.width / 2);
+          const y = pointerY - (box.top + box.height / 2);
+          const distance = Math.max(120, Math.hypot(x, y));
+          pupils.style.transform = `translate(${2.8 * x / distance}px, ${2.25 * y / distance}px)`;
+        });
+      }
+    };
+
+    const resetGaze = () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      frame = 0;
+      pupils.style.removeProperty("transform");
+    };
+
+    window.addEventListener("pointermove", followPointer, { passive: true });
+    document.documentElement.addEventListener("pointerleave", resetGaze);
+    window.addEventListener("blur", resetGaze);
+    reducedMotion?.addEventListener("change", resetGaze);
+    return () => {
+      window.removeEventListener("pointermove", followPointer);
+      document.documentElement.removeEventListener("pointerleave", resetGaze);
+      window.removeEventListener("blur", resetGaze);
+      reducedMotion?.removeEventListener("change", resetGaze);
+      resetGaze();
+    };
+  }, []);
+
   return (
-    <svg className={className} viewBox="0 0 64 64" aria-hidden="true" focusable="false">
-      <path d="M4 4 25 15h14L60 4l-6 32-22 24L10 36z" fill="#ff7a35" />
-      <path d="M4 4 25 15l7 13L10 36zM60 4 39 15l-7 13 22 8z" fill="#f2621d" />
-      <path d="M10 36 24 31l8 9 8-9 14 5-22 24z" fill="#ffe7d3" />
-      <path d="m16 27 13 7-4 4-8-3zM48 27l-13 7 4 4 8-3zM27 48h10l-5 6z" fill="#11151d" />
+    <svg ref={markRef} className={className} viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+      <defs>
+        <clipPath id={eyeMask}>
+          <path d="m16 27 13 7-4 4-8-3zM48 27l-13 7 4 4 8-3z" />
+        </clipPath>
+      </defs>
+      <g className="fx-fox-head">
+        <path d="M4 4 25 15h14L60 4l-6 32-22 24L10 36z" fill="#ff7a35" />
+        <path d="M4 4 25 15l7 13L10 36zM60 4 39 15l-7 13 22 8z" fill="#f2621d" />
+        <path d="M10 36 24 31l8 9 8-9 14 5-22 24z" fill="#ffe7d3" />
+        <path d="m16 27 13 7-4 4-8-3zM48 27l-13 7 4 4 8-3zM27 48h10l-5 6z" fill="#11151d" />
+        <g clipPath={`url(#${eyeMask})`}>
+          <g ref={pupilsRef} className="fx-fox-pupils">
+            <ellipse cx="22" cy="33" rx="2.55" ry="1.85" fill="#ffe7d3" />
+            <ellipse cx="42" cy="33" rx="2.55" ry="1.85" fill="#ffe7d3" />
+            <ellipse cx="22" cy="33" rx=".75" ry="1.2" fill="#11151d" />
+            <ellipse cx="42" cy="33" rx=".75" ry="1.2" fill="#11151d" />
+          </g>
+        </g>
+      </g>
     </svg>
   );
 }
-
 /** Neutral drawing: the API has no product images, so no vendor artwork is implied. */
 export function GpuArt({ className = "" }: { className?: string }) {
   return (

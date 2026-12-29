@@ -167,12 +167,14 @@ class ManagerRuntimeOutcomeObserver:
             raise ManagerResourceOwnershipError(snapshot.unresolved_db_ownership)
 
 
-def assemble_runtime_composition(resources):
+def assemble_runtime_composition(resources, *, local_demo_realtime_rental: bool = False):
     """Project explicit disposable inputs onto the existing real builders."""
     from gpu_marketplace.repositories.unit_of_work import DependencyUnavailable
     profile = resources.profile
     observer = ManagerRuntimeOutcomeObserver(resources.admission)
     scheduler = dict(profile.scheduler)
+    if local_demo_realtime_rental:
+        scheduler['local_demo_realtime_rental'] = True
     # Only a typed whole-UoW dependency failure is retryable here. Allocation
     # unknown COMMIT has its separate identity-bound reconciliation owner.
     scheduler['is_transient_failure'] = lambda error: type(error) is DependencyUnavailable
@@ -233,7 +235,10 @@ async def main():
         dispatch_token=token,
     )
     try:
-        composition = assemble_runtime_composition(resources)
+        composition = assemble_runtime_composition(
+            resources,
+            local_demo_realtime_rental=os.environ.get('GPU_MARKETPLACE_MANAGER_LOCAL_DEMO_REALTIME_RENTAL') == '1',
+        )
     except BaseException as primary:
         try:
             await resources.close_unstarted()

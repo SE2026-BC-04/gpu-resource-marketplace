@@ -70,9 +70,9 @@ describe("Foxism route foundation", () => {
     expect(document.activeElement).toHaveAttribute("id", "main-content");
     expect(screen.getByRole("heading", { name: "Explorer công khai" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("link", { name: "Job của tôi" }));
-    expect(await screen.findByRole("heading", { name: "Job của tôi" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Job của tôi" })).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByRole("link", { name: "Thuê GPU" }));
+    expect(await screen.findByRole("heading", { name: "Thuê GPU" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Thuê GPU" })).toHaveAttribute("aria-current", "page");
 
     fireEvent.click(screen.getByRole("link", { name: "Lịch sử Job" }));
     expect(await screen.findByRole("button", { name: "Xuất CSV" })).toBeInTheDocument();

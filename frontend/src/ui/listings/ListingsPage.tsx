@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { config } from "../../config";
+
 import type { Listing, ListingInput, ListingScope, ListingStatus, ListingsApi, UserRole } from "../../api/listings";
 import { ConfirmDialog, EmptyState, Notice, PageIntro, SectionHeading, StatCard, StatusPill, Surface } from "../design-system/components";
 import { formatSuccessRate } from "../design-system/format";
@@ -65,6 +67,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   const [items, setItems] = useState<Listing[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [capacityStale, setCapacityStale] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<Listing | null>(null);
@@ -79,6 +82,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
   const revealDetail = useRef(false);
   const detailPanel = useRef<HTMLElement | null>(null);
   const cursor = cursors[cursors.length - 1];
+  const liveCapacity = config.localDemoAccountsEnabled && scope === "marketplace";
   const visibleItems = items.filter(item =>
     item.gpu_model.toLocaleLowerCase().includes(modelFilter.trim().toLocaleLowerCase())
     && item.worker.display_name.toLocaleLowerCase().includes(providerFilter.trim().toLocaleLowerCase()));
@@ -109,12 +113,48 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
     setError(null);
     setItems([]);
     setNextCursor(null);
-    api.list({ scope, ...(status ? { status } : {}), limit: 20, cursor }, controller.signal)
-      .then(page => { if (active) { setItems(page.items); setNextCursor(page.next_cursor); } })
-      .catch(failure => { if (active && !controller.signal.aborted) setError(failureMessage(failure)); })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; controller.abort(); };
-  }, [api, scope, status, cursor, refresh]);
+    setCapacityStale(false);
+    let pending = false;
+    async function loadPage(background: boolean) {
+      if (pending || (background && document.visibilityState === "hidden")) return;
+      pending = true;
+      try {
+        const page = await api.list({ scope, ...(status ? { status } : {}), limit: 20, cursor }, controller.signal);
+        if (!active) return;
+        setItems(page.items);
+        setNextCursor(page.next_cursor);
+        setError(null);
+        setCapacityStale(false);
+        if (background) {
+          setDetail(current => {
+            if (!current) return current;
+            const latest = page.items.find(item => item.id === current.id);
+            return latest ? {
+              ...current,
+              allocated_gpu_count: latest.allocated_gpu_count,
+              available_gpu_count: latest.available_gpu_count,
+              total_gpu_count: latest.total_gpu_count,
+            } : current;
+          });
+        }
+      } catch (failure) {
+        if (active) {
+          if (background) setCapacityStale(true);
+          else setError(failureMessage(failure));
+        }
+      } finally {
+        pending = false;
+        if (active && !background) setLoading(false);
+      }
+    }
+    void loadPage(false);
+    const timer = liveCapacity ? window.setInterval(() => void loadPage(true), 3000) : undefined;
+    return () => {
+      active = false;
+      controller.abort();
+      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [api, scope, status, cursor, refresh, liveCapacity]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -194,7 +234,11 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
         description={scopeTitles[scope].description}
         actions={session.role === "WORKER" ? <button type="button" className="fx-button fx-button--primary" disabled={busy} onClick={() => { setFundedId(null); setEditor({ kind: "create" }); }}><Icon name="plus" />Tạo Listing</button> : undefined}
       />
-      <Notice>Số GPU còn trống là ảnh chụp tại thời điểm xem, chưa phải đặt chỗ.</Notice>
+      <Notice>{liveCapacity
+        ? capacityStale
+          ? "Tạm thời chưa cập nhật được. Đang hiển thị số GPU của lần tải gần nhất."
+          : "Số GPU bận và còn trống tự cập nhật mỗi 3 giây. Đặt thuê để hệ thống kiểm tra và giữ GPU."
+        : "Số GPU còn trống là ảnh chụp tại thời điểm xem, chưa phải đặt chỗ."}</Notice>
       {isProvider && !loading && !error && <section className="listings-overview" aria-label="Tổng hợp Listing trên trang này">
         <div className="fx-stats">
           <StatCard icon="play" tone="success" label="Đang nhận Job" value={activeOnPage} />
@@ -231,7 +275,7 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
               <div className="listings-card-main">
                 <h2>{item.gpu_model}</h2>
                 <ListingStatusPill status={item.status} />
-                <dl><dt>VRAM</dt><dd>{item.vram_gb} GB</dd><dt>Còn trống</dt><dd>{item.available_gpu_count} / {item.total_gpu_count}</dd><dt>Khả dụng</dt><dd>{gpuAvailability(item)}</dd></dl>
+                <dl><dt>VRAM</dt><dd>{item.vram_gb} GB</dd><dt>Còn trống</dt><dd>{item.available_gpu_count} / {item.total_gpu_count}</dd>{liveCapacity && <><dt>Đang bận</dt><dd>{item.allocated_gpu_count}</dd></>}<dt>Khả dụng</dt><dd>{gpuAvailability(item)}</dd></dl>
               </div>
               <div className="listings-card-side">
                 <p className="listings-provider-name"><Icon name="user" />Worker: {item.worker.display_name}</p>
@@ -261,13 +305,13 @@ function Workspace({ session, api, initialScope }: { session: ListingsSession; a
           <div>
             <h3>{detail.gpu_model}</h3>
             <ListingStatusPill status={detail.status} />
-            <dl><dt>VRAM</dt><dd>{detail.vram_gb} GB</dd><dt>Tổng GPU</dt><dd>{detail.total_gpu_count}</dd><dt>Đã phân bổ</dt><dd>{detail.allocated_gpu_count}</dd><dt>Khả dụng</dt><dd>{gpuAvailability(detail)}</dd><dt>Worker</dt><dd>{detail.worker.display_name}</dd><dt>Uy tín (tỷ lệ thành công)</dt><dd>{formatSuccessRate(detail.worker.reputation.success_rate)}</dd></dl>
+            <dl><dt>VRAM</dt><dd>{detail.vram_gb} GB</dd><dt>Tổng GPU</dt><dd>{detail.total_gpu_count}</dd><dt>{liveCapacity ? "Đang bận" : "Đã phân bổ"}</dt><dd>{detail.allocated_gpu_count}</dd><dt>Khả dụng</dt><dd>{gpuAvailability(detail)}</dd><dt>Worker</dt><dd>{detail.worker.display_name}</dd><dt>Uy tín (tỷ lệ thành công)</dt><dd>{formatSuccessRate(detail.worker.reputation.success_rate)}</dd></dl>
           </div>
           <div className="listings-detail-price">
             <h3>Giá</h3>
             <dl><dt>Giá mô phỏng/giờ</dt><dd>{detail.mock_price_per_hour ?? "Chưa đặt"}</dd><dt>Giá thanh toán</dt><dd>{fundedPriceLabel(detail)}</dd><dt>Nhà cung cấp sẵn sàng</dt><dd>{providerReadinessLabel(detail)}</dd></dl>
             <p className="fx-hint">Giá mô phỏng chỉ dùng cho mô phỏng.</p>
-            {session.role === "CLIENT" && detail.accepting_jobs && <a className="fx-action-link fx-action-link--primary" href="#/jobs">Tới trang gửi Job<Icon name="arrow" /></a>}
+            {session.role === "CLIENT" && detail.accepting_jobs && <a className="fx-action-link fx-action-link--primary" href={`#/jobs?listing=${encodeURIComponent(detail.id)}`}>Thuê GPU này<Icon name="arrow" /></a>}
           </div>
           <p className="listings-detail-note">{detail.accepting_jobs ? "Listing đang nhận Job mới." : "Listing đang tạm dừng, không nhận Job mới."} Số GPU còn trống là ảnh chụp, không phải giữ chỗ GPU; hệ thống kiểm tra lại khi gửi.</p>
         </div>}

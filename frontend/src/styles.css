@@ -19,3 +19,19 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   outline-offset: 2px;
 }
 #root { min-height: 100vh; }
+
+/* The image stays in the canvas so labels, controls and charts retain their solid surfaces. */
+body {
+  background-color: var(--fx-canvas);
+  background-image:
+    linear-gradient(180deg, rgb(6 9 15 / 27%), rgb(6 9 15 / 66%) 62%, var(--fx-canvas)),
+    radial-gradient(ellipse at 83% 12%, transparent 0, var(--fx-canvas) 76%),
+    url("/foxism-galaxy.jpg");
+  background-position: top center, top center, right top;
+  background-size: 100% 800px, 100% 800px, min(86vw, 1340px) auto;
+  background-repeat: no-repeat;
+}
+
+@media (max-width: 720px) {
+  body { background-size: 100% 600px, 100% 600px, auto 540px; }
+}

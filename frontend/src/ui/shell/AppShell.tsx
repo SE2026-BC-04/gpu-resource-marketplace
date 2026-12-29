@@ -6,6 +6,7 @@ import type { SessionStore } from "../../api/session";
 import { AccountPanel } from "../auth/AccountPanel";
 import { FoxMark, Icon } from "../design-system/icons";
 import type { AppRoute } from "./routes";
+import { config } from "../../config";
 import { MY_LISTINGS_HREF, navigationForRole, ROLE_NAMES, routeHref } from "./routes";
 import "./app-shell.css";
 
@@ -56,7 +57,7 @@ export function AppShell({
         </button>
         <p className="fx-role-card"><Icon name="user" />Vai trò: <strong>{ROLE_NAMES[user.role]}</strong></p>
         <nav id="fx-main-navigation" className={"fx-nav" + (menuOpen ? " is-open" : "")} aria-label="Điều hướng chính">
-          {navigationForRole(user.role).map((item) => (
+          {navigationForRole(user.role, config.localDemoAccountsEnabled || config.walletPaymentTestEnabled).map((item) => (
             <a
               key={item.href}
               className={"fx-nav-link" + (activeHref === item.href ? " is-active" : "")}

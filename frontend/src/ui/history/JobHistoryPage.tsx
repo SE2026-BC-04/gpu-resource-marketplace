@@ -7,6 +7,7 @@ import type { JobResponse, JobsApi } from "../../api/jobs";
 import { DisputesApiError } from "../../api/disputes";
 import type { DisputeReadResponse, DisputesApi } from "../../api/disputes";
 import { JobStatusBadge } from "../jobs/JobsPage";
+import { demoJobNamesEnabled, getJobDisplayTitle } from "../jobs/localJobLabels";
 import { EmptyState, Notice, PageIntro, Surface } from "../design-system/components";
 import { formatDateTime } from "../design-system/format";
 import { Icon } from "../design-system/icons";
@@ -53,8 +54,8 @@ function safeFilingError(error: unknown): string {
 const disputeStatusLabels = { OPEN: "Đang mở", RESOLVED: "Đã giải quyết" } as const;
 const disputeDecisionLabels = { UPHELD: "Chấp nhận", REJECTED: "Bác bỏ" } as const;
 
-export function JobHistoryPage({ api, disputesApi, user, exportAction }: { api: JobsApi; disputesApi: DisputesApi; user: AuthUser; exportAction?: ReactNode }) {
-  const [filter, setFilter] = useState<HistoryFilter>("all");
+export function JobHistoryPage({ api, disputesApi, user, exportAction, initialFilter = "all" }: { api: JobsApi; disputesApi: DisputesApi; user: AuthUser; exportAction?: ReactNode; initialFilter?: HistoryFilter }) {
+  const [filter, setFilter] = useState<HistoryFilter>(initialFilter);
   const [search, setSearch] = useState("");
   const [cursor, setCursor] = useState<string | undefined>();
   const [reload, setReload] = useState(0);
@@ -87,7 +88,12 @@ export function JobHistoryPage({ api, disputesApi, user, exportAction }: { api: 
   disputeRequestKeyRef.current = disputeRequestKey;
   const currentDisputeResult = disputeResult?.requestKey === disputeRequestKey ? disputeResult : null;
   const terminalJobs = jobs.filter((job) => HISTORY_STATUSES.includes(job.status as typeof HISTORY_STATUSES[number]));
-  const matchingJobs = terminalJobs.filter((job) => job.id.toLowerCase().includes(search.trim().toLowerCase()));
+  const searchByName = demoJobNamesEnabled();
+  const query = search.trim().toLocaleLowerCase("vi");
+  const matchingJobs = terminalJobs.filter((job) => {
+    if (!query) return true;
+    return job.id.toLowerCase().includes(query) || (getJobDisplayTitle(job)?.toLocaleLowerCase("vi").includes(query) ?? false);
+  });
 
   useEffect(() => {
     const controller = new AbortController();
@@ -267,10 +273,10 @@ export function JobHistoryPage({ api, disputesApi, user, exportAction }: { api: 
             </select>
           </label>
           <label className="job-history__search">
-            Mã Job
+            {searchByName ? "Tên lượt thuê" : "Mã Job"}
             <span className="job-history__search-field">
               <Icon name="search" />
-              <input aria-label="Tìm mã Job đã tải" type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Nhập mã Job" />
+              <input aria-label={searchByName ? "Tìm tên lượt thuê đã tải" : "Tìm mã Job đã tải"} type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={searchByName ? "Nhập tên lượt thuê" : "Nhập mã Job"} />
             </span>
           </label>
           {exportAction}
@@ -286,11 +292,12 @@ export function JobHistoryPage({ api, disputesApi, user, exportAction }: { api: 
         {!loading && result?.error === null && matchingJobs.length === 0 && (
           <EmptyState title={terminalJobs.length === 0
             ? "Chưa có Job hoàn thành, thất bại hoặc đã hủy trong kết quả đã tải."
-            : "Không có mã Job đã tải nào khớp tìm kiếm."} />
+            : "Không có lượt thuê đã tải nào khớp tìm kiếm."} />
         )}
         {matchingJobs.length > 0 && (
           <ul className="job-history__list" aria-label="Kết quả lịch sử Job">
             {matchingJobs.map((job) => {
+              const title = getJobDisplayTitle(job);
               const isDisputeOpen = disputeExpandedFor(job.id);
               const canFileDispute = job.status === "COMPLETED" || (job.status === "FAILED" && job.failure_reason !== "SYSTEM_FAULT");
               const filingForJob = filingState?.ownerId === user.id && filingState.jobId === job.id ? filingState : null;
@@ -298,8 +305,12 @@ export function JobHistoryPage({ api, disputesApi, user, exportAction }: { api: 
               return (
                 <li key={job.id}>
                   <div className="job-history__identity">
-                    <a href={`#/jobs/${job.id}`} aria-label={`Xem chi tiết Job ${job.id}`}>{job.id}</a>
-                    <span>Listing {job.listing_id}</span>
+                    <a
+                      className={title ? "job-history__name" : undefined}
+                      href={`#/jobs/${job.id}`}
+                      aria-label={title ? `Xem chi tiết: ${title}` : `Xem chi tiết Job ${job.id}`}
+                    >{title ?? job.id}</a>
+                    {!title && <span>Listing {job.listing_id}</span>}
                   </div>
                   <div className="job-history__meta">
                     <JobStatusBadge status={job.status} />
@@ -329,7 +340,7 @@ export function JobHistoryPage({ api, disputesApi, user, exportAction }: { api: 
                       {isFilingFormOpen && <form
                         id={`job-dispute-filing-${job.id}`}
                         className="job-history__dispute-form"
-                        aria-label={`Mở tranh chấp cho Job ${job.id}`}
+                        aria-label={title ? `Mở tranh chấp: ${title}` : `Mở tranh chấp cho Job ${job.id}`}
                         onSubmit={(event) => {
                           event.preventDefault();
                           void fileDispute(job.id);

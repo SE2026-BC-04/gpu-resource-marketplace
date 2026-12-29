@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Listing, ListingPage } from "../../api/listings";
 import { ListingsApiError } from "../../api/listings";
+import { config } from "../../config";
 import { ListingsPage } from "./ListingsPage";
 import { FundedPriceEditor } from "./FundedPriceEditor";
 import { fakeApi, LISTING_ID, sample, USER_ID } from "./__tests__/fixtures";
@@ -21,6 +22,33 @@ function confirmPause() {
 }
 
 describe("Listings UI with injected session and test API", () => {
+  it("refreshes local marketplace capacity without reloading the page", async () => {
+    vi.useFakeTimers();
+    const previousFlag = config.localDemoAccountsEnabled;
+    config.localDemoAccountsEnabled = true;
+    try {
+      const api = fakeApi();
+      const free = sample({ allocated_gpu_count: 0, available_gpu_count: 8 });
+      const rented = sample({ allocated_gpu_count: 1, available_gpu_count: 7 });
+      vi.mocked(api.list)
+        .mockResolvedValueOnce({ items: [free], next_cursor: null })
+        .mockResolvedValueOnce({ items: [rented], next_cursor: null })
+        .mockResolvedValueOnce({ items: [free], next_cursor: null });
+      render(<ListingsPage api={api} session={{ userId: USER_ID, role: "CLIENT" }} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(screen.getByText("8 / 8")).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(screen.getByText("7 / 8")).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(screen.getByText("8 / 8")).toBeInTheDocument();
+    } finally {
+      cleanup();
+      config.localDemoAccountsEnabled = previousFlag;
+      vi.useRealTimers();
+    }
+  });
+
+
   it("keeps a pending PATCH alive across API replacement before authoritative readback", async () => {
     const oldApi = fakeApi();
     const newApi = fakeApi();

@@ -10,7 +10,7 @@
 .listings-results > p { margin: 0; }
 .listings-card {
   display: grid; grid-template-columns: 96px minmax(0, 1fr) minmax(0, 1.2fr) max-content; align-items: center; gap: 16px;
-  padding: 18px; border: 1px solid var(--fx-border); border-radius: var(--fx-radius-lg); background: var(--fx-surface);
+  padding: 18px; border: 1px solid var(--fx-glass-edge); border-radius: var(--fx-radius-lg); background: var(--fx-glass); box-shadow: var(--fx-glass-shine);
 }
 .listings-card .fx-gpu-art { width: 100%; }
 .listings-card-main, .listings-card-side { display: grid; min-width: 0; gap: 9px; }
@@ -31,7 +31,7 @@
 .listings-detail h3 { margin: 0; font-size: 1.35rem; overflow-wrap: anywhere; }
 .listings-detail .listings-detail-art { min-height: 190px; place-items: center; border-radius: var(--fx-radius-md); background: var(--fx-canvas); }
 .listings-detail-art .fx-gpu-art { width: min(80%, 230px); }
-.listings-detail .listings-detail-price { padding: 18px; border: 1px solid var(--fx-border); border-radius: var(--fx-radius-md); background: var(--fx-surface-raised); }
+.listings-detail .listings-detail-price { padding: 18px; border: 1px solid var(--fx-glass-edge-inner); border-radius: var(--fx-radius-md); background: var(--fx-glass); }
 .listings-detail-price h3 { font-size: 1.1rem; }
 .listings-detail-note { grid-column: 1 / -1; }
 .listings-editor { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); align-items: stretch; gap: 18px; }

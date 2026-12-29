@@ -1,8 +1,19 @@
 
 .fx-landing { display: grid; gap: 24px; }
 .fx-hero {
-  display: grid; min-height: 330px; align-content: center; gap: 16px; padding-right: min(44%, 540px);
-  background: linear-gradient(90deg, var(--fx-canvas) 45%, transparent 72%), url("../assets/gpu-hero.webp") right center / auto 100% no-repeat;
+  position: relative; isolation: isolate; overflow: hidden; display: grid; min-height: 340px;
+  align-content: center; gap: 16px; padding: clamp(16px, 3vw, 34px) min(44%, 540px) clamp(16px, 3vw, 34px) clamp(16px, 3vw, 34px);
+  border: 1px solid var(--fx-glass-edge); border-radius: var(--fx-radius-lg);
+  background:
+    linear-gradient(90deg, rgb(8 11 18 / 89%), rgb(8 11 18 / 56%) 55%, rgb(8 11 18 / 18%)),
+    url("/foxism-galaxy.jpg") center 42% / cover no-repeat,
+    var(--fx-canvas);
+}
+.fx-hero::before {
+  position: absolute; z-index: -1; inset: 0 0 0 auto; width: min(56%, 640px); content: "";
+  background: url("../assets/gpu-hero.webp") right center / contain no-repeat;
+  mask-image: linear-gradient(90deg, transparent, #000 40%), linear-gradient(0deg, transparent, #000 22%, #000 82%, transparent);
+  mask-composite: intersect;
 }
 .fx-hero h1 { margin: 0; font-size: clamp(2rem, 4vw, 3.1rem); font-weight: 750; letter-spacing: -.02em; line-height: 1.2; }
 .fx-hero > p { margin: 0; color: var(--fx-muted); font-size: 1.08rem; line-height: 1.55; }
@@ -12,17 +23,27 @@
 .fx-hero-actions .fx-action-link { min-width: 210px; min-height: 52px; font-size: 1.08rem; }
 .fx-landing h2 { margin: 0; font-size: 1.35rem; }
 .fx-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px; margin: 14px 0 0; padding: 0; list-style: none; }
-.fx-steps li { display: flex; gap: 16px; padding: 18px; border: 1px solid var(--fx-border); border-radius: var(--fx-radius-md); background: var(--fx-surface); }
+.fx-steps li {
+  display: flex; gap: 16px; padding: 18px;
+  border: 1px solid var(--fx-glass-edge); border-radius: var(--fx-radius-md);
+  background: var(--fx-glass); box-shadow: var(--fx-glass-shine);
+}
 .fx-steps .fx-stat-icon { width: 56px; height: 56px; flex-basis: 56px; font-size: 1.5rem; }
 .fx-steps h3 { margin: 0 0 6px; font-size: 1.1rem; }
-.fx-steps p { margin: 0; color: var(--fx-muted); font-size: .9rem; line-height: 1.55; }
+.fx-steps p { margin: 0; color: #d4d8e0; font-size: .9rem; line-height: 1.55; }
 .fx-limits { display: flex; align-items: center; gap: 28px; }
 .fx-limits h2 { display: flex; flex: 0 0 auto; align-items: center; gap: 12px; font-size: 1.08rem; }
 .fx-limits ul { margin: 0; padding-left: 40px; border-left: 1px solid var(--fx-border); line-height: 1.75; }
 .fx-limits li::marker { color: var(--fx-brand); }
+.fx-account-request { display: grid; gap: 12px; margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--fx-border); }
+.fx-account-request form { display: grid; gap: 12px; }
+.fx-account-request label { display: grid; gap: 6px; color: var(--fx-muted); }
+.fx-account-request input, .fx-account-request select { width: 100%; }
+.fx-account-request p { margin: 0; }
 @media (max-width: 1100px) { .fx-steps { grid-template-columns: 1fr; gap: 10px; } }
 @media (max-width: 620px) {
-  .fx-hero { min-height: 0; padding-right: 0; background-size: auto, auto, auto 190px; background-position: 0 0, 0 0, right -60px top -10px; background-image: linear-gradient(180deg, transparent 90px, var(--fx-canvas) 178px), linear-gradient(90deg, var(--fx-canvas) 35%, rgb(7 10 17 / 45%)), url("../assets/gpu-hero.webp"); }
+  .fx-hero { min-height: 0; padding: 18px; background-position: center, 62% top, center; }
+  .fx-hero::before { inset: 0 0 auto auto; width: 62%; height: 146px; opacity: .46; }
   .fx-hero h1 span { color: var(--fx-brand); }
   .fx-hero-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 10px; }
   .fx-hero-actions .fx-action-link { min-width: 0; padding: 8px 10px; font-size: 1rem; }

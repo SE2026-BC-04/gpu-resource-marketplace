@@ -111,4 +111,28 @@ describe("ClientDashboard", () => {
     expect(listJobs).toHaveBeenCalledTimes(2);
     expect(listJobs).toHaveBeenNthCalledWith(2, { scope: "mine", limit: 20 }, expect.any(AbortSignal));
   });
-});
+
+  it("loads and refreshes the actual linked wallet balance without treating a completed job as wallet state", async () => {
+    const api = apiWith(vi.fn().mockResolvedValue({ items: [], next_cursor: null }));
+    const wallet = { address: "0x1234567890123456789012345678901234567890", balanceBaseUnits: "83750000000000000000" };
+    const readWallet = vi.fn().mockResolvedValueOnce(wallet).mockResolvedValueOnce({ ...wallet, balanceBaseUnits: "78750000000000000000" });
+    render(<ClientDashboard api={api} user={CLIENT} readWallet={readWallet} />);
+
+    expect(await screen.findByText("83,75 FXTC")).toBeInTheDocument();
+    expect(screen.getByText("Đã liên kết")).toBeInTheDocument();
+    expect(screen.queryByText("Chờ backend")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Làm mới ví" }));
+    expect(await screen.findByText("78,75 FXTC")).toBeInTheDocument();
+    expect(readWallet).toHaveBeenCalledTimes(2);
+  });
+
+  it("distinguishes an unlinked wallet from a failed balance read", async () => {
+    const api = apiWith(vi.fn().mockResolvedValue({ items: [], next_cursor: null }));
+    const readWallet = vi.fn().mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("Anvil offline"));
+    render(<ClientDashboard api={api} user={CLIENT} readWallet={readWallet} />);
+
+    expect(await screen.findByText("Chưa liên kết")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Làm mới ví" }));
+    expect(await screen.findByText("Tạm gián đoạn")).toBeInTheDocument();
+    expect(screen.queryByText("Số dư khả dụng")).not.toBeInTheDocument();
+  });});

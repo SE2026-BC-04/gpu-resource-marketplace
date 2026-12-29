@@ -14,6 +14,7 @@
 .job-history__list li:first-child { border-top: 1px solid var(--fx-border); }
 .job-history__identity { display: grid; min-width: 0; gap: 5px; }
 .job-history__identity a { overflow-wrap: anywhere; color: var(--fx-text); font: 600 .84rem ui-monospace, SFMono-Regular, Consolas, monospace; }
+.job-history__identity a.job-history__name { font: inherit; font-weight: 650; line-height: 1.4; text-decoration-color: var(--fx-brand); text-underline-offset: .23em; }
 .job-history__identity span, .job-history__meta > span:last-of-type, .job-history__meta time { overflow-wrap: anywhere; color: var(--fx-muted); font-size: .84rem; }
 .job-history__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .job-history__dispute { display: grid; min-width: 0; gap: 8px; }
@@ -22,8 +23,8 @@
 }
 .job-history__dispute > button { justify-self: end; border-color: var(--fx-brand); color: var(--fx-brand-strong); background: transparent; }
 .job-history__footer button:disabled { cursor: not-allowed; opacity: .55; }
-.job-history__dispute-result { display: grid; gap: 10px; padding: 13px; border: 1px solid var(--fx-border); border-radius: var(--fx-radius-sm); background: var(--fx-surface-raised); overflow-wrap: anywhere; }
-.job-history__dispute-form { display: grid; gap: 8px; padding: 13px; border: 1px solid var(--fx-border); border-radius: var(--fx-radius-sm); background: var(--fx-surface-raised); overflow-wrap: anywhere; }
+.job-history__dispute-result { display: grid; gap: 10px; padding: 13px; border: 1px solid var(--fx-glass-edge-inner); border-radius: var(--fx-radius-sm); background: var(--fx-glass); overflow-wrap: anywhere; }
+.job-history__dispute-form { display: grid; gap: 8px; padding: 13px; border: 1px solid var(--fx-glass-edge-inner); border-radius: var(--fx-radius-sm); background: var(--fx-glass); overflow-wrap: anywhere; }
 .job-history__dispute-form label { font-size: .9rem; font-weight: 600; }
 .job-history__dispute-form p { margin: 0; color: var(--fx-muted); font-size: .84rem; line-height: 1.45; }
 .job-history__dispute-form textarea { width: 100%; min-width: 0; min-height: 100px; padding: 10px 13px; border: 1px solid var(--fx-border-strong); border-radius: var(--fx-radius-sm); color: var(--fx-text); background: var(--fx-surface); resize: vertical; }
