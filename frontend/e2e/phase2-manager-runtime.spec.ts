@@ -50,17 +50,17 @@ test("T16: browser Worker listing reaches a committed Manager terminal outcome",
   await expect(
     page.locator(".listings-grid").getByRole("heading", { name: "T16 Browser GPU" }),
   ).toBeVisible();
-  await page.getByRole("link", { name: "Job của tôi", exact: true }).click();
+  await page.getByRole("link", { name: "Thuê GPU", exact: true }).click();
   await expect(page).toHaveURL(/#\/jobs$/);
 
   const submitResponsePromise = page.waitForResponse((response) =>
     response.request().method() === "POST" &&
     new URL(response.url()).pathname === "/api/v1/jobs",
   );
-  await page.getByLabel("Listing đang nhận Job").selectOption(listing.id);
+  await page.getByLabel("GPU / Listing đang cho thuê").selectOption(listing.id);
   await page.getByLabel("Số lượng GPU").fill("1");
   await page.getByLabel("Thời lượng (giây)").fill("60");
-  await page.getByRole("button", { name: "Gửi Job" }).click();
+  await page.getByRole("button", { name: "Đặt thuê GPU" }).click();
   const submitResponse = await submitResponsePromise;
   expect(submitResponse.status()).toBe(201);
   const jobRequestId = submitResponse.headers()["x-request-id"];
@@ -90,7 +90,7 @@ test("T16: browser Worker listing reaches a committed Manager terminal outcome",
 
   const readJobDetail = async () => {
     await page.getByRole("link", { name: "Chợ GPU", exact: true }).click();
-    await page.getByRole("link", { name: "Job của tôi", exact: true }).click();
+    await page.getByRole("link", { name: "Thuê GPU", exact: true }).click();
     const jobButton = page.getByRole("button", { name: new RegExp(submitted.id) });
     await expect(jobButton).toBeVisible();
     const detailResponsePromise = page.waitForResponse((response) =>

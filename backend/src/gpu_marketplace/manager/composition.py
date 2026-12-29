@@ -3340,7 +3340,7 @@ class SchedulerResourceAdapter:
             try:
                 return PostgresAllocationTransaction(
                     operation_uow,
-                    local_demo_realtime_rental=local_demo_realtime_rental,
+                    **({"local_demo_realtime_rental": True} if local_demo_realtime_rental else {}),
                 ).allocate_one_listing(listing_id, signer)
             except DependencyUnavailable:
                 write_result = operation_uow.last_write_result

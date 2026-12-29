@@ -39,6 +39,9 @@ def _application(settings: Settings):
     if local_demo_authorized not in {"0", "1"}:
         raise RuntimeError("API local demo TEST_PROFILE must be 0 or 1")
 
+    if callback_profile is None and wallet_profile is None and payment_profile is None and local_demo_authorized == "0":
+        return create_app(settings)
+
     return create_app(
         settings,
         disposable_callback_profile=callback_profile,
