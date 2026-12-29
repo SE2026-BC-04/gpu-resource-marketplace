@@ -93,7 +93,7 @@ describe("App shell with Login", () => {
 
     expect(await screen.findByRole("heading", { name: "Tổng quan" })).toBeInTheDocument();
     expect(await screen.findByText("Bạn chưa có Job nào")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Xem tất cả Job" })).toHaveAttribute("href", "#/jobs");
+    expect(screen.getByRole("link", { name: "Xem các lượt thuê" })).toHaveAttribute("href", "#/jobs");
     expect(screen.getByRole("link", { name: "Khám phá Chợ GPU" })).toHaveAttribute("href", "#/listings");
     await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
     const requests = fetcher.mock.calls;
@@ -153,8 +153,8 @@ describe("App shell with Login", () => {
 
     fillAndSubmit(user.loginName);
     expect(await screen.findByRole("heading", { name: "Tổng quan" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("link", { name: "Xem tất cả Job" }));
-    const selector = await screen.findByRole("combobox", { name: "Listing đang nhận Job" });
+    fireEvent.click(screen.getByRole("link", { name: "Xem các lượt thuê" }));
+    const selector = await screen.findByRole("combobox", { name: "GPU / Listing đang cho thuê" });
     expect(fetcher).toHaveBeenCalledWith(expect.stringContaining(
       "/api/v1/gpu-listings?scope=marketplace&limit=20&status=ACTIVE",
     ), expect.objectContaining({
@@ -164,8 +164,8 @@ describe("App shell with Login", () => {
     }));
 
     fireEvent.change(selector, { target: { value: listingId } });
-    fireEvent.click(screen.getByRole("button", { name: "Gửi Job" }));
-    expect(await screen.findByText(new RegExp(`Đã gửi Job ${jobId}`))).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Đặt thuê GPU" }));
+    expect(await screen.findByText(new RegExp(`Đã tạo yêu cầu thuê GPU \\(Job ${jobId}\\)`))).toBeInTheDocument();
     const post = fetcher.mock.calls.find(([input, init]) => String(input).includes("/api/v1/jobs") && init?.method === "POST");
     const headers = new Headers(post?.[1]?.headers);
     expect(headers.get("Authorization")).toBe(`Bearer ${TOKEN}`);
